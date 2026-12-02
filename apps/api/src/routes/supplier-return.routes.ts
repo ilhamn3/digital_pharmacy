@@ -97,7 +97,7 @@ supplierReturnRouter.post('/', async (req: AuthenticatedRequest, res: Response) 
             returnNo: existing.return_no,
             supplierId: existing.supplier_id,
             supplierName: existing.supplier_name,
-            totalAmount: new Decimal(existing.total_amount).toNumber(),
+            totalAmount: new Decimal(existing.total_amount).toFixed(2),
             reason: existing.reason,
             businessDate: existing.business_date,
             createdAt: existing.created_at,
@@ -106,9 +106,9 @@ supplierReturnRouter.post('/', async (req: AuthenticatedRequest, res: Response) 
               batchId: it.batch_id,
               batchNo: it.batch_no,
               productName: it.product_name,
-              quantity: new Decimal(it.quantity).toNumber(),
-              unitCost: new Decimal(it.unit_cost).toNumber(),
-              lineTotal: new Decimal(it.line_total).toNumber()
+              quantity: new Decimal(it.quantity).toFixed(2),
+              unitCost: new Decimal(it.unit_cost).toFixed(4),
+              lineTotal: new Decimal(it.line_total).toFixed(2)
             }))
           }
         });
@@ -123,8 +123,9 @@ supplierReturnRouter.post('/', async (req: AuthenticatedRequest, res: Response) 
   try {
     await client.query('BEGIN');
 
-    // 1. Check if business date is closed
+    // 1. Shared advisory lock & check if business date is closed
     const todayColombo = getColomboDateFormatted(new Date());
+    await client.query(`SELECT pg_advisory_xact_lock_shared(hashtext($1))`, [`day_end:${todayColombo}`]);
     const dayCloseCheck = await client.query(
       `SELECT status FROM day_end_closes WHERE business_date = $1 AND status = 'closed'`,
       [todayColombo]
@@ -315,7 +316,7 @@ supplierReturnRouter.post('/', async (req: AuthenticatedRequest, res: Response) 
         returnNo: createdReturn.return_no,
         supplierId: createdReturn.supplier_id,
         supplierName: supplier.name,
-        totalAmount: totalReturnAmountDec.toNumber(),
+        totalAmount: totalReturnAmountDec.toFixed(2),
         reason: createdReturn.reason,
         businessDate: createdReturn.business_date,
         createdAt: createdReturn.created_at,
@@ -324,19 +325,71 @@ supplierReturnRouter.post('/', async (req: AuthenticatedRequest, res: Response) 
           batchId: it.batch_id,
           batchNo: it.batch_no,
           productName: it.product_name,
-          quantity: new Decimal(it.quantity).toNumber(),
-          unitCost: new Decimal(it.unit_cost).toNumber(),
-          lineTotal: new Decimal(it.line_total).toNumber()
+          quantity: new Decimal(it.quantity).toFixed(2),
+          unitCost: new Decimal(it.unit_cost).toFixed(4),
+          lineTotal: new Decimal(it.line_total).toFixed(2)
         }))
       }
     });
   } catch (error: any) {
     await client.query('ROLLBACK');
+    if (error.code === '23505' && payload.idempotencyKey) {
+      try {
+        const existingRes = await pool.query(
+          `SELECT sr.*, s.name as supplier_name
+           FROM supplier_returns sr
+           JOIN suppliers s ON sr.supplier_id = s.id
+           WHERE sr.processed_by = $1 AND sr.idempotency_key = $2`,
+          [userId, payload.idempotencyKey]
+        );
+        if (existingRes.rows.length > 0) {
+          const existing = existingRes.rows[0];
+          if (existing.idempotency_hash !== idempotencyHash) {
+            return res.status(409).json({
+              error: 'IDEMPOTENCY_CONFLICT',
+              message: 'Idempotency key has already been used with different supplier return parameters.'
+            });
+          }
+          const itemsRes = await pool.query(
+            `SELECT sri.*, b.batch_no, p.name as product_name
+             FROM supplier_return_items sri
+             JOIN batches b ON sri.batch_id = b.id
+             JOIN products p ON b.product_id = p.id
+             WHERE sri.supplier_return_id = $1`,
+            [existing.id]
+          );
+          return res.status(200).json({
+            message: 'Supplier return completed (idempotent cached response)',
+            supplierReturn: {
+              id: existing.id,
+              returnNo: existing.return_no,
+              supplierId: existing.supplier_id,
+              supplierName: existing.supplier_name,
+              totalAmount: new Decimal(existing.total_amount).toFixed(2),
+              reason: existing.reason,
+              businessDate: existing.business_date,
+              createdAt: existing.created_at,
+              items: itemsRes.rows.map((it) => ({
+                id: it.id,
+                batchId: it.batch_id,
+                batchNo: it.batch_no,
+                productName: it.product_name,
+                quantity: new Decimal(it.quantity).toFixed(2),
+                unitCost: new Decimal(it.unit_cost).toFixed(4),
+                lineTotal: new Decimal(it.line_total).toFixed(2)
+              }))
+            }
+          });
+        }
+      } catch (cacheErr) {
+        console.error('Supplier return 23505 cache fetch error:', cacheErr);
+      }
+    }
     console.error('Supplier return error:', error);
     return res.status(500).json({
       error: 'INTERNAL_ERROR',
       message: 'Failed to process supplier return',
-      details: error.message
+      ...(process.env.NODE_ENV === 'development' ? { details: error.message } : {})
     });
   } finally {
     client.release();
@@ -384,7 +437,7 @@ supplierReturnRouter.get('/', async (req: AuthenticatedRequest, res: Response) =
         returnNo: ret.return_no,
         supplierId: ret.supplier_id,
         supplierName: ret.supplier_name,
-        totalAmount: new Decimal(ret.total_amount).toNumber(),
+        totalAmount: new Decimal(ret.total_amount).toFixed(2),
         reason: ret.reason,
         processedBy: ret.processed_by_username,
         businessDate: ret.business_date,
@@ -394,9 +447,9 @@ supplierReturnRouter.get('/', async (req: AuthenticatedRequest, res: Response) =
           batchId: it.batch_id,
           batchNo: it.batch_no,
           productName: it.product_name,
-          quantity: new Decimal(it.quantity).toNumber(),
-          unitCost: new Decimal(it.unit_cost).toNumber(),
-          lineTotal: new Decimal(it.line_total).toNumber()
+          quantity: new Decimal(it.quantity).toFixed(2),
+          unitCost: new Decimal(it.unit_cost).toFixed(4),
+          lineTotal: new Decimal(it.line_total).toFixed(2)
         }))
       });
     }

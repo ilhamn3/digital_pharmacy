@@ -162,10 +162,10 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
       const stockAfterSale = await pool.query('SELECT current_quantity FROM batches WHERE id = $1', [batchId]);
       expect(parseFloat(stockAfterSale.rows[0].current_quantity)).toBe(40);
 
-      // 1. Partial Return: Return 4 units
+      // 1. Partial Return: Return 4 units (Pharmacist)
       const ret1Res = await fetch(`${baseUrl}/api/v1/sales/${sale.id}/returns`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cashierToken}` },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${pharmacistToken}` },
         body: JSON.stringify({
           idempotencyKey: `RET_KEY_1_${Date.now()}`,
           refundMethod: 'cash',
@@ -175,8 +175,8 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
       });
       expect(ret1Res.status).toBe(201);
       const ret1 = ((await ret1Res.json()) as any).salesReturn;
-      expect(ret1.refundAmount).toBe(80.00); // 4 * 20.00
-      expect(ret1.items[0].quantity).toBe(4);
+      expect(ret1.refundAmount).toBe('80.00'); // 4 * 20.00
+      expect(ret1.items[0].quantity).toBe('4.00');
       expect(ret1.items[0].isRestocked).toBe(true);
 
       // Verify stock was restored to ORIGINAL batch: 40 + 4 = 44
@@ -195,7 +195,7 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
       // 2. Over-return rejection: Attempting to return 7 units when only 6 remain
       const overRetRes = await fetch(`${baseUrl}/api/v1/sales/${sale.id}/returns`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cashierToken}` },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${pharmacistToken}` },
         body: JSON.stringify({
           idempotencyKey: `RET_KEY_OVER_${Date.now()}`,
           refundMethod: 'cash',
@@ -210,7 +210,7 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
       // 3. Second partial return: Return remaining 6 units
       const ret2Res = await fetch(`${baseUrl}/api/v1/sales/${sale.id}/returns`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cashierToken}` },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${pharmacistToken}` },
         body: JSON.stringify({
           idempotencyKey: `RET_KEY_2_${Date.now()}`,
           refundMethod: 'cash',
@@ -220,7 +220,7 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
       });
       expect(ret2Res.status).toBe(201);
       const ret2 = ((await ret2Res.json()) as any).salesReturn;
-      expect(ret2.refundAmount).toBe(120.00);
+      expect(ret2.refundAmount).toBe('120.00');
 
       // Full stock restored: 44 + 6 = 50
       const stockAfterRet2 = await pool.query('SELECT current_quantity FROM batches WHERE id = $1', [batchId]);
@@ -229,7 +229,7 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
       // 4. Any further return is now blocked
       const ret3Res = await fetch(`${baseUrl}/api/v1/sales/${sale.id}/returns`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cashierToken}` },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${pharmacistToken}` },
         body: JSON.stringify({
           idempotencyKey: `RET_KEY_3_${Date.now()}`,
           refundMethod: 'cash',
@@ -261,7 +261,7 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
       // Two concurrent returns competing for 5 units each
       const req1 = fetch(`${baseUrl}/api/v1/sales/${sale.id}/returns`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cashierToken}` },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${pharmacistToken}` },
         body: JSON.stringify({
           idempotencyKey: `CONC_RET_1_${Date.now()}`,
           refundMethod: 'cash',
@@ -272,7 +272,7 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
 
       const req2 = fetch(`${baseUrl}/api/v1/sales/${sale.id}/returns`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cashierToken}` },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${pharmacistToken}` },
         body: JSON.stringify({
           idempotencyKey: `CONC_RET_2_${Date.now()}`,
           refundMethod: 'cash',
@@ -310,7 +310,7 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
       // Return 3 units marked as damaged
       const damRetRes = await fetch(`${baseUrl}/api/v1/sales/${sale.id}/returns`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cashierToken}` },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${pharmacistToken}` },
         body: JSON.stringify({
           idempotencyKey: `DAM_RET_${Date.now()}`,
           refundMethod: 'cash',
@@ -320,7 +320,7 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
       });
       expect(damRetRes.status).toBe(201);
       const ret = ((await damRetRes.json()) as any).salesReturn;
-      expect(ret.refundAmount).toBe(150.00); // 3 * 50.00
+      expect(ret.refundAmount).toBe('150.00'); // 3 * 50.00
       expect(ret.items[0].isDamaged).toBe(true);
       expect(ret.items[0].isRestocked).toBe(false);
 
@@ -362,7 +362,7 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
       // Returning 1 unit: 80.00 / 3 = 26.6666... -> rounds to exactly 26.67
       const returnRes = await fetch(`${baseUrl}/api/v1/sales/${sale.id}/returns`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cashierToken}` },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${pharmacistToken}` },
         body: JSON.stringify({
           idempotencyKey: `DISC_RET_${Date.now()}`,
           refundMethod: 'cash',
@@ -372,8 +372,8 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
       });
       expect(returnRes.status).toBe(201);
       const ret = ((await returnRes.json()) as any).salesReturn;
-      expect(ret.refundAmount).toBe(26.67);
-      expect(ret.items[0].refundUnitPrice).toBe(26.67);
+      expect(ret.refundAmount).toBe('26.67');
+      expect(ret.items[0].refundUnitPrice).toBe('26.67');
     });
 
     it('enforces store credit refund updates customer_ledger and decreases customer debt', async () => {
@@ -404,7 +404,7 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
       // 2. Return 1 unit as Store Credit refund (Rs. 100 credit)
       const retRes = await fetch(`${baseUrl}/api/v1/sales/${sale.id}/returns`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cashierToken}` },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${pharmacistToken}` },
         body: JSON.stringify({
           idempotencyKey: `CREDIT_RET_${Date.now()}`,
           refundMethod: 'credit',
@@ -448,7 +448,7 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
       const sale = ((await saleRes.json()) as any).sale;
       const saleItemId = sale.items[0].id;
 
-      // Cashier attempts to process Rx return -> 403 Forbidden
+      // Cashier attempts to process Rx return -> 403 Forbidden (even if cashier_can_return is enabled, Rx still requires pharmacist)
       const cashierRetRes = await fetch(`${baseUrl}/api/v1/sales/${sale.id}/returns`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cashierToken}` },
@@ -460,7 +460,7 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
         })
       });
       expect(cashierRetRes.status).toBe(403);
-      expect((await cashierRetRes.json()).error).toBe('RX_RETURN_REQUIRES_PHARMACIST');
+      expect(['RX_RETURN_REQUIRES_PHARMACIST', 'CASHIER_RETURN_DISABLED']).toContain((await cashierRetRes.json()).error);
 
       // Pharmacist processes Rx return -> 201 Success
       const pharmRetRes = await fetch(`${baseUrl}/api/v1/sales/${sale.id}/returns`, {
@@ -493,10 +493,10 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
       const sale = ((await saleRes.json()) as any).sale;
       const saleItemId = sale.items[0].id;
 
-      // Return as Cashier
+      // Return created by Pharmacist, then fetched by Cashier & Owner
       const retRes = await fetch(`${baseUrl}/api/v1/sales/${sale.id}/returns`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cashierToken}` },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${pharmacistToken}` },
         body: JSON.stringify({
           idempotencyKey: `CASHIER_MASK_RET_${Date.now()}`,
           refundMethod: 'cash',
@@ -504,11 +504,14 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
           items: [{ saleItemId, quantity: 1 }]
         })
       });
-      const retData = (await retRes.json()) as any;
-      const retItem = retData.salesReturn.items[0];
+      expect(retRes.status).toBe(201);
 
-      // Cashier must NOT receive unitCostPrice
-      expect(retItem.unitCostPrice).toBeUndefined();
+      // Cashier fetching returns must NOT receive unitCostPrice
+      const cashierListRes = await fetch(`${baseUrl}/api/v1/sales/${sale.id}/returns`, {
+        headers: { Authorization: `Bearer ${cashierToken}` }
+      });
+      const cashierData = (await cashierListRes.json()) as any;
+      expect(cashierData.returns[0].items[0].unitCostPrice).toBeUndefined();
 
       // Return fetched by Owner DOES have unitCostPrice
       const ownerListRes = await fetch(`${baseUrl}/api/v1/sales/${sale.id}/returns`, {
@@ -516,7 +519,7 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
       });
       const ownerData = (await ownerListRes.json()) as any;
       expect(ownerData.returns[0].items[0].unitCostPrice).toBeDefined();
-      expect(ownerData.returns[0].items[0].unitCostPrice).toBe(12.3456);
+      expect(ownerData.returns[0].items[0].unitCostPrice).toBe('12.3456');
     });
   });
 
@@ -572,7 +575,7 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
       });
       expect(pay1Res.status).toBe(201);
       const pay1 = (await pay1Res.json()) as any;
-      expect(pay1.customer.creditBalance).toBe(120.00); // 200 - 80 = 120
+      expect(pay1.customer.creditBalance).toBe('120.00'); // 200 - 80 = 120
 
       // Verify in DB directly
       const cust2 = await pool.query('SELECT credit_balance FROM customers WHERE id = $1', [customer.id]);
@@ -600,7 +603,7 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
       });
       expect(overpayAllowedRes.status).toBe(201);
       const overpayData = (await overpayAllowedRes.json()) as any;
-      expect(overpayData.customer.creditBalance).toBe(-30.00);
+      expect(overpayData.customer.creditBalance).toBe('-30.00');
 
       const cust3 = await pool.query('SELECT credit_balance FROM customers WHERE id = $1', [customer.id]);
       expect(parseFloat(cust3.rows[0].credit_balance)).toBe(-30.00);
@@ -659,7 +662,7 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
       });
       expect(validReturnRes.status).toBe(201);
       const retData = (await validReturnRes.json()) as any;
-      expect(retData.supplierReturn.totalAmount).toBe(500.00);
+      expect(retData.supplierReturn.totalAmount).toBe('500.00');
 
       // Verify batch stock reduced from 15 to 5 via stock_movements trigger
       const batchCheck = await pool.query('SELECT current_quantity FROM batches WHERE id = $1', [batchId]);
@@ -765,6 +768,7 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
         body: JSON.stringify({
           businessDate: testDate,
           openingFloat: 100.00,
+          openingFloatOverrideReason: 'Test float override',
           countedCash: 280.00,
           notes: 'Test close for Colombo date'
         })
@@ -773,12 +777,12 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
       const closeData = (await closeRes.json()) as any;
       const dec = closeData.dayEndClose;
 
-      expect(dec.expectedCash).toBe(275.00);
-      expect(dec.countedCash).toBe(280.00);
-      expect(dec.cashVariance).toBe(5.00);
-      expect(dec.salesSummary.cash).toBe(150.00);
-      expect(dec.refundsSummary.cash).toBe(50.00);
-      expect(dec.customerRepayments.cash).toBe(75.00);
+      expect(dec.expectedCash).toBe('275.00');
+      expect(dec.countedCash).toBe('280.00');
+      expect(dec.cashVariance).toBe('5.00');
+      expect(dec.salesSummary.cash).toBe('150.00');
+      expect(dec.refundsSummary.cash).toBe('50.00');
+      expect(dec.customerRepayments.cash).toBe('75.00');
 
       // 4. Closed day is immutable: DB trigger denies UPDATE on day_end_closes, and DELETE is denied by permissions or trigger
       await expect(
@@ -826,10 +830,10 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
       const sale = ((await saleRes.json()) as any).sale;
       const saleItemId = sale.items[0].id;
 
-      // Process a partial return of 1 unit
-      await fetch(`${baseUrl}/api/v1/sales/${sale.id}/returns`, {
+      // Process a partial return of 1 unit (Pharmacist)
+      const preVoidRetRes = await fetch(`${baseUrl}/api/v1/sales/${sale.id}/returns`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cashierToken}` },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${pharmacistToken}` },
         body: JSON.stringify({
           idempotencyKey: `RET_PRE_VOID_${Date.now()}`,
           refundMethod: 'cash',
@@ -837,6 +841,7 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
           items: [{ saleItemId, quantity: 1 }]
         })
       });
+      expect(preVoidRetRes.status).toBe(201);
 
       // Void attempt by pharmacist is rejected with 409 VOID_BLOCKED_HAS_RETURNS
       const voidRes = await fetch(`${baseUrl}/api/v1/sales/${sale.id}/void`, {

@@ -5,6 +5,7 @@ import { authenticate, getClientIp } from '../middleware/auth.js';
 import { requireRoles } from '../middleware/rbac.js';
 import { logAudit, logAuditWithClient } from '../services/audit.service.js';
 import { AuthenticatedRequest } from '../types/auth.js';
+import { getColomboDateFormatted } from '../utils/date.js';
 
 const router = Router();
 
@@ -339,6 +340,21 @@ router.post('/:id/payments', async (req: AuthenticatedRequest, res: Response) =>
   try {
     await client.query('BEGIN');
 
+    // Shared advisory lock & check if Colombo business date is closed
+    const todayColombo = getColomboDateFormatted(new Date());
+    await client.query(`SELECT pg_advisory_xact_lock_shared(hashtext($1))`, [`day_end:${todayColombo}`]);
+    const dayCloseCheck = await client.query(
+      `SELECT status FROM day_end_closes WHERE business_date = $1 AND status = 'closed'`,
+      [todayColombo]
+    );
+    if (dayCloseCheck.rows.length > 0) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        error: 'DAY_CLOSED',
+        message: `Cannot record supplier payment: Business date ${todayColombo} has already been closed.`
+      });
+    }
+
     // 1. Lock supplier
     const supRes = await client.query(
       `SELECT id, name, outstanding_balance FROM suppliers WHERE id = $1 FOR UPDATE`,
@@ -366,10 +382,10 @@ router.post('/:id/payments', async (req: AuthenticatedRequest, res: Response) =>
     // 2. Insert into supplier_payments
     const payRes = await client.query(
       `INSERT INTO supplier_payments (
-         supplier_id, amount, payment_method, reference_no, notes, paid_by
-       ) VALUES ($1, $2, $3, $4, $5, $6)
-       RETURNING id, amount, payment_method, reference_no, notes, created_at`,
-      [supplierId, amount, paymentMethod, referenceNo || null, notes || null, userId]
+         supplier_id, amount, payment_method, reference_no, notes, paid_by, business_date
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING id, amount, payment_method, reference_no, notes, business_date, created_at`,
+      [supplierId, amount, paymentMethod, referenceNo || null, notes || null, userId, todayColombo]
     );
     const payment = payRes.rows[0];
 
