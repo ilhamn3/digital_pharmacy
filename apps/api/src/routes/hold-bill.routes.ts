@@ -1,5 +1,6 @@
 import { Router, Response } from 'express';
 import { z } from 'zod';
+import Decimal from 'decimal.js';
 import { pool } from '../db/pool.js';
 import { authenticate } from '../middleware/auth.js';
 import { AuthenticatedRequest } from '../types/auth.js';
@@ -286,20 +287,24 @@ holdBillRouter.get('/:id/resume', async (req: AuthenticatedRequest, res: Respons
         [item.product_id]
       );
 
-      let availableStock = 0;
-      let currentMrp = 0;
+      let availableStockDec = new Decimal(0);
+      let currentMrpDec = new Decimal(0);
       if (batchRes.rows.length > 0) {
-        availableStock = batchRes.rows.reduce((sum, b) => sum + Number(b.current_quantity), 0);
-        currentMrp = Number(batchRes.rows[0].mrp);
+        availableStockDec = batchRes.rows.reduce(
+          (sum, b) => sum.plus(new Decimal(b.current_quantity)),
+          new Decimal(0)
+        );
+        currentMrpDec = new Decimal(batchRes.rows[0].mrp);
       }
 
-      const isSufficient = availableStock >= requestedQty;
+      const requestedQtyDec = new Decimal(item.quantity);
+      const isSufficient = availableStockDec.gte(requestedQtyDec);
       if (!isSufficient) {
         allAvailable = false;
       }
 
-      const heldPrice = Number(item.unit_price);
-      const isPriceChanged = Number(currentMrp) !== heldPrice;
+      const heldPriceDec = new Decimal(item.unit_price);
+      const isPriceChanged = !currentMrpDec.equals(heldPriceDec);
 
       repricedItems.push({
         id: item.id,
@@ -307,12 +312,12 @@ holdBillRouter.get('/:id/resume', async (req: AuthenticatedRequest, res: Respons
         productName: item.product_name,
         isRxRequired: item.is_rx_required,
         allowFractionalQty: item.allow_fractional_qty,
-        quantity: requestedQty,
-        discountAmount: Number(item.discount_amount),
-        currentMrp,
-        heldPrice,
+        quantity: requestedQtyDec.toFixed(2),
+        discountAmount: new Decimal(item.discount_amount || 0).toFixed(2),
+        currentMrp: currentMrpDec.toFixed(2),
+        heldPrice: heldPriceDec.toFixed(2),
         priceChanged: isPriceChanged,
-        availableStock,
+        availableStock: availableStockDec.toFixed(2),
         isAvailable: isSufficient
       });
     }

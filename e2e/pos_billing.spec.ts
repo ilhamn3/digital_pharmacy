@@ -175,9 +175,9 @@ test.describe('POS Billing Step 6 Hardened End-to-End Test Suite', () => {
 
     // Open Hold Bills Dialog (loads /hold-bills)
     await page.click('button:has-text("Hold Bill (F8)")');
-    await expect(page.getByText('Held Bills')).toBeVisible();
+    await expect(page.getByRole('heading', { name: /Hold & Resume Bills/i })).toBeVisible();
     await page.keyboard.press('Escape');
-    await expect(page.getByText('Held Bills')).not.toBeVisible();
+    await expect(page.getByRole('heading', { name: /Hold & Resume Bills/i })).not.toBeVisible();
 
     // Open Sales History tab (loads /sales)
     await page.click('button:has-text("Sales History")');

@@ -10,7 +10,7 @@ export default defineConfig({
   workers: 1,
   reporter: 'list',
   use: {
-    baseURL: 'http://localhost:3000',
+    baseURL: 'http://localhost:3005',
     viewport: { width: 1366, height: 768 },
     trace: 'retain-on-failure',
     screenshot: 'on'
@@ -28,8 +28,8 @@ export default defineConfig({
       }
     },
     {
-      command: 'npm --workspace=apps/web run dev',
-      port: 3000,
+      command: 'npm --workspace=apps/web run dev -- --port 3005',
+      port: 3005,
       reuseExistingServer: false,
       timeout: 45000
     }

@@ -54,7 +54,7 @@ export async function resetTestDatabase() {
     migrationsTable: 'pgmigrations',
     log: () => {} // Silent migration output
   });
-  console.log(`✅ Migrations 001-008 applied cleanly.`);
+  console.log(`✅ Migrations 001-009 applied cleanly.`);
 
   // 4. Configure pharmacy_app permissions on pharmacy_test
   const configClient = new Client({ connectionString: testMigrationDbUrl });
