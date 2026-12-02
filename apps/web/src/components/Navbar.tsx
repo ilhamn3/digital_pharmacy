@@ -1,11 +1,11 @@
 import React from 'react';
 import { useAuth } from '../context/AuthContext.js';
-import { ShoppingCart, History, Keyboard, LogOut, User as UserIcon } from 'lucide-react';
+import { ShoppingCart, History, Coins, Keyboard, LogOut, User as UserIcon } from 'lucide-react';
 import { UserRole } from '../types/auth.js';
 
 interface NavbarProps {
-  activeTab: 'pos' | 'sales';
-  setActiveTab: (tab: 'pos' | 'sales') => void;
+  activeTab: 'pos' | 'sales' | 'dayend';
+  setActiveTab: (tab: 'pos' | 'sales' | 'dayend') => void;
   onOpenShortcuts: () => void;
 }
 
@@ -81,6 +81,18 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab, setActiveTab, onOpenS
             >
               <History className="w-3.5 h-3.5" />
               <span>Sales History</span>
+            </button>
+
+            <button
+              onClick={() => setActiveTab('dayend')}
+              className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                activeTab === 'dayend'
+                  ? 'bg-slate-800 text-emerald-400 border border-slate-700'
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
+              }`}
+            >
+              <Coins className="w-3.5 h-3.5" />
+              <span>Day-End Close</span>
             </button>
           </nav>
         </div>

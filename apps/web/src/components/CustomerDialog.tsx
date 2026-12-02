@@ -3,6 +3,7 @@ import { Customer } from '../types/pos.js';
 import { useAuth } from '../context/AuthContext.js';
 import { api } from '../utils/api.js';
 import { formatMoney } from '../utils/cartMath.js';
+import { CustomerRepaymentDialog } from './CustomerRepaymentDialog.js';
 import { Search, UserPlus, X, Check, Loader2, UserCheck, AlertCircle } from 'lucide-react';
 
 interface CustomerDialogProps {
@@ -32,6 +33,9 @@ export const CustomerDialog: React.FC<CustomerDialogProps> = ({
   const [newPhone, setNewPhone] = useState('');
   const [newCreditLimit, setNewCreditLimit] = useState(0);
   const [isCreating, setIsCreating] = useState(false);
+
+  // Repayment Dialog State
+  const [repayingCustomer, setRepayingCustomer] = useState<Customer | null>(null);
 
   const canSetCreditLimit = user?.role === 'owner' || user?.role === 'pharmacist';
 
@@ -228,13 +232,28 @@ export const CustomerDialog: React.FC<CustomerDialogProps> = ({
                           </div>
                         </div>
 
-                        <div className="text-right">
-                          <div className="font-semibold text-slate-700">
-                            Balance: <span className="text-amber-700 font-bold">{formatMoney(c.creditBalance)}</span>
+                        <div className="flex items-center space-x-3">
+                          <div className="text-right">
+                            <div className="font-semibold text-slate-700">
+                              Balance: <span className="text-amber-700 font-bold">{formatMoney(c.creditBalance)}</span>
+                            </div>
+                            <div className="text-[10px] text-slate-500">
+                              Limit: {formatMoney(c.creditLimit)}
+                            </div>
                           </div>
-                          <div className="text-[10px] text-slate-500">
-                            Limit: {formatMoney(c.creditLimit)}
-                          </div>
+
+                          {Number(c.creditBalance) > 0 && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setRepayingCustomer(c);
+                              }}
+                              className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded font-bold text-[10px] shadow-xs transition-colors"
+                            >
+                              Repay
+                            </button>
+                          )}
                         </div>
                       </div>
                     );
@@ -308,6 +327,19 @@ export const CustomerDialog: React.FC<CustomerDialogProps> = ({
           )}
         </div>
       </div>
+
+      {/* Customer Repayment Dialog */}
+      <CustomerRepaymentDialog
+        isOpen={!!repayingCustomer}
+        onClose={() => setRepayingCustomer(null)}
+        customer={repayingCustomer}
+        onRepaymentSuccess={(updated) => {
+          if (updated && currentCustomer?.id === updated.id) {
+            onSelectCustomer(updated);
+          }
+          loadCustomers(query.trim());
+        }}
+      />
     </div>
   );
 };

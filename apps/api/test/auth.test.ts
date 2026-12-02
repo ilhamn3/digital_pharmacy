@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import http from 'http';
 import dotenv from 'dotenv';
 import path from 'path';
@@ -356,6 +356,34 @@ describe('Step 2: Auth, Users, Roles & Audit Middleware Tests', () => {
       // Cost price fields must be completely stripped
       expect(cashierData.cost_price).toBeUndefined();
       expect(cashierData.batches[0].unit_cost_price).toBeUndefined();
+    });
+
+    it('returns 404 for /api/v1/test/price-visibility when NODE_ENV=production', async () => {
+      const prevNodeEnv = process.env.NODE_ENV;
+      let prodServer: http.Server | undefined;
+      try {
+        process.env.NODE_ENV = 'production';
+        vi.resetModules();
+        const { app: prodApp } = await import('../src/index.js');
+
+        const prodBaseUrl = await new Promise<string>((resolve) => {
+          prodServer = prodApp.listen(0, () => {
+            const addr = prodServer!.address() as any;
+            resolve(`http://localhost:${addr.port}`);
+          });
+        });
+
+        const res = await fetch(`${prodBaseUrl}/api/v1/test/price-visibility`, {
+          headers: { Authorization: `Bearer ${ownerToken}` }
+        });
+        expect(res.status).toBe(404);
+      } finally {
+        if (prodServer) {
+          await new Promise<void>((resolve) => prodServer!.close(() => resolve()));
+        }
+        process.env.NODE_ENV = prevNodeEnv;
+        vi.resetModules();
+      }
     });
   });
 

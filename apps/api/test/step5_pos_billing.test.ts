@@ -1675,8 +1675,9 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
       const resumeData = (await resumeRes.json()) as any;
       expect(resumeData.holdBill.status).toBe('resumed');
       expect(resumeData.holdBill.allStockAvailable).toBe(true);
-      expect(resumeData.holdBill.items[0].currentMrp).toBe(40.00);
-      expect(resumeData.holdBill.items[0].availableStock).toBe(20.00);
+      expect(new Decimal(resumeData.holdBill.items[0].currentMrp).toNumber()).toBe(40.00);
+      expect(new Decimal(resumeData.holdBill.items[0].availableStock).toNumber()).toBe(20.00);
+      expect(resumeData.holdBill.items[0].priceChanged).toBe(false);
 
       // 4. Create another hold bill to test discard
       const create2 = await fetch(`${baseUrl}/api/v1/hold-bills`, {
@@ -1697,6 +1698,68 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
 
       const checkHb = await pool.query('SELECT status FROM hold_bills WHERE id = $1', [holdId2]);
       expect(checkHb.rows[0].status).toBe('discarded');
+    });
+
+    it('detects priceChanged: true and returns NUMERIC values as strings when batch MRP has changed since bill was held', async () => {
+      const prod = await createProduct({
+        name: `Price Changed Prod ${Date.now()}`,
+        barcode: `PCP_${Date.now()}`,
+        category: 'Test',
+        unit: 'tab'
+      });
+      // Initial batch with MRP 50.00
+      await createGrn([{
+        productId: prod,
+        batchNo: `PCP-B1-${Date.now()}`,
+        expiryDate: '2027-12-31',
+        packsReceived: 10,
+        packCost: 25.00,
+        packSize: 1,
+        mrp: 50.00
+      }]);
+
+      // 1. Hold bill while MRP is 50.00
+      const holdRes = await fetch(`${baseUrl}/api/v1/hold-bills`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cashierToken}` },
+        body: JSON.stringify({
+          customerName: 'Customer Price Change Test',
+          items: [{ productId: prod, quantity: 2 }]
+        })
+      });
+      expect(holdRes.status).toBe(201);
+      const holdData = (await holdRes.json()) as any;
+      const holdBillId = holdData.holdBill.id;
+
+      // 2. Add an earlier-expiring batch with new MRP 75.00
+      await createGrn([{
+        productId: prod,
+        batchNo: `PCP-B2-${Date.now()}`,
+        expiryDate: '2026-12-31', // Earlier expiry -> FEFO selects this first!
+        packsReceived: 15,
+        packCost: 35.00,
+        packSize: 1,
+        mrp: 75.00
+      }]);
+
+      // 3. Resume held bill
+      const resumeRes = await fetch(`${baseUrl}/api/v1/hold-bills/${holdBillId}/resume`, {
+        headers: { Authorization: `Bearer ${cashierToken}` }
+      });
+      expect(resumeRes.status).toBe(200);
+      const resumeData = (await resumeRes.json()) as any;
+      const resumedItem = resumeData.holdBill.items[0];
+
+      // Assert priceChanged is true, values returned as strings using Decimal comparison
+      expect(resumedItem.priceChanged).toBe(true);
+      expect(resumedItem.heldPrice).toBe('50.00');
+      expect(typeof resumedItem.heldPrice).toBe('string');
+      expect(resumedItem.currentMrp).toBe('75.00');
+      expect(typeof resumedItem.currentMrp).toBe('string');
+      expect(resumedItem.availableStock).toBe('25.00');
+      expect(typeof resumedItem.availableStock).toBe('string');
+      expect(resumedItem.discountAmount).toBe('0.00');
+      expect(typeof resumedItem.discountAmount).toBe('string');
     });
   });
 

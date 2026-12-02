@@ -174,9 +174,104 @@ export interface SaleSummary {
   paymentStatus: string;
   status: 'completed' | 'voided';
   customerName?: string | null;
+  customerId?: string | null;
   cashierName: string;
   itemCount: number;
   createdAt: string;
   voidReason?: string | null;
   voidedAt?: string | null;
+  hasReturns?: boolean;
+}
+
+export interface SalesReturnItemInput {
+  saleItemId: string;
+  quantity: number;
+  isDamaged?: boolean;
+  reason?: string;
+}
+
+export interface SalesReturnItem {
+  id: string;
+  saleItemId: string;
+  productId: string;
+  productName: string;
+  batchId: string;
+  batchNo: string;
+  quantity: number;
+  refundUnitPrice: number;
+  lineTotal: number;
+  isDamaged: boolean;
+  isRestocked: boolean;
+  unitCostPrice?: number;
+}
+
+export interface SalesReturn {
+  id: string;
+  returnNo: string;
+  originalSaleId: string;
+  refundAmount: number;
+  refundPaymentType: 'cash' | 'card' | 'credit';
+  reason: string;
+  processedBy: string;
+  businessDate: string;
+  createdAt: string;
+  items: SalesReturnItem[];
+}
+
+export interface CustomerPayment {
+  id: string;
+  customerId: string;
+  paymentNo: string;
+  amount: number | string;
+  paymentMethod: 'cash' | 'card' | 'bank_transfer' | 'cheque';
+  referenceNo?: string | null;
+  notes?: string | null;
+  allowOverpayment: boolean;
+  businessDate: string;
+  createdAt: string;
+  customer?: {
+    id: string;
+    name: string;
+    phone?: string;
+  };
+}
+
+export interface DayEndCloseReport {
+  businessDate: string;
+  isClosed: boolean;
+  status: 'open' | 'closed';
+  openingFloat: number;
+  salesSummary: {
+    cash: number;
+    card: number;
+    transfer: number;
+    credit: number;
+    total: number;
+  };
+  refundsSummary: {
+    cash: number;
+    card: number;
+    credit: number;
+    total: number;
+  };
+  customerRepayments: {
+    cash: number;
+    total: number;
+  };
+  supplierPayouts: number;
+  totalDiscounts: number;
+  voidsSummary: {
+    count: number;
+    total: number;
+  };
+  expectedCash: number;
+  countedCash?: number;
+  cashVariance?: number;
+  notes?: string;
+  closedAt?: string;
+  closedBy?: {
+    id: string;
+    username: string;
+    role: string;
+  };
 }

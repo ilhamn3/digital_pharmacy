@@ -12,9 +12,13 @@ const SalesHistoryView = lazy(() =>
   import('./components/SalesHistoryView.js').then((m) => ({ default: m.SalesHistoryView }))
 );
 
+const DayEndCloseView = lazy(() =>
+  import('./components/DayEndCloseView.js').then((m) => ({ default: m.DayEndCloseView }))
+);
+
 const MainLayout: React.FC = () => {
   const { isAuthenticated, isLoading } = useAuth();
-  const [activeTab, setActiveTab] = useState<'pos' | 'sales'>('pos');
+  const [activeTab, setActiveTab] = useState<'pos' | 'sales' | 'dayend'>('pos');
   const [isShortcutsOpen, setIsShortcutsOpen] = useState<boolean>(false);
 
   if (isLoading) {
@@ -50,7 +54,7 @@ const MainLayout: React.FC = () => {
             isShortcutsOpen={isShortcutsOpen}
             setIsShortcutsOpen={setIsShortcutsOpen}
           />
-        ) : (
+        ) : activeTab === 'sales' ? (
           <Suspense
             fallback={
               <div className="flex items-center justify-center h-64 text-slate-500 font-medium">
@@ -60,6 +64,17 @@ const MainLayout: React.FC = () => {
             }
           >
             <SalesHistoryView />
+          </Suspense>
+        ) : (
+          <Suspense
+            fallback={
+              <div className="flex items-center justify-center h-64 text-slate-500 font-medium">
+                <Loader2 className="w-5 h-5 animate-spin mr-2 text-emerald-600" />
+                <span>Loading Day-End Reconciliation...</span>
+              </div>
+            }
+          >
+            <DayEndCloseView />
           </Suspense>
         )}
       </main>
