@@ -368,7 +368,12 @@ router.patch('/:id/status', authenticate, requireRoles('owner', 'pharmacist'), a
 // ============================================================================
 
 const customerPaymentSchema = z.object({
-  amount: z.number().positive('Payment amount must be greater than zero'),
+  amount: z
+    .number()
+    .positive('Payment amount must be greater than zero')
+    .refine((n) => new Decimal(n).toDecimalPlaces(2).equals(new Decimal(n)), {
+      message: 'Payment amount must have at most 2 decimal places'
+    }),
   paymentMethod: z.enum(['cash', 'card', 'bank_transfer', 'cheque']).default('cash'),
   referenceNo: z.string().max(100).optional().nullable(),
   notes: z.string().optional().nullable(),
@@ -433,7 +438,7 @@ router.post('/:id/payments', authenticate, async (req: AuthenticatedRequest, res
             id: existing.id,
             paymentNo: existing.payment_no,
             customerId: existing.customer_id,
-            amount: new Decimal(existing.amount).toNumber(),
+            amount: new Decimal(existing.amount).toFixed(2),
             paymentMethod: existing.payment_method,
             referenceNo: existing.reference_no,
             notes: existing.notes,
@@ -443,7 +448,7 @@ router.post('/:id/payments', authenticate, async (req: AuthenticatedRequest, res
           customer: {
             id: cust.rows[0]?.id,
             name: cust.rows[0]?.name,
-            creditBalance: new Decimal(cust.rows[0]?.credit_balance || 0).toNumber()
+            creditBalance: new Decimal(cust.rows[0]?.credit_balance || 0).toFixed(2)
           }
         });
       }
@@ -457,8 +462,9 @@ router.post('/:id/payments', authenticate, async (req: AuthenticatedRequest, res
   try {
     await client.query('BEGIN');
 
-    // 1. Check if business day is closed
+    // 1. Shared advisory lock & check if business day is closed
     const todayColombo = getColomboDateFormatted(new Date());
+    await client.query(`SELECT pg_advisory_xact_lock_shared(hashtext($1))`, [`day_end:${todayColombo}`]);
     const dayCloseCheck = await client.query(
       `SELECT status FROM day_end_closes WHERE business_date = $1 AND status = 'closed'`,
       [todayColombo]
@@ -571,7 +577,7 @@ router.post('/:id/payments', authenticate, async (req: AuthenticatedRequest, res
         id: payment.id,
         paymentNo: payment.payment_no,
         customerId: payment.customer_id,
-        amount: new Decimal(payment.amount).toNumber(),
+        amount: new Decimal(payment.amount).toFixed(2),
         paymentMethod: payment.payment_method,
         referenceNo: payment.reference_no,
         notes: payment.notes,
@@ -581,16 +587,55 @@ router.post('/:id/payments', authenticate, async (req: AuthenticatedRequest, res
       customer: {
         id: customer.id,
         name: customer.name,
-        creditBalance: newDebt.toNumber()
+        creditBalance: newDebt.toFixed(2)
       }
     });
   } catch (error: any) {
     await client.query('ROLLBACK');
+    if (error.code === '23505' && payload.idempotencyKey) {
+      try {
+        const existingPayRes = await pool.query(
+          `SELECT cp.* FROM customer_payments cp WHERE cp.received_by = $1 AND cp.idempotency_key = $2`,
+          [userId, payload.idempotencyKey]
+        );
+        if (existingPayRes.rows.length > 0) {
+          const existing = existingPayRes.rows[0];
+          if (existing.idempotency_hash !== idempotencyHash) {
+            return res.status(409).json({
+              error: 'IDEMPOTENCY_CONFLICT',
+              message: 'Idempotency key has already been used with different payment details.'
+            });
+          }
+          const cust = await pool.query('SELECT id, name, credit_balance FROM customers WHERE id = $1', [customerId]);
+          return res.status(200).json({
+            message: 'Customer payment recorded (idempotent cached response)',
+            payment: {
+              id: existing.id,
+              paymentNo: existing.payment_no,
+              customerId: existing.customer_id,
+              amount: new Decimal(existing.amount).toFixed(2),
+              paymentMethod: existing.payment_method,
+              referenceNo: existing.reference_no,
+              notes: existing.notes,
+              businessDate: existing.business_date,
+              createdAt: existing.created_at
+            },
+            customer: {
+              id: cust.rows[0]?.id,
+              name: cust.rows[0]?.name,
+              creditBalance: new Decimal(cust.rows[0]?.credit_balance || 0).toFixed(2)
+            }
+          });
+        }
+      } catch (cacheErr) {
+        console.error('Customer payment 23505 cache fetch error:', cacheErr);
+      }
+    }
     console.error('Customer payment error:', error);
     return res.status(500).json({
       error: 'INTERNAL_ERROR',
       message: 'Failed to process customer payment',
-      details: error.message
+      ...(process.env.NODE_ENV === 'development' ? { details: error.message } : {})
     });
   } finally {
     client.release();
@@ -617,7 +662,7 @@ router.get('/:id/payments', authenticate, async (req: AuthenticatedRequest, res:
     const formatted = paymentsRes.rows.map((p) => ({
       id: p.id,
       paymentNo: p.payment_no,
-      amount: new Decimal(p.amount).toNumber(),
+      amount: new Decimal(p.amount).toFixed(2),
       paymentMethod: p.payment_method,
       referenceNo: p.reference_no,
       notes: p.notes,
@@ -653,8 +698,8 @@ router.get('/:id/ledger', authenticate, async (req: AuthenticatedRequest, res: R
     const formatted = ledgerRes.rows.map((l) => ({
       id: l.id,
       entryType: l.entry_type,
-      amount: new Decimal(l.amount).toNumber(),
-      balanceAfter: new Decimal(l.balance_after).toNumber(),
+      amount: new Decimal(l.amount).toFixed(2),
+      balanceAfter: new Decimal(l.balance_after).toFixed(2),
       refType: l.ref_type,
       refId: l.ref_id,
       createdBy: l.created_by_username,
