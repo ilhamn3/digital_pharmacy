@@ -1,10 +1,13 @@
 import { Router, Response } from 'express';
 import { z } from 'zod';
+import Decimal from 'decimal.js';
+import crypto from 'crypto';
 import { pool } from '../db/pool.js';
 import { authenticate, getClientIp } from '../middleware/auth.js';
 import { requireRoles } from '../middleware/rbac.js';
-import { logAudit } from '../services/audit.service.js';
+import { logAudit, logAuditWithClient } from '../services/audit.service.js';
 import { AuthenticatedRequest } from '../types/auth.js';
+import { getColomboDateFormatted } from '../utils/date.js';
 
 const router = Router();
 
@@ -357,6 +360,356 @@ router.patch('/:id/status', authenticate, requireRoles('owner', 'pharmacist'), a
   } catch (error) {
     console.error('Customer status error:', error);
     return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to toggle customer status' });
+  }
+});
+
+// ============================================================================
+// Customer Repayments & Ledger Endpoints (Step 7)
+// ============================================================================
+
+const customerPaymentSchema = z.object({
+  amount: z
+    .number()
+    .positive('Payment amount must be greater than zero')
+    .refine((n) => new Decimal(n).toDecimalPlaces(2).equals(new Decimal(n)), {
+      message: 'Payment amount must have at most 2 decimal places'
+    }),
+  paymentMethod: z.enum(['cash', 'card', 'bank_transfer', 'cheque']).default('cash'),
+  referenceNo: z.string().max(100).optional().nullable(),
+  notes: z.string().optional().nullable(),
+  allowOverpayment: z.boolean().default(false),
+  idempotencyKey: z.string().optional().nullable()
+});
+
+export function computeCustomerPaymentHash(payload: any): string {
+  const canonical = {
+    amount: new Decimal(payload.amount).toFixed(2),
+    paymentMethod: payload.paymentMethod || 'cash',
+    referenceNo: payload.referenceNo || null,
+    allowOverpayment: Boolean(payload.allowOverpayment)
+  };
+  return crypto.createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+}
+
+/**
+ * POST /api/v1/customers/:id/payments
+ * Repayment of credit, writes customer_payments + customer_ledger atomically
+ */
+router.post('/:id/payments', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  const customerId = String(req.params.id);
+  const userId = req.user!.id;
+  const ipAddress = getClientIp(req);
+
+  const parseResult = customerPaymentSchema.safeParse(req.body);
+  if (!parseResult.success) {
+    return res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      details: parseResult.error.format()
+    });
+  }
+
+  const payload = parseResult.data;
+  const idempotencyHash = payload.idempotencyKey ? computeCustomerPaymentHash(payload) : null;
+
+  // Check idempotency cache if key supplied
+  if (payload.idempotencyKey) {
+    try {
+      const existingPayRes = await pool.query(
+        `SELECT cp.*, u.username as received_by_username
+         FROM customer_payments cp
+         JOIN users u ON cp.received_by = u.id
+         WHERE cp.received_by = $1 AND cp.idempotency_key = $2`,
+        [userId, payload.idempotencyKey]
+      );
+
+      if (existingPayRes.rows.length > 0) {
+        const existing = existingPayRes.rows[0];
+        if (existing.idempotency_hash !== idempotencyHash) {
+          return res.status(409).json({
+            error: 'IDEMPOTENCY_CONFLICT',
+            message: 'Idempotency key has already been used with different payment details.'
+          });
+        }
+
+        const cust = await pool.query('SELECT id, name, credit_balance FROM customers WHERE id = $1', [customerId]);
+        return res.status(200).json({
+          message: 'Customer payment recorded (idempotent cached response)',
+          payment: {
+            id: existing.id,
+            paymentNo: existing.payment_no,
+            customerId: existing.customer_id,
+            amount: new Decimal(existing.amount).toFixed(2),
+            paymentMethod: existing.payment_method,
+            referenceNo: existing.reference_no,
+            notes: existing.notes,
+            businessDate: existing.business_date,
+            createdAt: existing.created_at
+          },
+          customer: {
+            id: cust.rows[0]?.id,
+            name: cust.rows[0]?.name,
+            creditBalance: new Decimal(cust.rows[0]?.credit_balance || 0).toFixed(2)
+          }
+        });
+      }
+    } catch (err: any) {
+      console.error('Customer payment idempotency check error:', err);
+    }
+  }
+
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    // 1. Shared advisory lock & check if business day is closed
+    const todayColombo = getColomboDateFormatted(new Date());
+    await client.query(`SELECT pg_advisory_xact_lock_shared(hashtext($1))`, [`day_end:${todayColombo}`]);
+    const dayCloseCheck = await client.query(
+      `SELECT status FROM day_end_closes WHERE business_date = $1 AND status = 'closed'`,
+      [todayColombo]
+    );
+    if (dayCloseCheck.rows.length > 0) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        error: 'DAY_CLOSED',
+        message: `Cannot record payment: Business date ${todayColombo} has already been closed.`
+      });
+    }
+
+    // 2. Lock customer FOR UPDATE
+    const custRes = await client.query(
+      `SELECT * FROM customers WHERE id = $1 FOR UPDATE`,
+      [customerId]
+    );
+
+    if (custRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'NOT_FOUND', message: 'Customer not found' });
+    }
+
+    const customer = custRes.rows[0];
+    const currentDebt = new Decimal(customer.credit_balance);
+    const paymentAmount = new Decimal(payload.amount);
+
+    // Overpayment check
+    if (paymentAmount.gt(currentDebt) && !payload.allowOverpayment) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        error: 'OVERPAYMENT_NOT_ALLOWED',
+        message: `Payment amount (${paymentAmount.toFixed(2)}) exceeds customer outstanding balance (${currentDebt.toFixed(2)}). Set allowOverpayment=true to permit credit balance overpayment.`
+      });
+    }
+
+    // 3. Generate atomic payment receipt number via bill_sequences (REC:YYYYMMDD)
+    const seqKey = `REC:${todayColombo.replace(/-/g, '')}`;
+    const seqRes = await client.query(
+      `INSERT INTO bill_sequences (sequence_key, current_number)
+       VALUES ($1, 1)
+       ON CONFLICT (sequence_key) DO UPDATE
+       SET current_number = bill_sequences.current_number + 1
+       RETURNING current_number`,
+      [seqKey]
+    );
+    const paymentSeqNumber = seqRes.rows[0].current_number;
+    const paymentNo = `REC-${todayColombo.replace(/-/g, '')}-${String(paymentSeqNumber).padStart(4, '0')}`;
+
+    // 4. Insert into customer_payments
+    const insertPaymentRes = await client.query(
+      `INSERT INTO customer_payments (
+         customer_id, payment_no, amount, payment_method, reference_no, notes,
+         allow_overpayment, received_by, idempotency_key, idempotency_hash, business_date
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+       RETURNING *`,
+      [
+        customerId,
+        paymentNo,
+        paymentAmount.toFixed(2),
+        payload.paymentMethod,
+        payload.referenceNo || null,
+        payload.notes?.trim() || null,
+        Boolean(payload.allowOverpayment),
+        userId,
+        payload.idempotencyKey || null,
+        idempotencyHash,
+        todayColombo
+      ]
+    );
+
+    const payment = insertPaymentRes.rows[0];
+    const newDebt = currentDebt.minus(paymentAmount);
+
+    // 5. Insert into customer_ledger (atomic trigger updates customers.credit_balance)
+    await client.query(
+      `INSERT INTO customer_ledger (
+         customer_id, entry_type, amount, balance_after, ref_type, ref_id, created_by
+       ) VALUES ($1, 'payment', $2, $3, 'customer_payment', $4, $5)`,
+      [
+        customerId,
+        paymentAmount.negated().toFixed(2), // Negative reduces debt
+        newDebt.toFixed(2),
+        payment.id,
+        userId
+      ]
+    );
+
+    // 6. Log audit trail
+    await logAuditWithClient(client, {
+      userId,
+      action: 'CUSTOMER_REPAYMENT',
+      entity: 'CUSTOMER_PAYMENT',
+      entityId: payment.id,
+      beforeState: { customerId, creditBalance: currentDebt.toFixed(2) },
+      afterState: {
+        paymentNo,
+        amount: paymentAmount.toFixed(2),
+        paymentMethod: payload.paymentMethod,
+        newCreditBalance: newDebt.toFixed(2)
+      },
+      ipAddress
+    });
+
+    await client.query('COMMIT');
+
+    return res.status(201).json({
+      message: 'Customer payment recorded successfully',
+      payment: {
+        id: payment.id,
+        paymentNo: payment.payment_no,
+        customerId: payment.customer_id,
+        amount: new Decimal(payment.amount).toFixed(2),
+        paymentMethod: payment.payment_method,
+        referenceNo: payment.reference_no,
+        notes: payment.notes,
+        businessDate: payment.business_date,
+        createdAt: payment.created_at
+      },
+      customer: {
+        id: customer.id,
+        name: customer.name,
+        creditBalance: newDebt.toFixed(2)
+      }
+    });
+  } catch (error: any) {
+    await client.query('ROLLBACK');
+    if (error.code === '23505' && payload.idempotencyKey) {
+      try {
+        const existingPayRes = await pool.query(
+          `SELECT cp.* FROM customer_payments cp WHERE cp.received_by = $1 AND cp.idempotency_key = $2`,
+          [userId, payload.idempotencyKey]
+        );
+        if (existingPayRes.rows.length > 0) {
+          const existing = existingPayRes.rows[0];
+          if (existing.idempotency_hash !== idempotencyHash) {
+            return res.status(409).json({
+              error: 'IDEMPOTENCY_CONFLICT',
+              message: 'Idempotency key has already been used with different payment details.'
+            });
+          }
+          const cust = await pool.query('SELECT id, name, credit_balance FROM customers WHERE id = $1', [customerId]);
+          return res.status(200).json({
+            message: 'Customer payment recorded (idempotent cached response)',
+            payment: {
+              id: existing.id,
+              paymentNo: existing.payment_no,
+              customerId: existing.customer_id,
+              amount: new Decimal(existing.amount).toFixed(2),
+              paymentMethod: existing.payment_method,
+              referenceNo: existing.reference_no,
+              notes: existing.notes,
+              businessDate: existing.business_date,
+              createdAt: existing.created_at
+            },
+            customer: {
+              id: cust.rows[0]?.id,
+              name: cust.rows[0]?.name,
+              creditBalance: new Decimal(cust.rows[0]?.credit_balance || 0).toFixed(2)
+            }
+          });
+        }
+      } catch (cacheErr) {
+        console.error('Customer payment 23505 cache fetch error:', cacheErr);
+      }
+    }
+    console.error('Customer payment error:', error);
+    return res.status(500).json({
+      error: 'INTERNAL_ERROR',
+      message: 'Failed to process customer payment',
+      ...(process.env.NODE_ENV === 'development' ? { details: error.message } : {})
+    });
+  } finally {
+    client.release();
+  }
+});
+
+/**
+ * GET /api/v1/customers/:id/payments
+ * List payment history for a customer
+ */
+router.get('/:id/payments', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  const customerId = String(req.params.id);
+
+  try {
+    const paymentsRes = await pool.query(
+      `SELECT cp.*, u.username as received_by_username
+       FROM customer_payments cp
+       JOIN users u ON cp.received_by = u.id
+       WHERE cp.customer_id = $1
+       ORDER BY cp.created_at DESC`,
+      [customerId]
+    );
+
+    const formatted = paymentsRes.rows.map((p) => ({
+      id: p.id,
+      paymentNo: p.payment_no,
+      amount: new Decimal(p.amount).toFixed(2),
+      paymentMethod: p.payment_method,
+      referenceNo: p.reference_no,
+      notes: p.notes,
+      businessDate: p.business_date,
+      receivedBy: p.received_by_username,
+      createdAt: p.created_at
+    }));
+
+    return res.json({ payments: formatted });
+  } catch (error: any) {
+    console.error('List customer payments error:', error);
+    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to retrieve customer payments' });
+  }
+});
+
+/**
+ * GET /api/v1/customers/:id/ledger
+ * List ledger history for a customer
+ */
+router.get('/:id/ledger', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  const customerId = String(req.params.id);
+
+  try {
+    const ledgerRes = await pool.query(
+      `SELECT cl.*, u.username as created_by_username
+       FROM customer_ledger cl
+       LEFT JOIN users u ON cl.created_by = u.id
+       WHERE cl.customer_id = $1
+       ORDER BY cl.created_at DESC`,
+      [customerId]
+    );
+
+    const formatted = ledgerRes.rows.map((l) => ({
+      id: l.id,
+      entryType: l.entry_type,
+      amount: new Decimal(l.amount).toFixed(2),
+      balanceAfter: new Decimal(l.balance_after).toFixed(2),
+      refType: l.ref_type,
+      refId: l.ref_id,
+      createdBy: l.created_by_username,
+      createdAt: l.created_at
+    }));
+
+    return res.json({ ledger: formatted });
+  } catch (error: any) {
+    console.error('List customer ledger error:', error);
+    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to retrieve customer ledger' });
   }
 });
 

@@ -360,6 +360,21 @@ saleRouter.post('/', async (req: AuthenticatedRequest, res: Response) => {
         });
       }
 
+      // Shared advisory lock on Colombo business date so day-end close cannot race an in-flight sale
+      const todayColombo = getColomboDateFormatted(new Date());
+      await client.query(`SELECT pg_advisory_xact_lock_shared(hashtext($1))`, [`day_end:${todayColombo}`]);
+      const dayCloseCheck = await client.query(
+        `SELECT status FROM day_end_closes WHERE business_date = $1 AND status = 'closed'`,
+        [todayColombo]
+      );
+      if (dayCloseCheck.rows.length > 0) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          error: 'DAY_CLOSED',
+          message: `Cannot record sale: Business date ${todayColombo} has already been closed.`
+        });
+      }
+
       // Load settings
       const settingsRes = await client.query(
         `SELECT key, value FROM settings WHERE key IN ('tax_rate', 'role_discount_limits', 'rx_settings', 'inventory_settings')`
@@ -874,7 +889,7 @@ saleRouter.post('/', async (req: AuthenticatedRequest, res: Response) => {
       return res.status(500).json({
         error: 'INTERNAL_ERROR',
         message: 'Failed to process sale',
-        details: error.message
+        ...(process.env.NODE_ENV === 'development' ? { details: error.message } : {})
       });
     } finally {
       client.release();
@@ -1275,6 +1290,21 @@ saleRouter.post('/:id/void', requireRoles('owner', 'pharmacist'), async (req: Au
       });
     }
 
+    // 4. Check if day is closed (with shared advisory lock)
+    const saleDateColombo = getColomboDateFormatted(new Date(sale.created_at));
+    await client.query(`SELECT pg_advisory_xact_lock_shared(hashtext($1))`, [`day_end:${saleDateColombo}`]);
+    const dayCloseCheck = await client.query(
+      `SELECT status FROM day_end_closes WHERE business_date = $1 AND status = 'closed'`,
+      [saleDateColombo]
+    );
+    if (dayCloseCheck.rows.length > 0) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        error: 'VOID_BLOCKED_DAY_CLOSED',
+        message: `Cannot void sale: business date ${saleDateColombo} has already been closed.`
+      });
+    }
+
     // 4. Reverse stock: insert stock_movements ('void' with positive qty_change)
     const itemsRes = await client.query(
       `SELECT id, product_id, batch_id, quantity::text, unit_selling_price::text
@@ -1359,9 +1389,666 @@ saleRouter.post('/:id/void', requireRoles('owner', 'pharmacist'), async (req: Au
     return res.status(500).json({
       error: 'INTERNAL_ERROR',
       message: 'Failed to void sale',
-      details: error.message
+      ...(process.env.NODE_ENV === 'development' ? { details: error.message } : {})
     });
   } finally {
     client.release();
+  }
+});
+
+// ============================================================================
+// Sales Returns Handlers (Step 7)
+// ============================================================================
+
+const returnItemInputSchema = z.object({
+  saleItemId: z.string().uuid(),
+  quantity: z.number().positive('Quantity must be greater than zero'),
+  isDamaged: z.boolean().default(false),
+  reason: z.string().optional().nullable()
+});
+
+const createReturnSchema = z.object({
+  idempotencyKey: z.string().min(1, 'Idempotency key is required'),
+  refundMethod: z.enum(['cash', 'card', 'credit']),
+  reason: z.string().min(1, 'Reason for return is required'),
+  items: z.array(returnItemInputSchema).min(1, 'At least one item must be returned'),
+  ownerOverrideReason: z.string().optional().nullable()
+});
+
+export function computeReturnPayloadHash(payload: any): string {
+  const canonical = {
+    refundMethod: payload.refundMethod,
+    reason: (payload.reason || '').trim(),
+    items: (payload.items || []).map((i: any) => ({
+      saleItemId: i.saleItemId,
+      quantity: new Decimal(i.quantity).toFixed(2),
+      isDamaged: Boolean(i.isDamaged)
+    })).sort((a: any, b: any) => a.saleItemId.localeCompare(b.saleItemId))
+  };
+  return crypto.createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+}
+
+/**
+ * Format sales return DTO ensuring strict cashier cost-price masking
+ */
+function formatReturnDto(salesReturn: any, items: any[], userRole: string) {
+  const isCashier = userRole === 'cashier';
+
+  return {
+    id: salesReturn.id,
+    returnNo: salesReturn.return_no,
+    originalSaleId: salesReturn.original_sale_id,
+    refundAmount: new Decimal(salesReturn.refund_amount).toFixed(2),
+    balanceDueReduction: new Decimal(salesReturn.balance_due_reduction || 0).toFixed(2),
+    refundPaymentType: salesReturn.refund_payment_type,
+    reason: salesReturn.reason,
+    ownerOverrideReason: salesReturn.owner_override_reason || null,
+    processedBy: salesReturn.processed_by,
+    businessDate: typeof salesReturn.business_date === 'string' ? salesReturn.business_date : salesReturn.business_date?.toISOString?.()?.split('T')[0],
+    createdAt: salesReturn.created_at,
+    items: items.map((it) => {
+      const base: any = {
+        id: it.id,
+        saleItemId: it.sale_item_id,
+        productId: it.product_id,
+        productName: it.product_name,
+        batchId: it.batch_id,
+        batchNo: it.batch_no,
+        quantity: new Decimal(it.quantity).toFixed(2),
+        refundUnitPrice: new Decimal(it.refund_unit_price).toFixed(2),
+        lineTotal: new Decimal(it.line_total).toFixed(2),
+        isDamaged: it.is_damaged,
+        isRestocked: it.is_restocked
+      };
+      if (!isCashier && it.unit_cost_price !== undefined) {
+        base.unitCostPrice = new Decimal(it.unit_cost_price).toFixed(4);
+      }
+      return base;
+    })
+  };
+}
+
+/**
+ * POST /api/v1/sales/:id/returns
+ * Create partial or full return against a sale
+ */
+saleRouter.post('/:id/returns', async (req: AuthenticatedRequest, res: Response) => {
+  const saleId = String(req.params.id);
+  const userRole = req.user!.role;
+  const userId = req.user!.id;
+  const ipAddress = getClientIp(req);
+
+  const parseResult = createReturnSchema.safeParse(req.body);
+  if (!parseResult.success) {
+    return res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      details: parseResult.error.format()
+    });
+  }
+
+  const payload = parseResult.data;
+  const idempotencyHash = computeReturnPayloadHash(payload);
+
+  // Reject duplicate saleItemId in one request
+  const seenItemIds = new Set<string>();
+  for (const it of payload.items) {
+    if (seenItemIds.has(it.saleItemId)) {
+      return res.status(400).json({
+        error: 'DUPLICATE_SALE_ITEM',
+        message: `Duplicate saleItemId '${it.saleItemId}' in return request. Combine quantities into a single line.`
+      });
+    }
+    seenItemIds.add(it.saleItemId);
+  }
+
+  // Sort items deterministically by saleItemId before locking
+  const sortedItems = [...payload.items].sort((a, b) => a.saleItemId.localeCompare(b.saleItemId));
+
+  // Helper to fetch cached idempotent return response
+  async function fetchCachedReturn() {
+    const existingReturnRes = await pool.query(
+      `SELECT sr.*, u.username as processed_by_username
+       FROM sales_returns sr
+       JOIN users u ON sr.processed_by = u.id
+       WHERE sr.processed_by = $1 AND sr.idempotency_key = $2`,
+      [userId, payload.idempotencyKey]
+    );
+    if (existingReturnRes.rows.length === 0) return null;
+    const existing = existingReturnRes.rows[0];
+    if (existing.idempotency_hash !== idempotencyHash) {
+      return { conflict: true as const };
+    }
+    const itemsRes = await pool.query(
+      `SELECT sri.*, p.id as product_id, p.name as product_name, b.batch_no
+       FROM sales_return_items sri
+       JOIN sale_items si ON sri.sale_item_id = si.id
+       JOIN products p ON si.product_id = p.id
+       JOIN batches b ON sri.batch_id = b.id
+       WHERE sri.sales_return_id = $1`,
+      [existing.id]
+    );
+    return { conflict: false as const, dto: formatReturnDto(existing, itemsRes.rows, userRole) };
+  }
+
+  // Check idempotency cache
+  try {
+    const cached = await fetchCachedReturn();
+    if (cached) {
+      if (cached.conflict) {
+        return res.status(409).json({
+          error: 'IDEMPOTENCY_CONFLICT',
+          message: 'Idempotency key has already been used with different return parameters.'
+        });
+      }
+      return res.status(200).json({
+        message: 'Return transaction completed (idempotent cached response)',
+        salesReturn: cached.dto
+      });
+    }
+  } catch (err: any) {
+    console.error('Return idempotency check error:', err);
+  }
+
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    // 1. Lock sale FOR UPDATE
+    const saleRes = await client.query(
+      `SELECT * FROM sales WHERE id = $1 FOR UPDATE`,
+      [saleId]
+    );
+
+    if (saleRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'NOT_FOUND', message: 'Original sale transaction not found' });
+    }
+
+    const sale = saleRes.rows[0];
+
+    if (sale.status === 'voided') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'SALE_VOIDED', message: 'Cannot return items from a voided sale.' });
+    }
+
+    // 2. Shared advisory lock & check if current business day is closed
+    const todayColombo = getColomboDateFormatted(new Date());
+    await client.query(`SELECT pg_advisory_xact_lock_shared(hashtext($1))`, [`day_end:${todayColombo}`]);
+    const dayCloseCheck = await client.query(
+      `SELECT status FROM day_end_closes WHERE business_date = $1 AND status = 'closed'`,
+      [todayColombo]
+    );
+    if (dayCloseCheck.rows.length > 0) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        error: 'DAY_CLOSED',
+        message: `Cannot record return: Business date ${todayColombo} has already been closed.`
+      });
+    }
+
+    // 3. Load sales_settings: return_window_days, cashier_can_return, cashier_return_max_amount
+    const settingsRes = await client.query(
+      `SELECT value FROM settings WHERE key = 'sales_settings'`
+    );
+    const salesSettings = settingsRes.rows[0]?.value || {};
+    const maxWindowDays = Number(salesSettings.return_window_days ?? 7);
+    const cashierCanReturn = Boolean(salesSettings.cashier_can_return ?? false);
+    const cashierReturnMaxAmount = new Decimal(salesSettings.cashier_return_max_amount ?? 0);
+
+    if (userRole === 'cashier' && !cashierCanReturn) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({
+        error: 'CASHIER_RETURN_DISABLED',
+        message: 'Cashiers are not authorized to process returns. Pharmacist or Owner authorization required.'
+      });
+    }
+
+    const saleColomboDate = getColomboDateFormatted(new Date(sale.created_at));
+    const saleDateObj = new Date(saleColomboDate);
+    const todayDateObj = new Date(todayColombo);
+    const diffMs = todayDateObj.getTime() - saleDateObj.getTime();
+    const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
+
+    let isOwnerWindowOverride = false;
+    let ownerOverrideReason: string | null = null;
+    if (diffDays > maxWindowDays) {
+      if (userRole !== 'owner') {
+        await client.query('ROLLBACK');
+        return res.status(403).json({
+          error: 'RETURN_WINDOW_EXPIRED',
+          message: `The standard return window of ${maxWindowDays} days has elapsed (sale was ${diffDays} days ago). Owner authorization required.`
+        });
+      }
+      if (!payload.ownerOverrideReason || !payload.ownerOverrideReason.trim()) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          error: 'OWNER_OVERRIDE_REASON_REQUIRED',
+          message: 'ownerOverrideReason is required when overriding the return window.'
+        });
+      }
+      isOwnerWindowOverride = true;
+      ownerOverrideReason = payload.ownerOverrideReason.trim();
+    }
+
+    // 3b. Compute exact bill discount share per sale_item (remainder on last line so sum(lineNetTotal) == sale.total_amount)
+    const allSaleItemsRes = await client.query(
+      `SELECT id, line_total FROM sale_items WHERE sale_id = $1 ORDER BY id ASC`,
+      [saleId]
+    );
+    const saleSubtotal = new Decimal(sale.subtotal);
+    const saleBillDiscount = new Decimal(sale.discount_amount || 0);
+    const lineNetTotalMap = new Map<string, Decimal>();
+    let allocatedDiscSum = new Decimal(0);
+
+    for (let idx = 0; idx < allSaleItemsRes.rows.length; idx++) {
+      const row = allSaleItemsRes.rows[idx];
+      const lt = new Decimal(row.line_total);
+      let lineBillDiscShare = new Decimal(0);
+      if (saleSubtotal.gt(0) && saleBillDiscount.gt(0)) {
+        if (idx === allSaleItemsRes.rows.length - 1) {
+          lineBillDiscShare = saleBillDiscount.minus(allocatedDiscSum);
+        } else {
+          lineBillDiscShare = lt.dividedBy(saleSubtotal).times(saleBillDiscount).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+          allocatedDiscSum = allocatedDiscSum.plus(lineBillDiscShare);
+        }
+      }
+      lineNetTotalMap.set(row.id, lt.minus(lineBillDiscShare));
+    }
+
+    // 4. Validate items, check Rx permissions, check over-return limits, and compute refund amounts
+    const processedReturnItems: any[] = [];
+    const runningReturnedByItem = new Map<string, Decimal>();
+    let totalReturnValueDec = new Decimal(0);
+
+    for (const itemInput of sortedItems) {
+      // Lock sale_item FOR UPDATE
+      const siRes = await client.query(
+        `SELECT si.*, p.name as product_name, p.is_rx_required
+         FROM sale_items si
+         JOIN products p ON si.product_id = p.id
+         WHERE si.id = $1 AND si.sale_id = $2
+         FOR UPDATE`,
+        [itemInput.saleItemId, saleId]
+      );
+
+      if (siRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          error: 'INVALID_ITEM',
+          message: `Sale item ${itemInput.saleItemId} does not belong to sale ${saleId}`
+        });
+      }
+
+      const saleItem = siRes.rows[0];
+
+      // Check Rx restriction
+      if (saleItem.is_rx_required && userRole === 'cashier') {
+        await client.query('ROLLBACK');
+        return res.status(403).json({
+          error: 'RX_RETURN_REQUIRES_PHARMACIST',
+          message: `Item '${saleItem.product_name}' requires a prescription (Rx). Returns of Rx medicines can only be authorized by a Pharmacist or Owner.`
+        });
+      }
+
+      // Check cumulative returns (DB + in-request running qty) against originally sold
+      const prevReturnRes = await client.query(
+        `SELECT COALESCE(SUM(quantity), 0) as total_returned,
+                COALESCE(SUM(line_total), 0) as total_refunded
+         FROM sales_return_items
+         WHERE sale_item_id = $1`,
+        [saleItem.id]
+      );
+
+      const origQty = new Decimal(saleItem.quantity);
+      const dbReturned = new Decimal(prevReturnRes.rows[0].total_returned);
+      const dbRefunded = new Decimal(prevReturnRes.rows[0].total_refunded);
+      const inReqReturned = runningReturnedByItem.get(saleItem.id) || new Decimal(0);
+      const prevReturned = dbReturned.plus(inReqReturned);
+      const maxReturnable = origQty.minus(prevReturned);
+      const requestedQty = new Decimal(itemInput.quantity);
+
+      if (requestedQty.gt(maxReturnable)) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          error: 'OVER_RETURN',
+          message: `Cannot return ${requestedQty.toFixed(2)} units of '${saleItem.product_name}'. Originally sold: ${origQty.toFixed(2)}, previously returned: ${prevReturned.toFixed(2)}, max returnable: ${maxReturnable.toFixed(2)}.`
+        });
+      }
+
+      runningReturnedByItem.set(saleItem.id, inReqReturned.plus(requestedQty));
+
+      // Exact remainder rounding: if returning all remaining qty of this line, refund = lineNetTotal - dbRefunded
+      const lineNetTotal = lineNetTotalMap.get(saleItem.id) ?? new Decimal(saleItem.line_total);
+      const remainingLineNet = Decimal.max(0, lineNetTotal.minus(dbRefunded));
+      let itemRefundTotal: Decimal;
+      if (prevReturned.plus(requestedQty).equals(origQty)) {
+        itemRefundTotal = remainingLineNet;
+      } else {
+        const unitNet = lineNetTotal.dividedBy(origQty);
+        itemRefundTotal = Decimal.min(
+          remainingLineNet,
+          unitNet.times(requestedQty).toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+        );
+      }
+
+      const refundUnitPrice = itemRefundTotal.dividedBy(requestedQty).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      totalReturnValueDec = totalReturnValueDec.plus(itemRefundTotal);
+
+      processedReturnItems.push({
+        saleItemId: saleItem.id,
+        productId: saleItem.product_id,
+        productName: saleItem.product_name,
+        batchId: saleItem.batch_id,
+        quantity: requestedQty,
+        refundUnitPrice,
+        lineTotal: itemRefundTotal,
+        unitCostPrice: new Decimal(saleItem.unit_cost_price || 0),
+        isDamaged: Boolean(itemInput.isDamaged),
+        isRestocked: !itemInput.isDamaged
+      });
+    }
+
+    // 4b. Enforce cashier per-return amount cap
+    if (userRole === 'cashier' && totalReturnValueDec.gt(cashierReturnMaxAmount)) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({
+        error: 'CASHIER_RETURN_CAP_EXCEEDED',
+        message: `Return value (${totalReturnValueDec.toFixed(2)}) exceeds cashier per-return limit (${cashierReturnMaxAmount.toFixed(2)}).`
+      });
+    }
+
+    // 5. Enforce refund rules (per-method cap, balance_due reduction first, credit_balance >= 0)
+    const origPaymentsRes = await client.query(
+      `SELECT payment_type, COALESCE(SUM(amount), 0) as paid_amount
+       FROM payments
+       WHERE sale_id = $1
+       GROUP BY payment_type`,
+      [saleId]
+    );
+    const paidByMethodMap = new Map<string, Decimal>();
+    for (const row of origPaymentsRes.rows) {
+      paidByMethodMap.set(row.payment_type, new Decimal(row.paid_amount));
+    }
+
+    const priorReturnsRes = await client.query(
+      `SELECT refund_payment_type,
+              COALESCE(SUM(refund_amount), 0) as refunded_amount,
+              COALESCE(SUM(balance_due_reduction), 0) as balance_reduced
+       FROM sales_returns
+       WHERE original_sale_id = $1
+       GROUP BY refund_payment_type`,
+      [saleId]
+    );
+    const priorRefundByMethodMap = new Map<string, Decimal>();
+    let totalPriorBalanceReduced = new Decimal(0);
+    for (const row of priorReturnsRes.rows) {
+      priorRefundByMethodMap.set(row.refund_payment_type, new Decimal(row.refunded_amount));
+      totalPriorBalanceReduced = totalPriorBalanceReduced.plus(new Decimal(row.balance_reduced || 0));
+    }
+
+    const remainingSaleBalanceDue = Decimal.max(
+      0,
+      new Decimal(sale.balance_due || 0).minus(totalPriorBalanceReduced)
+    );
+
+    const balanceDueReduction = remainingSaleBalanceDue.gt(0)
+      ? Decimal.min(totalReturnValueDec, remainingSaleBalanceDue)
+      : new Decimal(0);
+    const remainderTenderRefund = totalReturnValueDec.minus(balanceDueReduction);
+
+    let actualMethodRefundDec = remainderTenderRefund;
+
+    if (payload.refundMethod === 'cash' || payload.refundMethod === 'card') {
+      const paidForMethod = paidByMethodMap.get(payload.refundMethod) || new Decimal(0);
+      const priorRefundForMethod = priorRefundByMethodMap.get(payload.refundMethod) || new Decimal(0);
+      const remainingRefundableForMethod = paidForMethod.minus(priorRefundForMethod);
+
+      if (paidForMethod.lte(0)) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          error: 'REFUND_METHOD_MISMATCH',
+          message: `Cannot refund via '${payload.refundMethod}' because no '${payload.refundMethod}' payment was recorded on this sale.`
+        });
+      }
+
+      if (remainderTenderRefund.gt(remainingRefundableForMethod)) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          error: 'REFUND_METHOD_EXCEEDS_PAID',
+          message: `Requested '${payload.refundMethod}' refund (${remainderTenderRefund.toFixed(2)}) exceeds remaining refundable '${payload.refundMethod}' amount (${remainingRefundableForMethod.toFixed(2)}).`
+        });
+      }
+    } else if (payload.refundMethod === 'credit') {
+      if (!sale.customer_id) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          error: 'CUSTOMER_REQUIRED_FOR_CREDIT_REFUND',
+          message: 'Cannot refund as Store Credit for an anonymous walk-in customer. Cash or card refund required.'
+        });
+      }
+      // Credit refund reduces customer's outstanding credit_balance; must not drive credit_balance negative
+      actualMethodRefundDec = totalReturnValueDec;
+    }
+
+    // Lock customer if credit_balance will be reduced (either balanceDueReduction > 0 or refundMethod === 'credit')
+    const totalLedgerReduction = payload.refundMethod === 'credit'
+      ? totalReturnValueDec
+      : balanceDueReduction;
+
+    let currentCustDebt: Decimal | null = null;
+    if (totalLedgerReduction.gt(0)) {
+      if (!sale.customer_id) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          error: 'CUSTOMER_REQUIRED_FOR_CREDIT_REFUND',
+          message: 'Customer record required to reduce balance_due.'
+        });
+      }
+      const custRes = await client.query(
+        `SELECT credit_balance FROM customers WHERE id = $1 FOR UPDATE`,
+        [sale.customer_id]
+      );
+      currentCustDebt = new Decimal(custRes.rows[0].credit_balance);
+      if (currentCustDebt.minus(totalLedgerReduction).lt(0)) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          error: 'CREDIT_REFUND_EXCEEDS_BALANCE',
+          message: `Credit refund (${totalLedgerReduction.toFixed(2)}) exceeds customer's current credit balance (${currentCustDebt.toFixed(2)}) and cannot drive credit balance negative.`
+        });
+      }
+    }
+
+    // 6. Generate return number atomically via bill_sequences (RET:YYYYMMDD)
+    const seqKey = `RET:${todayColombo.replace(/-/g, '')}`;
+    const seqRes = await client.query(
+      `INSERT INTO bill_sequences (sequence_key, current_number)
+       VALUES ($1, 1)
+       ON CONFLICT (sequence_key) DO UPDATE
+       SET current_number = bill_sequences.current_number + 1
+       RETURNING current_number`,
+      [seqKey]
+    );
+    const returnSeqNumber = seqRes.rows[0].current_number;
+    const returnNo = `RET-${todayColombo.replace(/-/g, '')}-${String(returnSeqNumber).padStart(4, '0')}`;
+
+    // 7. Insert into sales_returns
+    const insertReturnRes = await client.query(
+      `INSERT INTO sales_returns (
+         original_sale_id, return_no, refund_amount, balance_due_reduction, refund_payment_type,
+         reason, owner_override_reason, processed_by, idempotency_key, idempotency_hash, business_date
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+       RETURNING *`,
+      [
+        saleId,
+        returnNo,
+        actualMethodRefundDec.toFixed(2),
+        balanceDueReduction.toFixed(2),
+        payload.refundMethod,
+        payload.reason.trim(),
+        ownerOverrideReason,
+        userId,
+        payload.idempotencyKey,
+        idempotencyHash,
+        todayColombo
+      ]
+    );
+
+    const createdReturn = insertReturnRes.rows[0];
+    const createdReturnItems: any[] = [];
+
+    // 8. Insert sales_return_items and restore stock for non-damaged items
+    for (const item of processedReturnItems) {
+      const itemRes = await client.query(
+        `INSERT INTO sales_return_items (
+           sales_return_id, sale_item_id, batch_id, quantity,
+           refund_unit_price, line_total, unit_cost_price, is_damaged, is_restocked
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         RETURNING *`,
+        [
+          createdReturn.id,
+          item.saleItemId,
+          item.batchId,
+          item.quantity.toFixed(2),
+          item.refundUnitPrice.toFixed(2),
+          item.lineTotal.toFixed(2),
+          item.unitCostPrice.toFixed(4),
+          item.isDamaged,
+          item.isRestocked
+        ]
+      );
+
+      // Stock goes back to ORIGINAL batch via stock_movements (sales_return) unless marked damaged
+      if (item.isRestocked) {
+        await client.query(
+          `INSERT INTO stock_movements (
+             batch_id, movement_type, qty_change, ref_type, ref_id, created_by
+           ) VALUES ($1, 'sales_return', $2, 'sales_return', $3, $4)`,
+          [
+            item.batchId,
+            item.quantity.toNumber(),
+            createdReturn.id,
+            userId
+          ]
+        );
+      }
+
+      createdReturnItems.push({
+        ...itemRes.rows[0],
+        product_name: item.productName
+      });
+    }
+
+    // 9. Post to customer_ledger if balance_due_reduction > 0 or refundMethod === 'credit'
+    if (totalLedgerReduction.gt(0) && sale.customer_id && currentCustDebt !== null) {
+      const newDebt = currentCustDebt.minus(totalLedgerReduction);
+
+      await client.query(
+        `INSERT INTO customer_ledger (
+           customer_id, entry_type, amount, balance_after, ref_type, ref_id, created_by
+         ) VALUES ($1, 'return_refund', $2, $3, 'sales_return', $4, $5)`,
+        [
+          sale.customer_id,
+          totalLedgerReduction.negated().toFixed(2), // Negative reduces debt
+          newDebt.toFixed(2),
+          createdReturn.id,
+          userId
+        ]
+      );
+    }
+
+    // 10. Audit logging in same transaction
+    await logAuditWithClient(client, {
+      userId,
+      action: 'SALE_RETURN',
+      entity: 'SALES_RETURN',
+      entityId: createdReturn.id,
+      beforeState: { saleId, status: sale.status },
+      afterState: {
+        returnNo: createdReturn.return_no,
+        refundAmount: actualMethodRefundDec.toFixed(2),
+        balanceDueReduction: balanceDueReduction.toFixed(2),
+        refundMethod: payload.refundMethod,
+        itemsCount: createdReturnItems.length,
+        restockedCount: createdReturnItems.filter((i) => i.is_restocked).length,
+        ...(isOwnerWindowOverride ? { ownerOverride: true, ownerOverrideReason } : {})
+      },
+      ipAddress
+    });
+
+    await client.query('COMMIT');
+
+    return res.status(201).json({
+      message: 'Sales return processed successfully',
+      salesReturn: formatReturnDto(createdReturn, createdReturnItems, userRole)
+    });
+  } catch (error: any) {
+    await client.query('ROLLBACK');
+    if (error.code === '23505') {
+      try {
+        const cached = await fetchCachedReturn();
+        if (cached) {
+          if (cached.conflict) {
+            return res.status(409).json({
+              error: 'IDEMPOTENCY_CONFLICT',
+              message: 'Idempotency key has already been used with different return parameters.'
+            });
+          }
+          return res.status(200).json({
+            message: 'Return transaction completed (idempotent cached response)',
+            salesReturn: cached.dto
+          });
+        }
+      } catch (cacheErr) {
+        console.error('Return 23505 cache fetch error:', cacheErr);
+      }
+    }
+    console.error('Process sales return error:', error);
+    return res.status(500).json({
+      error: 'INTERNAL_ERROR',
+      message: 'Failed to process sales return',
+      ...(process.env.NODE_ENV === 'development' ? { details: error.message } : {})
+    });
+  } finally {
+    client.release();
+  }
+});
+
+/**
+ * GET /api/v1/sales/:id/returns
+ * List all returns processed for a given sale
+ */
+saleRouter.get('/:id/returns', async (req: AuthenticatedRequest, res: Response) => {
+  const saleId = String(req.params.id);
+  const userRole = req.user!.role;
+
+  try {
+    const returnsRes = await pool.query(
+      `SELECT sr.*, u.username as processed_by_username
+       FROM sales_returns sr
+       JOIN users u ON sr.processed_by = u.id
+       WHERE sr.original_sale_id = $1
+       ORDER BY sr.created_at DESC`,
+      [saleId]
+    );
+
+    const returnsWithItems = [];
+    for (const ret of returnsRes.rows) {
+      const itemsRes = await pool.query(
+        `SELECT sri.*, p.name as product_name, b.batch_no
+         FROM sales_return_items sri
+         JOIN sale_items si ON sri.sale_item_id = si.id
+         JOIN products p ON si.product_id = p.id
+         JOIN batches b ON sri.batch_id = b.id
+         WHERE sri.sales_return_id = $1`,
+        [ret.id]
+      );
+      returnsWithItems.push(formatReturnDto(ret, itemsRes.rows, userRole));
+    }
+
+    return res.json({ returns: returnsWithItems });
+  } catch (error: any) {
+    console.error('Get sale returns error:', error);
+    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to retrieve returns for sale' });
   }
 });

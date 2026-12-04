@@ -17,6 +17,8 @@ import { reportRouter } from './routes/report.routes.js';
 import { settingsRouter } from './routes/settings.routes.js';
 import { saleRouter } from './routes/sale.routes.js';
 import { holdBillRouter } from './routes/hold-bill.routes.js';
+import { supplierReturnRouter } from './routes/supplier-return.routes.js';
+import { dayEndRouter } from './routes/day-end.routes.js';
 import { authenticate } from './middleware/auth.js';
 import { assertAppRoleSecurity } from './db/pool.js';
 
@@ -37,7 +39,15 @@ app.use(helmet({
 }));
 
 app.use(cors({
-  origin: env.CLIENT_URL,
+  origin: env.NODE_ENV === 'production' 
+    ? env.CLIENT_URL 
+    : (origin, callback) => {
+        if (!origin || /^http:\/\/localhost:\d+$/.test(origin) || origin === env.CLIENT_URL) {
+          callback(null, true);
+        } else {
+          callback(new Error('Not allowed by CORS'));
+        }
+      },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization']
@@ -85,22 +95,26 @@ app.use('/api/v1/reports', reportRouter);
 app.use('/api/v1/settings', settingsRouter);
 app.use('/api/v1/sales', saleRouter);
 app.use('/api/v1/hold-bills', holdBillRouter);
+app.use('/api/v1/supplier-returns', supplierReturnRouter);
+app.use('/api/v1/day-end', dayEndRouter);
 
-// Test endpoint for role-based data masking verification
-app.get('/api/v1/test/price-visibility', authenticate, async (_req, res) => {
-  // Returns payload containing cost prices
-  return res.json({
-    product: 'Panadol 500mg',
-    batch_no: 'B-PAN-01',
-    mrp: '4.00',
-    cost_price: '2.50',
-    batches: [
-      { id: '1', batch_no: 'B-01', unit_cost_price: '2.50', unit_selling_price: '4.00' }
-    ]
+// Test endpoint for role-based data masking verification (Non-production only)
+if (env.NODE_ENV !== 'production') {
+  app.get('/api/v1/test/price-visibility', authenticate, async (_req, res) => {
+    // Returns payload containing cost prices
+    return res.json({
+      product: 'Panadol 500mg',
+      batch_no: 'B-PAN-01',
+      mrp: '4.00',
+      cost_price: '2.50',
+      batches: [
+        { id: '1', batch_no: 'B-01', unit_cost_price: '2.50', unit_selling_price: '4.00' }
+      ]
+    });
   });
-});
+}
 
-if (env.NODE_ENV !== 'test' || process.env.PLAYWRIGHT === 'true') {
+if ((env.NODE_ENV !== 'test' || process.env.PLAYWRIGHT === 'true') && !process.env.VITEST) {
   app.listen(port, () => {
     console.log(`🚀 Pharmacy POS API server running on port ${port} [Timezone: ${env.TIMEZONE}]`);
   });

@@ -4,9 +4,11 @@ import { api } from '../utils/api.js';
 import { formatMoney } from '../utils/cartMath.js';
 import { SaleSummary, ReceiptData } from '../types/pos.js';
 import { ReceiptModal } from './ReceiptModal.js';
+import { ReturnModal } from './ReturnModal.js';
 import {
   Printer,
   Ban,
+  RotateCcw,
   AlertCircle,
   Loader2
 } from 'lucide-react';
@@ -27,6 +29,9 @@ export const SalesHistoryView: React.FC = () => {
   // Receipt Modal State
   const [activeReceipt, setActiveReceipt] = useState<ReceiptData | null>(null);
   const [isReceiptOpen, setIsReceiptOpen] = useState<boolean>(false);
+
+  // Return Modal State
+  const [returnSaleTarget, setReturnSaleTarget] = useState<SaleSummary | null>(null);
 
   // Void Modal State
   const [voidSaleTarget, setVoidSaleTarget] = useState<SaleSummary | null>(null);
@@ -247,6 +252,19 @@ export const SalesHistoryView: React.FC = () => {
                           <span>Receipt</span>
                         </button>
 
+                        {/* Return button - active sales */}
+                        {!isVoided && (
+                          <button
+                            type="button"
+                            onClick={() => setReturnSaleTarget(sale)}
+                            title="Process partial or full items return"
+                            className="px-2 py-1 text-[11px] bg-amber-50 hover:bg-amber-100 text-amber-800 rounded border border-amber-200 font-semibold inline-flex items-center space-x-1"
+                          >
+                            <RotateCcw className="w-3 h-3 text-amber-700" />
+                            <span>Return</span>
+                          </button>
+                        )}
+
                         {/* Void button - Owner & Pharmacist ONLY, on active sales */}
                         {canVoid && !isVoided && (
                           <button
@@ -278,6 +296,14 @@ export const SalesHistoryView: React.FC = () => {
         receipt={activeReceipt}
         isOpen={isReceiptOpen}
         onClose={() => setIsReceiptOpen(false)}
+      />
+
+      {/* Sales Return Modal */}
+      <ReturnModal
+        isOpen={!!returnSaleTarget}
+        onClose={() => setReturnSaleTarget(null)}
+        sale={returnSaleTarget}
+        onReturnSuccess={loadSales}
       />
 
       {/* Void Confirmation Modal */}
