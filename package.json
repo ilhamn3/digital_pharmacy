@@ -13,6 +13,7 @@
     "db:seed": "npm --workspace=db run seed",
     "db:seed:reference": "npm --workspace=db run seed:reference",
     "db:seed:demo": "npm --workspace=db run seed:demo",
+    "db:seed:sales-history": "npm --workspace=db run seed:sales-history --",
     "bootstrap:owner": "npm --workspace=db run bootstrap:owner --",
     "test:db:reset": "tsx db/scripts/test-db-reset.ts",
     "dev:api": "npm --workspace=apps/api run dev",
