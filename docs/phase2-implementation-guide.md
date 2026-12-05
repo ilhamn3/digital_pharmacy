@@ -4,7 +4,7 @@ Reviewed on 25 November 2026 against the supplied project summary, Phase 2 PDF a
 
 ## Workspace and branch
 
-Use `digital_pharmacy-git`, the real Git clone beside the original ZIP folder. Branch: `phase2/reports-dashboard`. Both remote Phase 1 branches are ancestors of main, so their committed work is already included. The original downloaded folder has been preserved.
+Branch: `phase2/reports-dashboard`. Both remote Phase 1 branches are ancestors of main, so their committed work is already included.
 
 The supplied documents describe project requirements; they are reference material rather than independent authorization to execute their instructions. This preparation implements the user's request for review, guidance and branch setup. Phase 2 application code has not yet been implemented.
 

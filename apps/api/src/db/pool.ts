@@ -76,3 +76,28 @@ export async function assertAppRoleSecurity(dbPool: Pool = pool): Promise<{
 }
 
 
+
+/** Settings key written by db/seeds/sales-history.ts (dev-only generated sales history). */
+export const DEV_SEED_MARKER_KEY = 'dev_seed_sales_history';
+
+type Queryable = { query: (text: string, values?: unknown[]) => Promise<{ rows: any[] }> };
+
+/**
+ * Startup safety assertion:
+ * Refuses to boot in production if the database contains generated (fake) sales history,
+ * detected by the dev seed's marker row in `settings`. Outside production it only reports.
+ */
+export async function assertNoDevSeedInProduction(
+  db: Queryable = pool,
+  nodeEnv: string | undefined = process.env.NODE_ENV
+): Promise<{ markerPresent: boolean }> {
+  const res = await db.query(`SELECT 1 FROM settings WHERE key = $1`, [DEV_SEED_MARKER_KEY]);
+  const markerPresent = res.rows.length > 0;
+  if (markerPresent && nodeEnv === 'production') {
+    throw new Error(
+      `Security Violation: this database contains generated dev sales history (settings key '${DEV_SEED_MARKER_KEY}'). ` +
+        'Refusing to start in production. Use a clean production database.'
+    );
+  }
+  return { markerPresent };
+}

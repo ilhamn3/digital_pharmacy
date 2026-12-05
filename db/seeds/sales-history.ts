@@ -25,6 +25,12 @@
  *
  * Rules:
  *   - Refuses to run when NODE_ENV=production.
+ *   - Refuses to run unless ALLOW_DEV_SEED=yes is set (explicit confirmation).
+ *   - Refuses to run unless the connected database name is on the allow-list
+ *     (default: pharmacy_pos, pharmacy_dev, pharmacy_test; override with
+ *     DEV_SEED_ALLOWED_DATABASES as a comma-separated list).
+ *   - The API refuses to boot in production if this seed's marker row exists
+ *     (see assertNoDevSeedInProduction in apps/api/src/db/pool.ts).
  *   - Idempotent: writes a marker row to `settings` (key `dev_seed_sales_history`)
  *     in the same transaction. If the marker exists the script does nothing.
  *     Financial tables are append-only (no deletes), so to regenerate, rebuild
@@ -35,9 +41,15 @@
  *     the same data (including UUIDs).
  *   - Audit log rows are NOT written for generated history.
  *
- * Usage:
- *   npm run db:seed:sales-history
- *   npm run db:seed:sales-history -- --months=6 --end=2026-12-03 --seed=42 --bills-per-day=165
+ * KEEP IN SYNC: this file re-implements the money and stock rules of
+ *   POST /sales (FEFO, discounts, tax, payments, credit), POST /sales/:id/void,
+ *   POST /sales/:id/return (bill-discount allocation, refund methods),
+ *   customer repayments and GRN unit-cost rounding. When those rules change in
+ *   apps/api/src/routes/*.ts, update this generator and its tests too.
+ *
+ * Usage (PowerShell):
+ *   $env:ALLOW_DEV_SEED = 'yes'; npm run db:seed:sales-history
+ *   $env:ALLOW_DEV_SEED = 'yes'; npm run db:seed:sales-history -- --months=6 --end=2026-12-03 --seed=42 --bills-per-day=165
  */
 import { Pool } from 'pg';
 import Decimal from 'decimal.js';
@@ -52,6 +64,38 @@ dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
 export const SALES_HISTORY_MARKER_KEY = 'dev_seed_sales_history';
 export const SALES_HISTORY_VERSION = 1;
+export const DEFAULT_ALLOWED_DATABASES = ['pharmacy_pos', 'pharmacy_dev', 'pharmacy_test'];
+
+/** Database names the generator may write to (DEV_SEED_ALLOWED_DATABASES overrides the default). */
+export function allowedSeedDatabases(env: NodeJS.ProcessEnv = process.env): string[] {
+  const configured = (env.DEV_SEED_ALLOWED_DATABASES || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return configured.length > 0 ? configured : DEFAULT_ALLOWED_DATABASES;
+}
+
+/**
+ * Throws unless it is safe to write generated history to the connected database:
+ * not production, explicitly confirmed with ALLOW_DEV_SEED=yes, and an allow-listed database name.
+ */
+export async function assertDevSeedAllowed(db: Queryable, env: NodeJS.ProcessEnv = process.env): Promise<string> {
+  if (env.NODE_ENV === 'production') {
+    throw new Error('Refusing to run the sales history generator in production (NODE_ENV=production).');
+  }
+  if (env.ALLOW_DEV_SEED !== 'yes') {
+    throw new Error('Refusing to run the sales history generator: set ALLOW_DEV_SEED=yes to confirm this is a development database.');
+  }
+  const dbName: string = (await db.query('SELECT current_database() AS name')).rows[0].name;
+  const allowed = allowedSeedDatabases(env);
+  if (!allowed.includes(dbName)) {
+    throw new Error(
+      `Refusing to run the sales history generator on database '${dbName}': not in the allow-list (${allowed.join(', ')}). ` +
+        'Set DEV_SEED_ALLOWED_DATABASES to change the list.'
+    );
+  }
+  return dbName;
+}
 
 export interface SalesHistoryOptions {
   /** Number of months of history ending on `endDate`. Default 6. */
@@ -470,6 +514,8 @@ export async function generateSalesHistory(db: Queryable, options: SalesHistoryO
     throw new Error(`endDate ${endDate} must be before today (${todayColombo()} Colombo) so generated bill numbers never collide with live billing.`);
   }
   const startDate = addDays(addMonths(endDate, -months), 1);
+
+  await assertDevSeedAllowed(db);
 
   // One generator at a time, and never twice.
   await db.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [SALES_HISTORY_MARKER_KEY]);

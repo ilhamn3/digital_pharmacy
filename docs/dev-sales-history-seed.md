@@ -9,8 +9,11 @@ npm run db:migrate
 npm run db:setup-role
 npm run db:seed:reference
 npm run db:seed:demo          # users are required (owner, pharmacist, cashier)
+$env:ALLOW_DEV_SEED = 'yes'   # explicit confirmation, required
 npm run db:seed:sales-history
 ```
+
+On macOS or Linux: `ALLOW_DEV_SEED=yes npm run db:seed:sales-history`.
 
 Options (all optional):
 
@@ -28,12 +31,30 @@ Measured with `--bills-per-day=140`: 23,823 bills, 50,652 sale lines, 264 return
 ## Safety rules
 
 - Refuses to run when `NODE_ENV=production`.
+- Refuses to run unless `ALLOW_DEV_SEED=yes` is set.
+- Refuses to run unless the connected database name is on the allow-list: `pharmacy_pos`, `pharmacy_dev`, `pharmacy_test` by default. Set `DEV_SEED_ALLOWED_DATABASES` (comma-separated) to change it.
+- The API refuses to boot in production if the marker row `dev_seed_sales_history` exists in `settings` (`assertNoDevSeedInProduction` in `apps/api/src/db/pool.ts`), so a database with generated history can never serve live trading.
 - **Idempotent.** It writes a marker to `settings` (key `dev_seed_sales_history`, with the seed, window and counts) in the same transaction. If the marker exists, it does nothing.
 - Refuses to run if any sales already exist in the target date range.
 - **One transaction.** Either everything is written or nothing is. Deferred integrity triggers run at commit.
 - **Deterministic.** The same seed, end date, months and bills/day produce the same rows, including UUIDs.
 - Financial tables are append-only, so it cannot clean up after itself. To regenerate, rebuild the database: `docker compose down -v`, then run the commands above again.
 - It does not write `audit_logs` rows for generated history.
+
+## Keep it in sync with the app
+
+The generator re-implements the money and stock rules of these endpoints rather than calling them (calling them would stamp every row with today's date):
+
+| Rule | Source |
+| --- | --- |
+| FEFO allocation, item and bill discounts, role discount limits, tax, payments, credit limit, bill numbers | `POST /sales` in `apps/api/src/routes/sale.routes.ts` |
+| Void: stock restored, credit reversed | `POST /sales/:id/void` |
+| Returns: bill-discount allocation, refund methods, balance-due reduction, damaged items | `POST /sales/:id/return` |
+| Repayments and receipt numbers | `apps/api/src/routes/customer.routes.ts` |
+| GRN unit cost `ROUND(pack_cost / pack_size, 4)` | `apps/api/src/routes/purchase.routes.ts` |
+| Supplier payments | `apps/api/src/routes/supplier.routes.ts` |
+
+**When any of these rules change, update `db/seeds/sales-history.ts` and its tests in the same PR.** Otherwise the generated history drifts from what the real app would record and report tests stop reflecting production behaviour.
 
 ## What it generates
 
@@ -72,4 +93,6 @@ Measured with `--bills-per-day=140`: 23,823 bills, 50,652 sale lines, 264 return
 - customer and supplier ledgers reconcile to balances; credit and void ledger entries match the sales
 - gap-free bill numbers on the Colombo date; after-midnight sales land on the Colombo date
 - the 1000.00 / 30 / 7 units = 233.33 case
-- idempotency, overlap refusal, determinism, option validation and the production guard
+- idempotency, overlap refusal, determinism, option validation, the production guard, the `ALLOW_DEV_SEED` confirmation and the database allow-list
+
+`apps/api/test/dev_seed_guard.test.ts` checks that the API's production boot guard refuses a database holding the marker.

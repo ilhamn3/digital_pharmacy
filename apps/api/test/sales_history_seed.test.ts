@@ -14,6 +14,9 @@ import { spawnSync } from 'child_process';
 import path from 'path';
 import {
   generateSalesHistory,
+  assertDevSeedAllowed,
+  allowedSeedDatabases,
+  DEFAULT_ALLOWED_DATABASES,
   SALES_HISTORY_MARKER_KEY,
   SalesHistoryOptions,
   SalesHistoryResult
@@ -51,11 +54,19 @@ const rangeSales = `s.created_at >= ('${FROM}'::date)::timestamp AT TIME ZONE 'A
 describe('Sales history seed generator (dev only)', () => {
   let pool: Pool;
 
+  const savedEnv = { ALLOW_DEV_SEED: process.env.ALLOW_DEV_SEED, DEV_SEED_ALLOWED_DATABASES: process.env.DEV_SEED_ALLOWED_DATABASES };
+
   beforeAll(() => {
     pool = new Pool({ connectionString });
+    process.env.ALLOW_DEV_SEED = 'yes';
+    delete process.env.DEV_SEED_ALLOWED_DATABASES;
   });
 
   afterAll(async () => {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
     await pool.end();
   });
 
@@ -264,6 +275,40 @@ describe('Sales history seed generator (dev only)', () => {
       await expect(generateSalesHistory(c, { ...OPTIONS, months: 0 })).rejects.toThrow(/months/);
       const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Colombo' }).format(new Date());
       await expect(generateSalesHistory(c, { ...OPTIONS, endDate: today })).rejects.toThrow(/must be before today/);
+    });
+  });
+
+  it('refuses to run without the ALLOW_DEV_SEED=yes confirmation, and writes nothing', async () => {
+    await inRolledBackTx(pool, async (c) => {
+      const before = (await c.query(`SELECT count(*)::int AS n FROM sales`)).rows[0].n;
+      for (const value of [undefined, '', 'true', 'YES']) {
+        await expect(assertDevSeedAllowed(c, { ...process.env, ALLOW_DEV_SEED: value })).rejects.toThrow(/ALLOW_DEV_SEED=yes/);
+      }
+      process.env.ALLOW_DEV_SEED = 'no';
+      try {
+        await expect(generateSalesHistory(c, OPTIONS)).rejects.toThrow(/ALLOW_DEV_SEED=yes/);
+      } finally {
+        process.env.ALLOW_DEV_SEED = 'yes';
+      }
+      expect((await c.query(`SELECT count(*)::int AS n FROM sales`)).rows[0].n).toBe(before);
+    });
+  });
+
+  it('refuses to run on a database that is not on the allow-list', async () => {
+    expect(allowedSeedDatabases({})).toEqual(DEFAULT_ALLOWED_DATABASES);
+    expect(allowedSeedDatabases({ DEV_SEED_ALLOWED_DATABASES: ' a_dev , b_test ' })).toEqual(['a_dev', 'b_test']);
+    await inRolledBackTx(pool, async (c) => {
+      expect(await assertDevSeedAllowed(c, { ALLOW_DEV_SEED: 'yes' })).toBe('pharmacy_test');
+      await expect(
+        assertDevSeedAllowed(c, { ALLOW_DEV_SEED: 'yes', DEV_SEED_ALLOWED_DATABASES: 'pharmacy_dev' })
+      ).rejects.toThrow(/database 'pharmacy_test': not in the allow-list/);
+      await expect(assertDevSeedAllowed(c, { ALLOW_DEV_SEED: 'yes', NODE_ENV: 'production' })).rejects.toThrow(/production/);
+      process.env.DEV_SEED_ALLOWED_DATABASES = 'pharmacy_live';
+      try {
+        await expect(generateSalesHistory(c, OPTIONS)).rejects.toThrow(/not in the allow-list/);
+      } finally {
+        delete process.env.DEV_SEED_ALLOWED_DATABASES;
+      }
     });
   });
 
