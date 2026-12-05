@@ -1,0 +1,82 @@
+import Decimal from 'decimal.js';
+
+export interface PurchaseLineMathInput {
+  packsReceived: number | string;
+  packSize: number | string;
+  packCost: number | string;
+  mrp: number | string;
+  expiryDate: string; // YYYY-MM-DD
+  batchNo?: string;
+}
+
+export interface PurchaseLineMathResult {
+  quantity: string; // 2 dp
+  unitCostPrice: string; // 4 dp
+  lineTotal: string; // 2 dp
+  warnings: string[];
+  isExpired: boolean;
+}
+
+/**
+ * Converts YYYY-MM month input to the last day of that month (YYYY-MM-DD).
+ */
+export function monthInputToExpiryDate(monthStr: string): string {
+  if (!/^\d{4}-\d{2}$/.test(monthStr)) return monthStr;
+  const [yStr, mStr] = monthStr.split('-');
+  const year = parseInt(yStr, 10);
+  const month = parseInt(mStr, 10);
+  const lastDay = new Date(year, month, 0).getDate();
+  return `${yStr}-${mStr}-${String(lastDay).padStart(2, '0')}`;
+}
+
+export function calculatePurchaseLine(
+  line: PurchaseLineMathInput,
+  referenceDate: Date = new Date()
+): PurchaseLineMathResult {
+  const packs = new Decimal(line.packsReceived || 0);
+  const packSize = new Decimal(line.packSize || 1);
+  const packCost = new Decimal(line.packCost || 0);
+  const mrp = new Decimal(line.mrp || 0);
+
+  const quantityDec = packs.times(packSize).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  const unitCostDec = packSize.gt(0)
+    ? packCost.dividedBy(packSize).toDecimalPlaces(4, Decimal.ROUND_HALF_UP)
+    : new Decimal(0);
+  const lineTotalDec = packs.times(packCost).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+
+  const warnings: string[] = [];
+  let isExpired = false;
+
+  if (mrp.gt(0) && unitCostDec.gt(0) && mrp.lt(unitCostDec)) {
+    warnings.push(
+      `MRP (Rs. ${mrp.toFixed(2)}) is below computed unit cost (Rs. ${unitCostDec.toFixed(4)}).`
+    );
+  }
+
+  if (line.expiryDate && /^\d{4}-\d{2}-\d{2}$/.test(line.expiryDate)) {
+    const today = new Date(referenceDate);
+    today.setHours(0, 0, 0, 0);
+    const exp = new Date(line.expiryDate);
+    const diffDays = Math.ceil((exp.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+    if (diffDays <= 0) {
+      isExpired = true;
+      warnings.push(`Batch${line.batchNo ? ` '${line.batchNo}'` : ''} is already expired (${line.expiryDate}).`);
+    } else if (diffDays <= 90) {
+      warnings.push(`Batch${line.batchNo ? ` '${line.batchNo}'` : ''} expires within ${diffDays} days (${line.expiryDate}).`);
+    }
+  }
+
+  return {
+    quantity: quantityDec.toFixed(2),
+    unitCostPrice: unitCostDec.toFixed(4),
+    lineTotal: lineTotalDec.toFixed(2),
+    warnings,
+    isExpired
+  };
+}
+
+export function calculatePurchaseGrandTotal(lines: PurchaseLineMathInput[]): string {
+  return lines
+    .reduce((acc, l) => acc.plus(new Decimal(calculatePurchaseLine(l).lineTotal)), new Decimal(0))
+    .toFixed(2);
+}
