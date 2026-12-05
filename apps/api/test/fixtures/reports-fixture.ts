@@ -75,6 +75,7 @@ export interface ReportFixture {
 }
 
 export async function createReportFixture(c: PoolClient): Promise<ReportFixture> {
+  await c.query('SET CONSTRAINTS ALL DEFERRED');
   const users = (await c.query(`SELECT DISTINCT ON (role) id, role FROM users WHERE is_active ORDER BY role, created_at`)).rows;
   const u = Object.fromEntries(users.map((r: any) => [r.role, r.id])) as Record<string, string>;
   const owner = u.owner;
@@ -251,4 +252,92 @@ export async function createReportFixture(c: PoolClient): Promise<ReportFixture>
     customer,
     sales: { s1, s2, s3, s4, s5, s6, s7, s8 }
   };
+}
+
+/**
+ * Extra stock for the as-of-now reports, valued in whole cents so bucket deltas are exact.
+ * Use with `today = STOCK_FIXTURE_TODAY` (2024-03-10).
+ *
+ *   RISK (category "Fixture Risk", reorder level 50), opening stock 2024-01-02:
+ *     E1 expiry 2024-03-09 (-1 day, expired)  10 x 1.0000 = 10.00   mrp 2.00
+ *     E2 expiry 2024-03-10 ( 0 days)            3 x 3.3300 =  9.99   mrp 5.00
+ *     E3 expiry 2024-04-09 (30 days)            4 x 2.5000 = 10.00   mrp 4.00
+ *     E4 expiry 2024-04-10 (31 days)            7 x 2.0000 = 14.00   mrp 3.00
+ *     E5 expiry 2024-06-08 (90 days)            4 x 5.5500 = 22.20   mrp 8.00
+ *     E6 expiry 2024-06-09 (91 days)            5 x 1.0000 =  5.00   mrp 2.00
+ *   OUT  (category "Fixture Risk", reorder level 5): no stock at all.
+ *   FAST (category "Fixture Fast"): 30 units, 25 sold on 2024-04-01 -> 5 left, a fast mover.
+ */
+export const STOCK_FIXTURE_TODAY = '2024-03-10';
+
+export interface StockFixture {
+  products: { risk: string; out: string; fast: string };
+  batches: Record<'e1' | 'e2' | 'e3' | 'e4' | 'e5' | 'e6' | 'fast', string>;
+}
+
+export async function createStockFixture(c: PoolClient, base: ReportFixture): Promise<StockFixture> {
+  // createReportFixture ended with SET CONSTRAINTS ALL IMMEDIATE; defer again while writing sales.
+  await c.query('SET CONSTRAINTS ALL DEFERRED');
+  const opening = colombo('2024-01-02', '08:00');
+  const product = async (code: string, category: string, reorder: number) =>
+    (
+      await c.query(
+        `INSERT INTO products (name, generic_name, barcode, category, unit, pack_size, is_rx_required, reorder_level, created_at)
+         VALUES ($1, $1, $2, $3, 'tablet', 1, false, $4, $5) RETURNING id`,
+        [`Report Fixture ${code}`, `RPTFIX-${code}`, category, reorder, opening]
+      )
+    ).rows[0].id as string;
+  const risk = await product('RISK', 'Fixture Risk', 50);
+  const out = await product('OUT', 'Fixture Risk', 5);
+  const fast = await product('FAST', 'Fixture Fast', 5);
+
+  const batch = async (productId: string, no: string, expiry: string, qty: number, cost: string, mrp: string) => {
+    const id = (
+      await c.query(
+        `INSERT INTO batches (product_id, batch_no, expiry_date, cost_price, mrp, initial_quantity, current_quantity, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, 0, $7) RETURNING id`,
+        [productId, no, expiry, cost, mrp, qty, opening]
+      )
+    ).rows[0].id as string;
+    await c.query(
+      `INSERT INTO stock_movements (batch_id, movement_type, qty_change, ref_type, ref_id, created_by, created_at)
+       VALUES ($1, 'opening_stock', $2, 'opening_stock', $1, $3, $4)`,
+      [id, qty, base.users.owner, opening]
+    );
+    return id;
+  };
+  const batches = {
+    e1: await batch(risk, 'RPTFIX-E1', '2024-03-09', 10, '1.0000', '2.00'),
+    e2: await batch(risk, 'RPTFIX-E2', '2024-03-10', 3, '3.3300', '5.00'),
+    e3: await batch(risk, 'RPTFIX-E3', '2024-04-09', 4, '2.5000', '4.00'),
+    e4: await batch(risk, 'RPTFIX-E4', '2024-04-10', 7, '2.0000', '3.00'),
+    e5: await batch(risk, 'RPTFIX-E5', '2024-06-08', 4, '5.5500', '8.00'),
+    e6: await batch(risk, 'RPTFIX-E6', '2024-06-09', 5, '1.0000', '2.00'),
+    fast: await batch(fast, 'RPTFIX-F1', '2030-12-31', 30, '4.0000', '6.00')
+  };
+
+  // FAST: one cash sale of 25 units on 2024-04-01 (outside February, so the February totals are unchanged).
+  const at = colombo('2024-04-01', '10:00');
+  const saleId = (
+    await c.query(
+      `INSERT INTO sales (bill_no, subtotal, discount_amount, tax_amount, total_amount, paid_amount, tendered_amount,
+                          change_amount, balance_due, payment_status, status, cashier_id, created_at)
+       VALUES ('RPTFIX-FAST', 150.00, 0, 0, 150.00, 150.00, 150.00, 0, 0, 'paid', 'completed', $1, $2) RETURNING id`,
+      [base.users.cashier, at]
+    )
+  ).rows[0].id as string;
+  await c.query(
+    `INSERT INTO sale_items (sale_id, product_id, batch_id, quantity, unit_cost_price, unit_selling_price, discount_amount, line_total, created_at)
+     VALUES ($1, $2, $3, 25, 4.0000, 6.00, 0, 150.00, $4)`,
+    [saleId, fast, batches.fast, at]
+  );
+  await c.query(
+    `INSERT INTO stock_movements (batch_id, movement_type, qty_change, ref_type, ref_id, created_by, created_at)
+     VALUES ($1, 'sale', -25, 'sale', $2, $3, $4)`,
+    [batches.fast, saleId, base.users.cashier, at]
+  );
+  await c.query(`INSERT INTO payments (sale_id, payment_type, amount, created_at) VALUES ($1, 'cash', 150.00, $2)`, [saleId, at]);
+  await c.query('SET CONSTRAINTS ALL IMMEDIATE');
+
+  return { products: { risk, out, fast }, batches };
 }

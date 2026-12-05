@@ -8,3 +8,6 @@ export * from './types.js';
 export * from './params.js';
 export * from './summary.js';
 export * from './sales-trend.js';
+export * from './money.js';
+export * from './products.js';
+export * from './stock.js';

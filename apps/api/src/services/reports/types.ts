@@ -11,6 +11,9 @@ export type Money = string;
 /** Percentage as a string with exactly 2 decimals, e.g. "23.31". */
 export type Percent = string;
 
+/** Stock or sold quantity in base units, as a string with exactly 2 decimals, e.g. "12.00". */
+export type Quantity = string;
+
 /** Inclusive range of Asia/Colombo business dates, YYYY-MM-DD. */
 export interface ReportPeriod {
   from: string;
