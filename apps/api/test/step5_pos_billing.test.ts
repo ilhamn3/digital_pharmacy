@@ -75,6 +75,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
         Authorization: `Bearer ${ownerToken}`
       },
       body: JSON.stringify({
+        idempotencyKey: randomUUID(),
         supplierId: testSupplierId,
         invoiceNo,
         purchaseDate: '2026-11-14',

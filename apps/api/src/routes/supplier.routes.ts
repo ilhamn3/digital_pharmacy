@@ -151,6 +151,76 @@ router.get('/:id', async (req: AuthenticatedRequest, res: Response) => {
 });
 
 /**
+ * GET /api/v1/suppliers/:id/ledger
+ * Paginated supplier ledger (Owner / Pharmacist only)
+ */
+router.get('/:id/ledger', async (req: AuthenticatedRequest, res: Response) => {
+  const supplierId = String(req.params.id);
+  const limit = Math.min(parseInt(String(req.query.limit || '50'), 10) || 50, 200);
+  const offset = parseInt(String(req.query.offset || '0'), 10) || 0;
+  const startDate = typeof req.query.startDate === 'string' && req.query.startDate ? req.query.startDate : null;
+  const endDate = typeof req.query.endDate === 'string' && req.query.endDate ? req.query.endDate : null;
+
+  try {
+    const supRes = await pool.query('SELECT id FROM suppliers WHERE id = $1', [supplierId]);
+    if (supRes.rows.length === 0) {
+      return res.status(404).json({ error: 'NOT_FOUND', message: 'Supplier not found' });
+    }
+
+    const conditions: string[] = ['sl.supplier_id = $1'];
+    const values: any[] = [supplierId];
+    let idx = 2;
+
+    if (startDate) {
+      conditions.push(`(sl.created_at AT TIME ZONE 'Asia/Colombo')::date >= $${idx++}::date`);
+      values.push(startDate);
+    }
+    if (endDate) {
+      conditions.push(`(sl.created_at AT TIME ZONE 'Asia/Colombo')::date <= $${idx++}::date`);
+      values.push(endDate);
+    }
+
+    const whereClause = `WHERE ${conditions.join(' AND ')}`;
+
+    const countRes = await pool.query(
+      `SELECT COUNT(*)::INT as total FROM supplier_ledger sl ${whereClause}`,
+      values
+    );
+    const total = countRes.rows[0].total;
+
+    const ledgerRes = await pool.query(
+      `SELECT sl.id, sl.entry_type, sl.amount, sl.balance_after, sl.ref_type, sl.ref_id, sl.created_at,
+              u.username as created_by_username
+       FROM supplier_ledger sl
+       LEFT JOIN users u ON sl.created_by = u.id
+       ${whereClause}
+       ORDER BY sl.created_at DESC
+       LIMIT $${idx++} OFFSET $${idx++}`,
+      [...values, limit, offset]
+    );
+
+    return res.json({
+      total,
+      limit,
+      offset,
+      ledger: ledgerRes.rows.map((l) => ({
+        id: l.id,
+        entryType: l.entry_type,
+        amount: String(l.amount),
+        balanceAfter: String(l.balance_after),
+        refType: l.ref_type,
+        refId: l.ref_id,
+        createdBy: l.created_by_username,
+        createdAt: l.created_at
+      }))
+    });
+  } catch (error) {
+    console.error('Get supplier ledger error:', error);
+    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to retrieve supplier ledger' });
+  }
+});
+
+/**
  * POST /api/v1/suppliers
  * Create new supplier
  */

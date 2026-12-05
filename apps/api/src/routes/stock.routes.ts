@@ -1,10 +1,14 @@
-import { Router, Response } from 'express';
+import express, { Router, Response } from 'express';
 import { z } from 'zod';
+import crypto from 'crypto';
+import Decimal from 'decimal.js';
 import { pool } from '../db/pool.js';
 import { authenticate, getClientIp } from '../middleware/auth.js';
 import { requireRoles } from '../middleware/rbac.js';
 import { AuthenticatedRequest } from '../types/auth.js';
 import { logAuditWithClient } from '../services/audit.service.js';
+import { parseCsv, sanitizeCsvFormula, CSV_MAX_FILE_SIZE_BYTES, CSV_MAX_ROW_COUNT } from '../utils/csv.js';
+import { getColomboDateFormatted } from '../utils/date.js';
 
 const router = Router();
 
@@ -510,6 +514,353 @@ router.get('/reconcile/:batchId', async (req: AuthenticatedRequest, res: Respons
     return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to reconcile batch' });
   }
 });
+
+function extractMultipartCsv(rawBody: string, contentType: string): { csvText: string; filename?: string } {
+  const boundaryMatch = contentType.match(/boundary=([^;]+)/i);
+  if (!boundaryMatch) return { csvText: rawBody };
+  const boundary = boundaryMatch[1].replace(/^"|"$/g, '');
+  const parts = rawBody.split(`--${boundary}`);
+  for (const part of parts) {
+    if (part.includes('Content-Disposition') && (part.includes('filename=') || part.includes('name="file"') || part.includes('name="csv"'))) {
+      const fnMatch = part.match(/filename="([^"]+)"/i);
+      const headerEnd = part.indexOf('\r\n\r\n') !== -1 ? part.indexOf('\r\n\r\n') + 4 : part.indexOf('\n\n') + 2;
+      if (headerEnd > 1) {
+        const body = part.slice(headerEnd).replace(/\r?\n--$/, '').trimEnd();
+        return { csvText: body, filename: fnMatch?.[1] };
+      }
+    }
+  }
+  return { csvText: rawBody };
+}
+
+function isValidIsoCalendarDate(dateStr: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
+/**
+ * POST /api/v1/stock/opening-import
+ * Opening stock batch import (Owner ONLY)
+ */
+router.post(
+  '/opening-import',
+  requireRoles('owner'),
+  express.text({ type: ['text/csv', 'multipart/form-data'], limit: '5mb' }),
+  async (req: AuthenticatedRequest, res: Response) => {
+    const ipAddress = getClientIp(req);
+    const userId = req.user!.id;
+    const isDryRun =
+      req.query.dry_run === 'true' ||
+      req.query.dryRun === 'true' ||
+      req.body?.dry_run === true ||
+      req.body?.dryRun === true;
+
+    let rawRows: Record<string, any>[] = [];
+    let filename: string | null = typeof req.body?.filename === 'string' ? req.body.filename : null;
+    let hashSource = '';
+
+    const contentType = String(req.headers['content-type'] || '');
+    if (typeof req.body === 'string') {
+      if (Buffer.byteLength(req.body, 'utf8') > CSV_MAX_FILE_SIZE_BYTES) {
+        return res.status(413).json({ error: 'PAYLOAD_TOO_LARGE', message: 'CSV file size exceeds 5MB limit' });
+      }
+      const extracted = contentType.includes('multipart/form-data')
+        ? extractMultipartCsv(req.body, contentType)
+        : { csvText: req.body };
+      if (extracted.filename) filename = extracted.filename;
+      hashSource = extracted.csvText;
+      const parsed = parseCsv(extracted.csvText);
+      if (parsed.errors.length > 0 && parsed.rows.length === 0) {
+        return res.status(400).json({ error: 'CSV_PARSE_FAILED', errors: parsed.errors });
+      }
+      rawRows = parsed.rows;
+    } else if (typeof req.body?.csvContent === 'string') {
+      if (Buffer.byteLength(req.body.csvContent, 'utf8') > CSV_MAX_FILE_SIZE_BYTES) {
+        return res.status(413).json({ error: 'PAYLOAD_TOO_LARGE', message: 'CSV file size exceeds 5MB limit' });
+      }
+      hashSource = req.body.csvContent;
+      const parsed = parseCsv(req.body.csvContent);
+      if (parsed.errors.length > 0 && parsed.rows.length === 0) {
+        return res.status(400).json({ error: 'CSV_PARSE_FAILED', errors: parsed.errors });
+      }
+      rawRows = parsed.rows;
+    } else if (Array.isArray(req.body?.rows)) {
+      rawRows = req.body.rows;
+      hashSource = JSON.stringify(rawRows);
+    } else {
+      return res.status(400).json({
+        error: 'INVALID_PAYLOAD',
+        message: 'Expected multipart/CSV, { csvContent: string }, or { rows: Array }'
+      });
+    }
+
+    if (rawRows.length === 0) {
+      return res.status(400).json({ error: 'EMPTY_IMPORT', message: 'No data rows found in import' });
+    }
+    if (rawRows.length > CSV_MAX_ROW_COUNT) {
+      return res.status(400).json({
+        error: 'ROW_LIMIT_EXCEEDED',
+        message: `Import exceeds maximum limit of ${CSV_MAX_ROW_COUNT} rows`
+      });
+    }
+
+    const fileHash = crypto.createHash('sha256').update(hashSource).digest('hex');
+
+    // Check if file hash was already imported
+    const dupHashRes = await pool.query(
+      `SELECT id, created_at FROM opening_stock_imports WHERE file_hash = $1`,
+      [fileHash]
+    );
+    const alreadyImported = dupHashRes.rows.length > 0;
+    if (alreadyImported && !isDryRun) {
+      return res.status(409).json({
+        error: 'DUPLICATE_IMPORT_FILE',
+        message: 'This exact file has already been imported. Duplicate opening stock imports are blocked.'
+      });
+    }
+
+    // Load all products referenced by product_id or barcode
+    const prodRes = await pool.query(
+      `SELECT id, name, barcode, pack_size, allow_fractional_qty, is_active FROM products`
+    );
+    const byId = new Map<string, any>();
+    const byBarcode = new Map<string, any>();
+    for (const p of prodRes.rows) {
+      byId.set(p.id, p);
+      if (p.barcode) byBarcode.set(String(p.barcode).trim(), p);
+    }
+
+    const todayColombo = getColomboDateFormatted(new Date());
+    const validRows: Array<{
+      rowNumber: number;
+      productId: string;
+      productName: string;
+      batchNo: string;
+      expiryDate: string;
+      quantity: string;
+      costPrice: string;
+      mrp: string;
+      warnings: string[];
+    }> = [];
+    const errors: Array<{ rowNumber: number; identifier: string; errors: string[] }> = [];
+    const warnings: Array<{ rowNumber: number; batchNo: string; message: string }> = [];
+
+    for (let i = 0; i < rawRows.length; i++) {
+      const r = rawRows[i];
+      const rowNumber = i + 2;
+      const rowErrors: string[] = [];
+      const rowWarnings: string[] = [];
+
+      const rawProdId = r.product_id ?? r.productId ?? '';
+      const rawBarcode = r.barcode ?? '';
+      const rawBatchNo = String(r.batch_no ?? r.batchNo ?? '').trim();
+      const rawExpiry = String(r.expiry_date ?? r.expiryDate ?? '').trim();
+      const rawQty = r.quantity ?? r.qty ?? '';
+      const rawCost = r.cost_price ?? r.costPrice;
+      const rawPackCost = r.pack_cost ?? r.packCost;
+      const rawPackSize = r.pack_size ?? r.packSize;
+      const rawMrp = r.mrp ?? '';
+
+      let product: any = null;
+      if (rawProdId) {
+        product = byId.get(String(rawProdId).trim());
+      } else if (rawBarcode) {
+        product = byBarcode.get(String(rawBarcode).trim());
+      }
+
+      if (!product || !product.is_active) {
+        rowErrors.push(sanitizeCsvFormula(`Unknown or inactive product (${rawProdId || rawBarcode || 'missing'})`));
+      }
+
+      if (!rawBatchNo) {
+        rowErrors.push('batch_no is required');
+      }
+
+      if (!isValidIsoCalendarDate(rawExpiry)) {
+        rowErrors.push(sanitizeCsvFormula(`Invalid expiry_date '${rawExpiry}' (expected YYYY-MM-DD)`));
+      } else if (rawExpiry <= todayColombo) {
+        const msg = sanitizeCsvFormula(`Batch '${rawBatchNo}' is already expired (${rawExpiry})`);
+        rowWarnings.push(msg);
+        warnings.push({ rowNumber, batchNo: sanitizeCsvFormula(rawBatchNo), message: msg });
+      }
+
+      let qtyDec: Decimal | null = null;
+      try {
+        qtyDec = new Decimal(String(rawQty).trim());
+        if (qtyDec.lte(0)) {
+          rowErrors.push('quantity must be greater than zero');
+        } else if (product && !product.allow_fractional_qty && !qtyDec.isInteger()) {
+          rowErrors.push(`Fractional quantity '${qtyDec.toString()}' is not allowed for integer-unit product '${product.name}'`);
+        }
+      } catch {
+        rowErrors.push(sanitizeCsvFormula(`Malformed quantity '${rawQty}'`));
+      }
+
+      let unitCostDec: Decimal | null = null;
+      try {
+        if (rawCost !== undefined && rawCost !== null && String(rawCost).trim() !== '') {
+          unitCostDec = new Decimal(String(rawCost).trim()).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+          if (unitCostDec.isNegative()) rowErrors.push('cost_price cannot be negative');
+        } else if (rawPackCost !== undefined && rawPackCost !== null && String(rawPackCost).trim() !== '') {
+          const packCostDec = new Decimal(String(rawPackCost).trim());
+          const packSizeDec = new Decimal(String(rawPackSize ?? product?.pack_size ?? 1).trim());
+          if (packCostDec.isNegative()) rowErrors.push('pack_cost cannot be negative');
+          if (!packSizeDec.isInteger() || packSizeDec.lte(0)) rowErrors.push('pack_size must be a positive integer');
+          if (packSizeDec.gt(0)) {
+            unitCostDec = packCostDec.dividedBy(packSizeDec).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+          }
+        } else {
+          rowErrors.push('cost_price or pack_cost is required');
+        }
+      } catch {
+        rowErrors.push('Malformed cost_price / pack_cost');
+      }
+
+      let mrpDec: Decimal | null = null;
+      try {
+        mrpDec = new Decimal(String(rawMrp).trim()).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        if (mrpDec.isNegative()) rowErrors.push('mrp cannot be negative');
+        if (unitCostDec && mrpDec.lt(unitCostDec)) {
+          const msg = sanitizeCsvFormula(`Batch '${rawBatchNo}': MRP (${mrpDec.toFixed(2)}) is below unit cost (${unitCostDec.toFixed(4)})`);
+          rowWarnings.push(msg);
+          warnings.push({ rowNumber, batchNo: sanitizeCsvFormula(rawBatchNo), message: msg });
+        }
+      } catch {
+        rowErrors.push(sanitizeCsvFormula(`Malformed mrp '${rawMrp}'`));
+      }
+
+      if (rowErrors.length > 0) {
+        errors.push({
+          rowNumber,
+          identifier: sanitizeCsvFormula(rawBarcode || rawProdId || rawBatchNo || `row-${rowNumber}`),
+          errors: rowErrors
+        });
+      } else if (product && qtyDec && unitCostDec && mrpDec) {
+        validRows.push({
+          rowNumber,
+          productId: product.id,
+          productName: product.name,
+          batchNo: rawBatchNo,
+          expiryDate: rawExpiry,
+          quantity: qtyDec.toFixed(2),
+          costPrice: unitCostDec.toFixed(4),
+          mrp: mrpDec.toFixed(2),
+          warnings: rowWarnings
+        });
+      }
+    }
+
+    if (isDryRun) {
+      return res.status(errors.length > 0 ? 422 : 200).json({
+        dryRun: true,
+        fileHash,
+        alreadyImported,
+        totalRows: rawRows.length,
+        validCount: validRows.length,
+        errorCount: errors.length,
+        warningCount: warnings.length,
+        previewRows: validRows.slice(0, 20),
+        errors,
+        warnings
+      });
+    }
+
+    if (errors.length > 0) {
+      return res.status(422).json({
+        error: 'IMPORT_VALIDATION_FAILED',
+        message: `${errors.length} row(s) failed validation. No stock was imported.`,
+        errors,
+        warnings
+      });
+    }
+
+    const totalUnitsDec = validRows.reduce((s, r) => s.plus(new Decimal(r.quantity)), new Decimal(0));
+    const totalCostValueDec = validRows.reduce(
+      (s, r) => s.plus(new Decimal(r.quantity).times(new Decimal(r.costPrice))),
+      new Decimal(0)
+    );
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const importRes = await client.query(
+        `INSERT INTO opening_stock_imports (file_hash, filename, row_count, total_units, total_cost_value, imported_by)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING id, file_hash, filename, row_count, total_units, total_cost_value, created_at`,
+        [fileHash, filename, validRows.length, totalUnitsDec.toFixed(2), totalCostValueDec.toFixed(2), userId]
+      );
+      const importBatch = importRes.rows[0];
+      const createdBatchIds: string[] = [];
+
+      for (const row of validRows) {
+        const batchRes = await client.query(
+          `INSERT INTO batches (
+             product_id, batch_no, expiry_date, cost_price, mrp, initial_quantity, current_quantity, is_active
+           ) VALUES ($1, $2, $3, $4, $5, $6, 0.00, true)
+           RETURNING id`,
+          [row.productId, row.batchNo, row.expiryDate, row.costPrice, row.mrp, row.quantity]
+        );
+        const batchId = batchRes.rows[0].id;
+        createdBatchIds.push(batchId);
+
+        await client.query(
+          `INSERT INTO stock_movements (
+             batch_id, movement_type, qty_change, ref_type, ref_id, created_by
+           ) VALUES ($1, 'opening_stock', $2, 'opening_stock_import', $3, $4)`,
+          [batchId, row.quantity, importBatch.id, userId]
+        );
+      }
+
+      await logAuditWithClient(client, {
+        userId,
+        action: 'OPENING_STOCK_IMPORT',
+        entity: 'OPENING_STOCK_IMPORT',
+        entityId: importBatch.id,
+        afterState: {
+          fileHash,
+          filename,
+          rowCount: validRows.length,
+          totalUnits: totalUnitsDec.toFixed(2),
+          totalCostValue: totalCostValueDec.toFixed(2),
+          batchIds: createdBatchIds
+        },
+        ipAddress
+      });
+
+      await client.query('COMMIT');
+
+      return res.status(201).json({
+        message: `Opening stock import completed: ${validRows.length} batches created.`,
+        importBatch: {
+          id: importBatch.id,
+          fileHash: importBatch.file_hash,
+          filename: importBatch.filename,
+          rowCount: importBatch.row_count,
+          totalUnits: String(importBatch.total_units),
+          totalCostValue: String(importBatch.total_cost_value),
+          createdAt: importBatch.created_at
+        },
+        batchIds: createdBatchIds,
+        warnings
+      });
+    } catch (error: any) {
+      await client.query('ROLLBACK');
+      if (error.code === '23505') {
+        return res.status(409).json({
+          error: 'DUPLICATE_IMPORT_FILE',
+          message: 'This exact file has already been imported.'
+        });
+      }
+      console.error('Opening stock import error:', error);
+      return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to import opening stock' });
+    } finally {
+      client.release();
+    }
+  }
+);
 
 export { router as stockRouter };
 

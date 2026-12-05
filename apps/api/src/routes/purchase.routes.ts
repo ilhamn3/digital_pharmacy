@@ -1,5 +1,7 @@
 import { Router, Response } from 'express';
 import { z } from 'zod';
+import crypto from 'crypto';
+import Decimal from 'decimal.js';
 import { pool } from '../db/pool.js';
 import { authenticate, getClientIp } from '../middleware/auth.js';
 import { requireRoles } from '../middleware/rbac.js';
@@ -25,12 +27,87 @@ const purchaseItemSchema = z.object({
 });
 
 const createPurchaseSchema = z.object({
+  idempotencyKey: z.string().uuid('Valid UUID idempotencyKey is required'),
   supplierId: z.string().uuid('Valid supplier ID is required'),
   invoiceNo: z.string().min(1, 'Invoice number is required').trim(),
   purchaseDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Purchase date must be in YYYY-MM-DD format'),
   notes: z.string().optional(),
   items: z.array(purchaseItemSchema).min(1, 'Purchase must contain at least one item')
 });
+
+function computePurchasePayloadHash(payload: {
+  supplierId: string;
+  invoiceNo: string;
+  purchaseDate: string;
+  notes?: string;
+  items: Array<{
+    productId: string;
+    batchNo: string;
+    expiryDate: string;
+    packsReceived: number;
+    packCost: number;
+    packSize?: number;
+    mrp: number;
+  }>;
+}): string {
+  const canonical = {
+    supplierId: payload.supplierId,
+    invoiceNo: payload.invoiceNo.trim().toLowerCase(),
+    purchaseDate: payload.purchaseDate,
+    notes: payload.notes ? payload.notes.trim() : null,
+    items: payload.items.map((i) => ({
+      productId: i.productId,
+      batchNo: i.batchNo.trim(),
+      expiryDate: i.expiryDate,
+      packsReceived: new Decimal(i.packsReceived).toFixed(4),
+      packCost: new Decimal(i.packCost).toFixed(4),
+      packSize: i.packSize ?? null,
+      mrp: new Decimal(i.mrp).toFixed(2)
+    }))
+  };
+  return crypto.createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+}
+
+async function fetchCachedPurchaseByIdempotency(userId: string, idempotencyKey: string) {
+  const res = await pool.query(
+    `SELECT p.*, s.name as supplier_name
+     FROM purchases p
+     JOIN suppliers s ON p.supplier_id = s.id
+     WHERE p.created_by = $1 AND p.idempotency_key = $2`,
+    [userId, idempotencyKey]
+  );
+  if (res.rows.length === 0) return null;
+  const p = res.rows[0];
+  const itemsRes = await pool.query(
+    `SELECT pi.*, pr.name as product_name
+     FROM purchase_items pi
+     JOIN products pr ON pi.product_id = pr.id
+     WHERE pi.purchase_id = $1
+     ORDER BY pi.created_at ASC`,
+    [p.id]
+  );
+  return {
+    idempotencyHash: p.idempotency_hash as string | null,
+    purchase: {
+      id: p.id,
+      invoiceNo: p.invoice_no,
+      purchaseDate: p.purchase_date,
+      totalAmount: p.total_amount,
+      status: p.status,
+      supplierId: p.supplier_id,
+      supplierName: p.supplier_name,
+      createdAt: p.created_at
+    },
+    items: itemsRes.rows.map((it) => ({
+      batchId: it.batch_id,
+      batchNo: it.batch_no,
+      productName: it.product_name,
+      quantity: it.quantity,
+      unitCostPrice: it.cost_price,
+      lineTotal: it.line_total
+    }))
+  };
+}
 
 const voidPurchaseSchema = z.object({
   reason: z.string().min(3, 'Void reason is mandatory and must be at least 3 characters long').trim()
@@ -51,9 +128,27 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
     });
   }
 
-  const { supplierId, invoiceNo, purchaseDate, notes, items } = parseResult.data;
+  const { idempotencyKey, supplierId, invoiceNo, purchaseDate, notes, items } = parseResult.data;
   const userId = req.user!.id;
   const userRole = req.user!.role;
+  const idempotencyHash = computePurchasePayloadHash({ supplierId, invoiceNo, purchaseDate, notes, items });
+
+  // Fast idempotency check before transaction
+  const existingPurchase = await fetchCachedPurchaseByIdempotency(userId, idempotencyKey);
+  if (existingPurchase) {
+    if (existingPurchase.idempotencyHash && existingPurchase.idempotencyHash !== idempotencyHash) {
+      return res.status(409).json({
+        error: 'IDEMPOTENCY_CONFLICT',
+        message: 'Idempotency key has already been used with a different purchase payload.'
+      });
+    }
+    return res.status(200).json({
+      message: 'Purchase already processed (idempotent response)',
+      purchase: existingPurchase.purchase,
+      items: existingPurchase.items,
+      warnings: []
+    });
+  }
 
   // Validation Phase: duplicate invoice check
   const duplicateCheck = await pool.query(
@@ -167,10 +262,10 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
 
     // 3. Insert Purchase
     const purchaseRes = await client.query(
-      `INSERT INTO purchases (supplier_id, invoice_no, purchase_date, total_amount, status, notes, created_by)
-       VALUES ($1, $2, $3, $4, 'received', $5, $6)
+      `INSERT INTO purchases (supplier_id, invoice_no, purchase_date, total_amount, status, notes, created_by, idempotency_key, idempotency_hash)
+       VALUES ($1, $2, $3, $4, 'received', $5, $6, $7, $8)
        RETURNING id, supplier_id, invoice_no, purchase_date, total_amount, status, created_at`,
-      [supplierId, invoiceNo, purchaseDate, grandTotal, notes || null, userId]
+      [supplierId, invoiceNo, purchaseDate, grandTotal, notes || null, userId, idempotencyKey, idempotencyHash]
     );
     const purchase = purchaseRes.rows[0];
 
@@ -289,6 +384,21 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
   } catch (error: any) {
     await client.query('ROLLBACK');
     if (error.code === '23505') {
+      const cached = await fetchCachedPurchaseByIdempotency(userId, idempotencyKey);
+      if (cached) {
+        if (cached.idempotencyHash && cached.idempotencyHash !== idempotencyHash) {
+          return res.status(409).json({
+            error: 'IDEMPOTENCY_CONFLICT',
+            message: 'Idempotency key has already been used with a different purchase payload.'
+          });
+        }
+        return res.status(200).json({
+          message: 'Purchase already processed (idempotent response)',
+          purchase: cached.purchase,
+          items: cached.items,
+          warnings: []
+        });
+      }
       return res.status(409).json({
         error: 'DUPLICATE_INVOICE',
         message: 'An active received invoice with this number already exists for this supplier'

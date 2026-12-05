@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import http from 'http';
 import dotenv from 'dotenv';
 import path from 'path';
+import { randomUUID } from 'crypto';
 import { Pool } from 'pg';
 import { app } from '../src/index.js';
 import { pool, assertAppRoleSecurity } from '../src/db/pool.js';
@@ -300,6 +301,7 @@ describe('Step 4: Purchases (GRN), Stock Adjustments, Inventory Lists & Role Sec
           Authorization: `Bearer ${pharmacistToken}`
         },
         body: JSON.stringify({
+          idempotencyKey: randomUUID(),
           supplierId: testSupplierId,
           invoiceNo: testInvoiceNo,
           purchaseDate: '2026-11-12',
@@ -379,6 +381,7 @@ describe('Step 4: Purchases (GRN), Stock Adjustments, Inventory Lists & Role Sec
           Authorization: `Bearer ${pharmacistToken}`
         },
         body: JSON.stringify({
+          idempotencyKey: randomUUID(),
           supplierId: testSupplierId,
           invoiceNo: testInvoiceNo, // DUPLICATE
           purchaseDate: '2026-11-12',
@@ -410,6 +413,7 @@ describe('Step 4: Purchases (GRN), Stock Adjustments, Inventory Lists & Role Sec
           Authorization: `Bearer ${ownerToken}`
         },
         body: JSON.stringify({
+          idempotencyKey: randomUUID(),
           supplierId: testSupplierId,
           invoiceNo: boxInvoice,
           purchaseDate: '2026-11-12',
@@ -448,6 +452,7 @@ describe('Step 4: Purchases (GRN), Stock Adjustments, Inventory Lists & Role Sec
           Authorization: `Bearer ${ownerToken}`
         },
         body: JSON.stringify({
+          idempotencyKey: randomUUID(),
           supplierId: testSupplierId,
           invoiceNo: failInvoice,
           purchaseDate: '2026-11-12',
@@ -480,7 +485,8 @@ describe('Step 4: Purchases (GRN), Stock Adjustments, Inventory Lists & Role Sec
             Authorization: `Bearer ${ownerToken}`
           },
           body: JSON.stringify({
-            supplierId: testSupplierId,
+            idempotencyKey: randomUUID(),
+          supplierId: testSupplierId,
             invoiceNo: `CONCUR-INV-${n}-${Date.now()}`,
             purchaseDate: '2026-11-12',
             items: [
@@ -514,6 +520,7 @@ describe('Step 4: Purchases (GRN), Stock Adjustments, Inventory Lists & Role Sec
           Authorization: `Bearer ${ownerToken}`
         },
         body: JSON.stringify({
+          idempotencyKey: randomUUID(),
           supplierId: testSupplierId,
           invoiceNo: voidBlockInvoice,
           purchaseDate: '2026-11-12',
@@ -580,6 +587,7 @@ describe('Step 4: Purchases (GRN), Stock Adjustments, Inventory Lists & Role Sec
           Authorization: `Bearer ${pharmacistToken}`
         },
         body: JSON.stringify({
+          idempotencyKey: randomUUID(),
           supplierId: testSupplierId,
           invoiceNo: cleanInvoice,
           purchaseDate: '2026-11-12',
@@ -652,6 +660,7 @@ describe('Step 4: Purchases (GRN), Stock Adjustments, Inventory Lists & Role Sec
           Authorization: `Bearer ${ownerToken}`
         },
         body: JSON.stringify({
+          idempotencyKey: randomUUID(),
           supplierId: testSupplierId,
           invoiceNo: `ADJ-SETUP-${Date.now()}`,
           purchaseDate: '2026-11-12',
@@ -963,7 +972,8 @@ describe('Step 4: Purchases (GRN), Stock Adjustments, Inventory Lists & Role Sec
     it('proves concurrent duplicate invoices: exactly one succeeds and one receives 409 Conflict', async () => {
       const dupInv = `CONCUR-DUP-${Date.now()}`;
       const payload = (inv: string) => ({
-        supplierId: testSupplierId,
+        idempotencyKey: randomUUID(),
+          supplierId: testSupplierId,
         invoiceNo: inv,
         purchaseDate: '2026-11-14',
         items: [
@@ -1003,6 +1013,7 @@ describe('Step 4: Purchases (GRN), Stock Adjustments, Inventory Lists & Role Sec
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerToken}` },
         body: JSON.stringify({
+          idempotencyKey: randomUUID(),
           supplierId: testSupplierId,
           invoiceNo: `PAY-LINK-${Date.now()}`,
           purchaseDate: '2026-11-14',
@@ -1051,6 +1062,7 @@ describe('Step 4: Purchases (GRN), Stock Adjustments, Inventory Lists & Role Sec
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerToken}` },
         body: JSON.stringify({
+          idempotencyKey: randomUUID(),
           supplierId: testSupplierId,
           invoiceNo: `VOID-LEDGER-${Date.now()}`,
           purchaseDate: '2026-11-14',
@@ -1093,6 +1105,7 @@ describe('Step 4: Purchases (GRN), Stock Adjustments, Inventory Lists & Role Sec
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerToken}` },
         body: JSON.stringify({
+          idempotencyKey: randomUUID(),
           supplierId: testSupplierId,
           invoiceNo: `FUT-EXP-${Date.now()}`,
           purchaseDate: '2026-11-14',

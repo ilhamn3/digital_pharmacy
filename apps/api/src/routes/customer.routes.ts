@@ -680,19 +680,45 @@ router.get('/:id/payments', authenticate, async (req: AuthenticatedRequest, res:
 
 /**
  * GET /api/v1/customers/:id/ledger
- * List ledger history for a customer
+ * Paginated ledger history for a customer with optional Colombo date filtering
  */
 router.get('/:id/ledger', authenticate, async (req: AuthenticatedRequest, res: Response) => {
   const customerId = String(req.params.id);
+  const limit = Math.min(parseInt(String(req.query.limit || '50'), 10) || 50, 200);
+  const offset = parseInt(String(req.query.offset || '0'), 10) || 0;
+  const startDate = typeof req.query.startDate === 'string' && req.query.startDate ? req.query.startDate : null;
+  const endDate = typeof req.query.endDate === 'string' && req.query.endDate ? req.query.endDate : null;
+
+  const conditions: string[] = ['cl.customer_id = $1'];
+  const values: any[] = [customerId];
+  let idx = 2;
+
+  if (startDate) {
+    conditions.push(`(cl.created_at AT TIME ZONE 'Asia/Colombo')::date >= $${idx++}::date`);
+    values.push(startDate);
+  }
+  if (endDate) {
+    conditions.push(`(cl.created_at AT TIME ZONE 'Asia/Colombo')::date <= $${idx++}::date`);
+    values.push(endDate);
+  }
+
+  const whereClause = `WHERE ${conditions.join(' AND ')}`;
 
   try {
+    const countRes = await pool.query(
+      `SELECT COUNT(*)::INT as total FROM customer_ledger cl ${whereClause}`,
+      values
+    );
+    const total = countRes.rows[0].total;
+
     const ledgerRes = await pool.query(
       `SELECT cl.*, u.username as created_by_username
        FROM customer_ledger cl
        LEFT JOIN users u ON cl.created_by = u.id
-       WHERE cl.customer_id = $1
-       ORDER BY cl.created_at DESC`,
-      [customerId]
+       ${whereClause}
+       ORDER BY cl.created_at DESC
+       LIMIT $${idx++} OFFSET $${idx++}`,
+      [...values, limit, offset]
     );
 
     const formatted = ledgerRes.rows.map((l) => ({
@@ -706,7 +732,7 @@ router.get('/:id/ledger', authenticate, async (req: AuthenticatedRequest, res: R
       createdAt: l.created_at
     }));
 
-    return res.json({ ledger: formatted });
+    return res.json({ total, limit, offset, ledger: formatted });
   } catch (error: any) {
     console.error('List customer ledger error:', error);
     return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to retrieve customer ledger' });
