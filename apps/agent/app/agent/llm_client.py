@@ -1,1 +1,1 @@
-"""OpenAI LLM client wrapper (pending Phase 3 agent implementation)."""
+"""Claude (Anthropic SDK) client wrapper (implemented in Phase 3 Chapter 4)."""

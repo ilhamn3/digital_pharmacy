@@ -22,17 +22,28 @@ async def health_check() -> HealthResponse:
 async def readiness_check(request: Request) -> JSONResponse:
     """Readiness probe verifying internal application initialization.
 
-    External dependencies (Node API, OpenAI, Resend) are only marked configured/not_configured
-    and are never falsely reported as healthy without an actual check.
+    External dependencies (Node API, Claude, database, Resend) are only marked
+    configured/not_configured/disabled and are never falsely reported as healthy
+    without an actual check.
     """
     settings = get_settings()
     is_initialized = bool(getattr(request.app.state, "is_ready", False))
 
+    if not settings.LLM_ENABLED:
+        llm_check = "disabled"
+    else:
+        llm_check = "configured" if settings.llm_configured else "not_configured"
+
     checks = {
         "app": "ready" if is_initialized else "not_ready",
-        "node_api": "configured" if settings.NODE_API_INTERNAL_URL else "not_configured",
-        "openai": "configured" if (settings.OPENAI_API_KEY and settings.OPENAI_MODEL) else "not_configured",
-        "email": "configured" if (settings.EMAIL_API_KEY and settings.EMAIL_FROM) else "not_configured",
+        "node_api": (
+            "configured"
+            if (settings.NODE_API_INTERNAL_URL and settings.AGENT_SERVICE_TOKEN)
+            else "not_configured"
+        ),
+        "llm": llm_check,
+        "database": "configured" if settings.AGENT_DATABASE_URL else "not_configured",
+        "email": "configured" if (settings.EMAIL_PROVIDER_KEY and settings.EMAIL_FROM) else "not_configured",
     }
 
     overall_status = "ready" if is_initialized else "not_ready"

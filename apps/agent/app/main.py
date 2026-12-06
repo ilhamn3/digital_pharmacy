@@ -47,10 +47,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger = configure_logging(settings.LOG_LEVEL)
     app.state.is_ready = True
     logger.info(
-        "Starting %s (env=%s, timezone=%s)",
+        "Starting %s (env=%s, timezone=%s, llm_enabled=%s, model=%s)",
         settings.APP_NAME,
         settings.APP_ENV,
-        settings.TIMEZONE,
+        settings.SHOP_TZ,
+        settings.LLM_ENABLED,
+        settings.ANTHROPIC_MODEL,
     )
     try:
         yield

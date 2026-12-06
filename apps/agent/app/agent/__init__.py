@@ -1,1 +1,1 @@
-"""OpenAI agent package (to be implemented in subsequent Phase 3 tasks)."""
+"""Claude insight agent package (LLM client, prompts; implemented in Phase 3 Chapter 4)."""

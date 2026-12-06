@@ -1,12 +1,13 @@
 # Pharmacy AI Reporting Service (`apps/agent`)
 
-Phase 3 Python FastAPI service for the Digital Pharmacy POS. It produces monthly business analysis reports by consuming pre-computed financial aggregates from the Phase 2 Node.js API, generating validated OpenAI insights, rendering Sinhala/Tamil-capable PDFs, and delivering monthly reports via email.
+Phase 3 Python FastAPI service for the Digital Pharmacy POS. It produces monthly business analysis reports by consuming pre-computed financial aggregates from the Phase 2 Node.js API, generating Claude-written insights that are validated against the computed numbers, rendering Sinhala/Tamil-capable PDFs, and delivering monthly reports via email.
 
 ## Architecture
 
-- **Framework**: FastAPI + Uvicorn (Python 3.11+)
-- **Data boundary**: Node.js Express (`apps/api`) is the source of truth for all financial calculations. This service communicates with `apps/api` over an internal HTTP API (`NODE_API_INTERNAL_URL`) and must never mutate sales, purchases, stock, customer, or supplier records.
-- **Privacy**: Customer personal data (`customers.name`, `customers.phone`, `doctor_name`, `patient_name`, `notes`) is never sent to OpenAI, PDFs, or emails.
+- **Framework**: FastAPI + Uvicorn (Python 3.12, as in the Dockerfile)
+- **LLM**: Claude via the official `anthropic` SDK. The model is pinned in config (`ANTHROPIC_MODEL`) and logged per report. Claude only writes the explanation; every number comes from the Phase 2 services.
+- **Data boundary**: Node.js Express (`apps/api`) is the source of truth for all financial calculations. This service reads report numbers from the API's internal endpoints (`NODE_API_INTERNAL_URL`, authenticated with `AGENT_SERVICE_TOKEN`) and must never mutate sales, purchases, stock, customer, or supplier records. Its own database role (`AGENT_DATABASE_URL`) can only read `settings` and read/write `report_logs`.
+- **Privacy**: Customer personal data (`customers.name`, `customers.phone`, `doctor_name`, `patient_name`, `notes`) is never sent to Claude, PDFs, or emails.
 
 ## Folder Structure
 
@@ -19,7 +20,7 @@ apps/agent/
 │   ├── api/
 │   │   ├── __init__.py
 │   │   └── routes.py            # /health and /ready endpoints
-│   ├── agent/                   # (Upcoming) OpenAI client, prompts, and agent orchestration
+│   ├── agent/                   # (Upcoming) Claude client, prompts, and agent orchestration
 │   ├── schemas/
 │   │   ├── __init__.py
 │   │   └── health.py            # Health & readiness response schemas
@@ -66,13 +67,20 @@ apps/agent/
 | `APP_ENV` | Runtime environment (`development`, `test`, `production`) | `development` |
 | `APP_HOST` | Bind host | `0.0.0.0` |
 | `APP_PORT` | Bind port | `8000` |
-| `OPENAI_API_KEY` | OpenAI API secret key | *(empty)* |
-| `OPENAI_MODEL` | OpenAI model identifier (explicitly configured, not assumed) | *(empty)* |
-| `NODE_API_INTERNAL_URL` | Internal URL for Node.js Express API (e.g. `http://api:4000` in Docker) | *(empty)* |
 | `LOG_LEVEL` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) | `INFO` |
-| `TIMEZONE` | Business timezone | `Asia/Colombo` |
-| `EMAIL_API_KEY` | Resend API key | *(empty)* |
-| `EMAIL_FROM` | Sender email address | *(empty)* |
+| `SHOP_TZ` | Business timezone; report months are Colombo calendar months | `Asia/Colombo` |
+| `LLM_ENABLED` | Set `false` to send numbers-only reports without calling Claude | `true` |
+| `ANTHROPIC_API_KEY` | Claude API key (secret) | *(empty)* |
+| `ANTHROPIC_MODEL` | Pinned Claude model ID, logged per report | `claude-opus-5-5` |
+| `LLM_TIMEOUT_S` | Claude request timeout in seconds | `60` |
+| `LLM_MAX_TOKENS` | Output token cap per insights request | `16000` |
+| `NODE_API_INTERNAL_URL` | Internal URL for the Node.js API (e.g. `http://api:4000` in Docker) | *(empty)* |
+| `AGENT_SERVICE_TOKEN` | Shared secret for the API's internal report endpoints (secret) | *(empty)* |
+| `AGENT_DATABASE_URL` | Connection string for the restricted `pharmacy_agent` role (secret) | *(empty)* |
+| `EMAIL_PROVIDER_KEY` | Resend API key (secret) | *(empty)* |
+| `EMAIL_FROM` | Sender address on the SPF/DKIM-verified domain | *(empty)* |
+
+For local development against Claude, you can run `ant auth login` instead of setting `ANTHROPIC_API_KEY`; the SDK picks up that sign-in automatically. In Docker and production, set `ANTHROPIC_API_KEY`.
 
 ## Running FastAPI Locally
 
