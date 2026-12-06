@@ -20,7 +20,7 @@ import { holdBillRouter } from './routes/hold-bill.routes.js';
 import { supplierReturnRouter } from './routes/supplier-return.routes.js';
 import { dayEndRouter } from './routes/day-end.routes.js';
 import { authenticate } from './middleware/auth.js';
-import { assertAppRoleSecurity } from './db/pool.js';
+import { assertAppRoleSecurity, assertNoDevSeedInProduction } from './db/pool.js';
 
 const app = express();
 const port = env.PORT || 4000;
@@ -115,9 +115,23 @@ if (env.NODE_ENV !== 'production') {
 }
 
 if ((env.NODE_ENV !== 'test' || process.env.PLAYWRIGHT === 'true') && !process.env.VITEST) {
-  app.listen(port, () => {
-    console.log(`🚀 Pharmacy POS API server running on port ${port} [Timezone: ${env.TIMEZONE}]`);
-  });
+  const startServer = () => {
+    app.listen(port, () => {
+      console.log(`🚀 Pharmacy POS API server running on port ${port} [Timezone: ${env.TIMEZONE}]`);
+    });
+  };
+
+  // Production must never run on a database that holds generated dev sales history.
+  assertNoDevSeedInProduction()
+    .then(startServer)
+    .catch((err: Error) => {
+      if (env.NODE_ENV === 'production') {
+        console.error(`❌ Refusing to start: ${err.message}`);
+        process.exit(1);
+      }
+      console.warn(`[STARTUP WARNING] Dev seed marker check failed: ${err.message}`);
+      startServer();
+    });
 }
 
 export { app };
