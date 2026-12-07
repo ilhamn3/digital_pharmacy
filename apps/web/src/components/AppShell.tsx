@@ -21,7 +21,8 @@ import {
   User as UserIcon,
   PanelLeftClose,
   PanelLeftOpen,
-  Loader2
+  Loader2,
+  LayoutDashboard
 } from 'lucide-react';
 
 const ROLE_BADGES: Record<UserRole, { label: string; bg: string; text: string; border: string }> = {
@@ -38,6 +39,8 @@ function getRouteIcon(path: string) {
       return History;
     case '/day-end':
       return Coins;
+    case '/dashboard':
+      return LayoutDashboard;
     case '/products':
       return Package;
     case '/suppliers':

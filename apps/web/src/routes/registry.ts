@@ -41,6 +41,9 @@ const UsersPage = lazy(() =>
 const SettingsPage = lazy(() =>
   import('../pages/SettingsPage.js').then((m) => ({ default: m.SettingsPage }))
 );
+const DashboardPage = lazy(() =>
+  import('../pages/DashboardPage.js').then((m) => ({ default: m.DashboardPage }))
+);
 const AuditLogsPage = lazy(() =>
   import('../pages/AuditLogsPage.js').then((m) => ({ default: m.AuditLogsPage }))
 );
@@ -67,6 +70,13 @@ export const ROUTE_REGISTRY: RouteEntry[] = [
     roles: ['owner', 'pharmacist'],
     group: 'pos',
     element: DayEndCloseView
+  },
+  {
+    path: '/dashboard',
+    label: 'Dashboard',
+    roles: ['owner', 'pharmacist'],
+    group: 'backoffice',
+    element: DashboardPage
   },
   {
     path: '/products',
