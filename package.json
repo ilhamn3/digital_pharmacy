@@ -22,7 +22,8 @@
     "build:web": "npm --workspace=apps/web run build",
     "test": "npm --workspace=apps/api test",
     "test:web": "npm --workspace=apps/web test",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "docs:screens": "node -e \"const { execSync } = require('child_process'); execSync('npx playwright test', { stdio: 'inherit', env: { ...process.env, DOCS_SCREENS: 'true' } });\""
   },
   "devDependencies": {
     "typescript": "^5.7.3"
