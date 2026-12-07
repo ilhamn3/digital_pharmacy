@@ -225,9 +225,9 @@ describe('getCategoryBreakdown', () => {
 describe('Product and category reconciliation on generated history', () => {
   it('products and categories add up exactly to the summary, and product rows match independent SQL', async () => {
     await inRolledBackTx(async (c) => {
-      await generateSalesHistory(c, { endDate: '2025-03-31', months: 2, billsPerDay: 15, seed: 7, log: () => {} });
+      await generateSalesHistory(c, { endDate: '2023-03-31', months: 2, billsPerDay: 15, seed: 7, log: () => {} });
       await c.query('SET CONSTRAINTS ALL IMMEDIATE');
-      const period = { from: '2025-02-01', to: '2025-03-31' };
+      const period = { from: '2023-02-01', to: '2023-03-31' };
 
       const summary = await getSalesSummary(period, c);
       const products = await getProductPerformance(period, c);

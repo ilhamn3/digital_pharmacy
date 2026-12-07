@@ -242,8 +242,9 @@ export async function createReportFixture(c: PoolClient): Promise<ReportFixture>
   await saleReturn(s2, { date: '2024-02-14', batch: b2, qty: 1, value: '5.00', damaged: true });
   await saleReturn(s5, { date: '2024-03-02', batch: b1, qty: 1, value: '5.00' });
 
-  // Fire deferred sales integrity triggers now, as COMMIT would.
+  // Fire the deferred integrity checks now (as COMMIT would), then defer again for later writes.
   await c.query('SET CONSTRAINTS ALL IMMEDIATE');
+  await c.query('SET CONSTRAINTS ALL DEFERRED');
 
   return {
     users: { owner, pharmacist, cashier },
@@ -276,7 +277,7 @@ export interface StockFixture {
 }
 
 export async function createStockFixture(c: PoolClient, base: ReportFixture): Promise<StockFixture> {
-  // createReportFixture ended with SET CONSTRAINTS ALL IMMEDIATE; defer again while writing sales.
+  // Make sure deferred checks wait until the end of this fixture.
   await c.query('SET CONSTRAINTS ALL DEFERRED');
   const opening = colombo('2024-01-02', '08:00');
   const product = async (code: string, category: string, reorder: number) =>
@@ -338,6 +339,131 @@ export async function createStockFixture(c: PoolClient, base: ReportFixture): Pr
   );
   await c.query(`INSERT INTO payments (sale_id, payment_type, amount, created_at) VALUES ($1, 'cash', 150.00, $2)`, [saleId, at]);
   await c.query('SET CONSTRAINTS ALL IMMEDIATE');
+  await c.query('SET CONSTRAINTS ALL DEFERRED');
 
   return { products: { risk, out, fast }, batches };
+}
+
+/**
+ * Ledgers for the credit and supplier ageing reports. Use with `today = STOCK_FIXTURE_TODAY` (2024-03-10).
+ * Ledger rows are written in date order with a running balance_after, as the triggers require.
+ *
+ * Customer B (limit 100.00):
+ *   2023-11-20 credit sale X1 +200.00  -> 200
+ *   2024-01-08 credit sale X2  +80.00  -> 280
+ *   2024-01-20 payment P1     -150.00  -> 130   FIFO: X1 200 -> 50
+ *   2024-02-05 credit sale X3  +60.00  -> 190
+ *   2024-02-06 void of X3      -60.00  -> 130   targets X3 -> 0
+ *   2024-03-01 credit sale X4  +40.00  -> 170
+ *   2024-03-02 payment P2      -20.00  -> 150   FIFO: X1 50 -> 30
+ *   Open: X1 30.00 (111 days, over_90), X2 80.00 (62 days, 61_90), X4 40.00 (9 days, 0_30).
+ *
+ * Customer C: 2024-02-01 credit sale +50.00, 2024-02-10 payment -80.00 -> balance -30.00 (store credit 30.00).
+ *
+ * Supplier S:
+ *   2024-01-05 GRN G1 +1000.00 -> 1000
+ *   2024-02-10 GRN G2  +500.00 -> 1500
+ *   2024-02-12 GRN G3  +300.00 -> 1800
+ *   2024-02-13 void G3 -300.00 -> 1500   targets G3 -> 0
+ *   2024-02-25 payment -700.00 -> 800    FIFO: G1 1000 -> 300
+ *   Open: G1 300.00 (65 days, 61_90), G2 500.00 (29 days, 0_30). Last purchase 2024-02-10 (G3 voided).
+ */
+export interface LedgerFixture {
+  customers: { b: string; c: string };
+  supplier: string;
+}
+
+export async function createLedgerFixture(c: PoolClient, base: ReportFixture): Promise<LedgerFixture> {
+  await c.query('SET CONSTRAINTS ALL DEFERRED');
+  const owner = base.users.owner;
+  const start = colombo('2023-11-01', '08:00');
+  const newCustomer = async (name: string, phone: string, limit: string) =>
+    (await c.query(`INSERT INTO customers (name, phone, credit_limit, created_at) VALUES ($1, $2, $3, $4) RETURNING id`, [name, phone, limit, start]))
+      .rows[0].id as string;
+  const b = await newCustomer('Report Fixture Customer B', '+94 70 999 0002', '100.00');
+  const cc = await newCustomer('Report Fixture Customer C', '+94 70 999 0003', '500.00');
+
+  const balances = new Map<string, Decimal>();
+  const custLedger = async (customer: string, date: string, type: string, amount: string, refType: string, refId?: string) => {
+    const bal = (balances.get(customer) ?? new Decimal(0)).plus(amount);
+    balances.set(customer, bal);
+    const id = refId ?? (await c.query('SELECT gen_random_uuid() AS id')).rows[0].id;
+    await c.query(
+      `INSERT INTO customer_ledger (customer_id, entry_type, amount, balance_after, ref_type, ref_id, created_by, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [customer, type, amount, bal.toFixed(2), refType, id, owner, colombo(date, '12:00')]
+    );
+    return id as string;
+  };
+  let payNo = 0;
+  const custPayment = async (customer: string, date: string, amount: string) => {
+    payNo++;
+    const id = (
+      await c.query(
+        `INSERT INTO customer_payments (customer_id, payment_no, amount, payment_method, received_by, business_date, allow_overpayment, created_at)
+         VALUES ($1, $2, $3, 'cash', $4, $5, true, $6) RETURNING id`,
+        [customer, `RPTFIX-P${payNo}`, amount, owner, date, colombo(date, '12:00')]
+      )
+    ).rows[0].id;
+    await custLedger(customer, date, 'payment', `-${amount}`, 'customer_payment', id);
+  };
+
+  await custLedger(b, '2023-11-20', 'credit_sale', '200.00', 'sale');
+  await custLedger(b, '2024-01-08', 'credit_sale', '80.00', 'sale');
+  await custPayment(b, '2024-01-20', '150.00');
+  const x3 = await custLedger(b, '2024-02-05', 'credit_sale', '60.00', 'sale');
+  await custLedger(b, '2024-02-06', 'adjustment', '-60.00', 'sale_void', x3);
+  await custLedger(b, '2024-03-01', 'credit_sale', '40.00', 'sale');
+  await custPayment(b, '2024-03-02', '20.00');
+
+  await custLedger(cc, '2024-02-01', 'credit_sale', '50.00', 'sale');
+  await custPayment(cc, '2024-02-10', '80.00');
+
+  // Supplier
+  const supplier = (
+    await c.query(`INSERT INTO suppliers (name, phone, address, created_at) VALUES ('Report Fixture Supplier', '+94 11 999 0001', 'Colombo', $1) RETURNING id`, [start])
+  ).rows[0].id as string;
+  let supBal = new Decimal(0);
+  const supLedger = async (date: string, type: string, amount: string, refType: string, refId: string) => {
+    supBal = supBal.plus(amount);
+    await c.query(
+      `INSERT INTO supplier_ledger (supplier_id, entry_type, amount, balance_after, ref_type, ref_id, created_by, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [supplier, type, amount, supBal.toFixed(2), refType, refId, owner, colombo(date, '12:00')]
+    );
+  };
+  const grn = async (no: string, date: string, total: string, status: 'received' | 'voided') =>
+    (
+      await c.query(
+        `INSERT INTO purchases (supplier_id, invoice_no, purchase_date, total_amount, status, created_by, created_at,
+                                void_reason, voided_by, voided_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
+        [
+          supplier, no, date, total, status, owner, colombo(date, '09:00'),
+          status === 'voided' ? 'Fixture void' : null,
+          status === 'voided' ? owner : null,
+          status === 'voided' ? colombo('2024-02-13', '12:00') : null
+        ]
+      )
+    ).rows[0].id as string;
+  const g1 = await grn('RPTFIX-G1', '2024-01-05', '1000.00', 'received');
+  await supLedger('2024-01-05', 'purchase_credit', '1000.00', 'purchase', g1);
+  const g2 = await grn('RPTFIX-G2', '2024-02-10', '500.00', 'received');
+  await supLedger('2024-02-10', 'purchase_credit', '500.00', 'purchase', g2);
+  const g3 = await grn('RPTFIX-G3', '2024-02-12', '300.00', 'voided');
+  await supLedger('2024-02-12', 'purchase_credit', '300.00', 'purchase', g3);
+  await supLedger('2024-02-13', 'purchase_void', '-300.00', 'purchase_void', g3);
+  const pay = (
+    await c.query(
+      `INSERT INTO supplier_payments (supplier_id, amount, payment_method, paid_by, business_date, created_at)
+       VALUES ($1, 700.00, 'bank_transfer', $2, '2024-02-25', $3) RETURNING id`,
+      [supplier, owner, colombo('2024-02-25', '12:00')]
+    )
+  ).rows[0].id;
+  await supLedger('2024-02-25', 'payment', '-700.00', 'supplier_payment', pay);
+
+  // Fire the deferred integrity checks now (as COMMIT would), then defer again for later writes.
+  await c.query('SET CONSTRAINTS ALL IMMEDIATE');
+  await c.query('SET CONSTRAINTS ALL DEFERRED');
+  return { customers: { b, c: cc }, supplier };
 }

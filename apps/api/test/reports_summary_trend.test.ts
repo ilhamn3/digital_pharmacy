@@ -2,7 +2,7 @@
  * Phase 2 report services: sales summary and sales trend.
  *
  * Part 1 checks hand-calculated totals from test/fixtures/reports-fixture.ts (February 2024).
- * Part 2 checks the services against independent SQL on generated history (2025-02..03).
+ * Part 2 checks the services against independent SQL on generated history (2023-02..03).
  * Every test runs inside a rolled-back transaction, so pharmacy_test is left untouched.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
@@ -243,8 +243,8 @@ describe('Report parameter validation', () => {
 });
 
 describe('Reconciliation against independent SQL on generated history', () => {
-  const FROM = '2025-02-01';
-  const TO = '2025-03-31';
+  const FROM = '2023-02-01';
+  const TO = '2023-03-31';
   const range = `s.created_at >= ('${FROM}'::date)::timestamp AT TIME ZONE 'Asia/Colombo'
              AND s.created_at <  ('${TO}'::date + 1)::timestamp AT TIME ZONE 'Asia/Colombo'`;
 
