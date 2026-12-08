@@ -114,6 +114,19 @@ const PRODUCT_SQL = `
     SELECT ($1::date)::timestamp AT TIME ZONE 'Asia/Colombo'     AS t0,
            ($2::date + 1)::timestamp AT TIME ZONE 'Asia/Colombo' AS t1
   ),
+  -- Bill-discount allocation (same rule as the returns route) only matters for bills that have
+  -- a bill discount, about 8% of them. Lines of other bills take no share, so they skip the
+  -- window functions; sorting every line for them made the whole-history reports slow.
+  plain AS (
+    SELECT si.sale_id, si.product_id, si.quantity, si.line_total,
+           si.quantity * si.unit_cost_price AS cost,
+           0::numeric AS bill_discount
+    FROM sale_items si
+    JOIN sales s ON s.id = si.sale_id
+    CROSS JOIN bounds b
+    WHERE s.status = 'completed' AND s.created_at >= b.t0 AND s.created_at < b.t1
+      AND NOT (s.subtotal > 0 AND s.discount_amount > 0)
+  ),
   lines AS (
     SELECT si.sale_id, si.product_id, si.quantity, si.line_total,
            si.quantity * si.unit_cost_price AS cost,
@@ -123,19 +136,24 @@ const PRODUCT_SQL = `
     JOIN sales s ON s.id = si.sale_id
     CROSS JOIN bounds b
     WHERE s.status = 'completed' AND s.created_at >= b.t0 AND s.created_at < b.t1
+      AND s.subtotal > 0 AND s.discount_amount > 0
   ),
   shares AS (
     SELECT l.*,
-           CASE WHEN l.subtotal > 0 AND l.discount_amount > 0 AND NOT l.is_last
-                THEN ROUND(l.line_total / l.subtotal * l.discount_amount, 2) ELSE 0 END AS share
+           CASE WHEN NOT l.is_last THEN ROUND(l.line_total / l.subtotal * l.discount_amount, 2) ELSE 0 END AS share
     FROM lines l
   ),
-  allocated AS (
-    SELECT sh.*,
-           CASE WHEN sh.is_last AND sh.subtotal > 0 AND sh.discount_amount > 0
+  discounted AS (
+    SELECT sh.sale_id, sh.product_id, sh.quantity, sh.line_total, sh.cost,
+           CASE WHEN sh.is_last
                 THEN sh.discount_amount - sum(sh.share) OVER (PARTITION BY sh.sale_id)
                 ELSE sh.share END AS bill_discount
     FROM shares sh
+  ),
+  allocated AS (
+    SELECT * FROM plain
+    UNION ALL
+    SELECT * FROM discounted
   ),
   sold AS (
     SELECT product_id,

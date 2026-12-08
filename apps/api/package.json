@@ -6,7 +6,8 @@
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
     "start": "node dist/index.js",
-    "test": "vitest run --fileParallelism=false"
+    "test": "vitest run --fileParallelism=false",
+    "bench:reports": "tsx scripts/bench-reports.ts"
   },
   "dependencies": {
     "@types/cookie-parser": "^1.4.10",

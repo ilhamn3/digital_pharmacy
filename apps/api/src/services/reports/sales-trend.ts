@@ -86,20 +86,31 @@ export async function getSalesTrend(
       WHERE sr.business_date BETWEEN $1::date AND $2::date
       GROUP BY 1
     ),
+    -- One row per bucket. Stacking the parts and grouping once (instead of LEFT JOINing each
+    -- part to generate_series) keeps the planner's row estimate realistic; the joins made it
+    -- guess millions of rows, which switched on JIT compilation and cost ~0.9 s per call.
+    combined AS (
+      SELECT bucket, sum(bills)::int AS bills, sum(gross) AS gross, sum(tax) AS tax,
+             sum(sold_cogs) AS sold_cogs, sum(ret_value) AS ret_value, sum(ret_cogs) AS ret_cogs
+      FROM (
+        SELECT bucket, 0 AS bills, 0 AS gross, 0 AS tax, 0 AS sold_cogs, 0 AS ret_value, 0 AS ret_cogs FROM buckets
+        UNION ALL SELECT bucket, bills, gross, tax, 0, 0, 0 FROM sold
+        UNION ALL SELECT bucket, 0, 0, 0, cogs, 0, 0 FROM sold_cost
+        UNION ALL SELECT bucket, 0, 0, 0, 0, value, cogs FROM returned
+      ) parts
+      GROUP BY bucket
+    ),
     totals AS (
-      SELECT k.bucket,
-             GREATEST(k.bucket, $1::date)                                         AS period_start,
-             LEAST((k.bucket + ('1 ' || $3)::interval)::date - 1, $2::date)       AS period_end,
-             COALESCE(sd.bills, 0)                                                AS bills,
-             COALESCE(sd.gross, 0)                                                AS gross,
-             COALESCE(sd.tax, 0)                                                  AS tax,
-             COALESCE(rt.value, 0)                                                AS returns,
-             COALESCE(sd.gross, 0) - COALESCE(rt.value, 0)                        AS net,
-             COALESCE(sc.cogs, 0) - COALESCE(rt.cogs, 0)                          AS cogs
-      FROM buckets k
-      LEFT JOIN sold sd      ON sd.bucket = k.bucket
-      LEFT JOIN sold_cost sc ON sc.bucket = k.bucket
-      LEFT JOIN returned rt  ON rt.bucket = k.bucket
+      SELECT c.bucket,
+             GREATEST(c.bucket, $1::date)                                         AS period_start,
+             LEAST((c.bucket + ('1 ' || $3)::interval)::date - 1, $2::date)       AS period_end,
+             c.bills                                                              AS bills,
+             c.gross                                                              AS gross,
+             c.tax                                                                AS tax,
+             c.ret_value                                                          AS returns,
+             c.gross - c.ret_value                                                AS net,
+             c.sold_cogs - c.ret_cogs                                             AS cogs
+      FROM combined c
     )
     SELECT period_start::text AS period_start,
            period_end::text   AS period_end,
