@@ -20,11 +20,26 @@ export function sanitizeCsvFormula(value: string | number | null | undefined): s
   return str;
 }
 
+export interface GenerateCsvOptions {
+  /**
+   * Leave plain numbers such as `-87.00` unescaped so Excel reads them as numbers.
+   * A cell that is only an optional minus sign, digits and an optional decimal part cannot be
+   * a formula; every other cell starting with `=`, `+`, `-` or `@` is still escaped. Default false.
+   */
+  keepPlainNumbers?: boolean;
+}
+
+const PLAIN_NUMBER = /^-?\d+(\.\d+)?$/;
+
 /**
  * Generates an RFC-4180 compliant CSV string with formula injection protection
  * and UTF-8 Byte Order Mark (BOM) for seamless Excel compatibility.
  */
-export function generateCsv(headers: { key: string; label: string }[], rows: Record<string, any>[]): string {
+export function generateCsv(
+  headers: { key: string; label: string }[],
+  rows: Record<string, any>[],
+  options: GenerateCsvOptions = {}
+): string {
   // UTF-8 BOM
   let output = '\uFEFF';
 
@@ -35,7 +50,10 @@ export function generateCsv(headers: { key: string; label: string }[], rows: Rec
   for (const row of rows) {
     const line = headers.map((h) => {
       const rawVal = row[h.key];
-      const sanitized = sanitizeCsvFormula(rawVal);
+      const sanitized =
+        options.keepPlainNumbers && rawVal !== null && rawVal !== undefined && PLAIN_NUMBER.test(String(rawVal))
+          ? String(rawVal)
+          : sanitizeCsvFormula(rawVal);
       return escapeCsvCell(sanitized);
     });
     output += line.join(',') + '\r\n';

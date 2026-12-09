@@ -26,9 +26,9 @@ const connectionString = process.env.DATABASE_URL!;
 
 // A fixed window in the past, well away from rows other suites create "today".
 // Two months so supplier payments (30-day terms) occur.
-const OPTIONS: SalesHistoryOptions = { endDate: '2025-03-31', months: 2, billsPerDay: 15, seed: 7, log: () => {} };
-const FROM = '2025-02-01';
-const TO = '2025-03-31';
+const OPTIONS: SalesHistoryOptions = { endDate: '2023-03-31', months: 2, billsPerDay: 15, seed: 7, log: () => {} };
+const FROM = '2023-02-01';
+const TO = '2023-03-31';
 
 async function inRolledBackTx<T>(pool: Pool, fn: (c: PoolClient) => Promise<T>): Promise<T> {
   const client = await pool.connect();
