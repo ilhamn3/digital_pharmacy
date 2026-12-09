@@ -7,6 +7,7 @@ Read-only sales, stock and money-owed reports for the owner and pharmacist, a CS
 - Dashboard: `apps/web/src/pages/DashboardPage.tsx`, `apps/web/src/components/dashboard/`
 - Tests: `apps/api/test/reports_*.test.ts`, `apps/web/src/test/dashboard.test.tsx`
 - Benchmark: `apps/api/scripts/bench-reports.ts`
+- Internal endpoint for the Phase 3 agent: `apps/api/src/routes/internal-report.routes.ts` (section 8)
 
 ---
 
@@ -512,3 +513,151 @@ Two queries got slower as total history grew, even when the requested range did 
 The remaining sequential scans are tiny tables (returns, ledgers, products). The slow parts were query shape and JIT, not missing indexes, and both are fixed in the services.
 
 If history ever grows far beyond two years, the next step would be to store each line's bill-discount share at sale time, or a nightly per-day, per-product summary table. Neither is needed now.
+
+---
+
+## 8. Internal endpoint for the agent
+
+`GET /api/internal/reports/monthly` gives the Phase 3 agent (`apps/agent`) one month's aggregated figures in a single call. It runs the same service functions as the user routes and returns totals only.
+
+- Route: `apps/api/src/routes/internal-report.routes.ts`
+- Guards: `apps/api/src/middleware/internal-auth.ts`
+- Tests: `apps/api/test/internal_reports_routes.test.ts`
+
+### 8.1 Access
+
+| Rule | Detail |
+| --- | --- |
+| Base path | `/api/internal/reports`, mounted outside `/api/v1`. No user-auth or RBAC middleware runs, and a user JWT is never accepted. |
+| Token | `Authorization: Bearer <AGENT_SERVICE_TOKEN>`. Both values are hashed to SHA-256 and compared with `crypto.timingSafeEqual`, so neither the token nor its length leaks through timing. The token is read from the environment on every request and is never logged or written to the audit log. |
+| Token not set | If `AGENT_SERVICE_TOKEN` is unset, empty or shorter than 32 characters, every request gets `503 INTERNAL_API_DISABLED`. The endpoint is never open. |
+| Network | The caller's address (`req.ip`) must be loopback (`127.0.0.0/8`, `::1`) or private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`, `fe80::/10`). Anything else gets `403`, even with the right token. `INTERNAL_API_ALLOW_PUBLIC=true` turns this check off (the token is still required). |
+| Rate limit | 30 requests a minute per address (`express-rate-limit`, same setup as the login limiter), applied before the token check so guessing the token is throttled. |
+| Audit | Each successful call writes `INTERNAL_REPORT_ACCESSED` (entity `report`, entity id `monthly`, `user_id` null, after state `{ report, month, caller: "agent-service" }`, caller IP). If the audit write fails, the request fails (as with CSV exports). Rejected requests write nothing. |
+| Caching | `Cache-Control: no-store`. |
+
+**Deployment.** The token is the main control; the network check is a second layer. In Docker Compose the agent calls `http://api:4000` over the Compose network, which is in `172.16.0.0/12`. Set the same `AGENT_SERVICE_TOKEN` for the `api` and `agent` services (`docker-compose.yml` passes it to `api`). Two things to know:
+
+- `req.ip` is the socket address unless `TRUST_PROXY` is set. Behind a reverse proxy, either set `TRUST_PROXY` so `req.ip` is the real client from `X-Forwarded-For`, or (better) do not route `/api/internal/` through the proxy at all. Without `TRUST_PROXY`, every proxied request looks like it comes from the proxy's own private address.
+- With Docker port publishing (`4000:4000`), requests from outside the container can arrive with the Docker bridge gateway as their source address, which is private. Do not publish port 4000 to an untrusted network.
+
+### 8.2 Parameters
+
+| Parameter | Detail |
+| --- | --- |
+| `month` | `YYYY-MM`, 2000-01 or later (same Zod schema as `/compare`). Default: the last full calendar month in Asia/Colombo. The current month is allowed and returns `isCurrentMonth: true`. |
+
+Any other query parameter, a repeated `month`, or a bad month gets `400 VALIDATION_ERROR` with `issues`.
+
+### 8.3 Response
+
+All money is a 2-decimal string in LKR; counts are numbers.
+
+| Field | Source | Notes |
+| --- | --- | --- |
+| `month`, `previousMonth`, `period`, `previousPeriod`, `isCurrentMonth` | `getMonthComparison` | |
+| `sales.current`, `sales.previous` | `getMonthComparison` → `SalesSummary` | Every `SalesSummary` field. |
+| `sales.change` | `getMonthComparison` | `grossSales`, `returns`, `netSales`, `cogs`, `grossProfit`, `taxCollected`, `billCount`, `averageBill`, `marginPercent`, each `{ current, previous, change, changePercent }`. Margin change is in percentage points. |
+| `topProducts.byQuantity`, `topProducts.byProfit` | `getTopProducts` with `by: 'quantity'` / `'profit'`, limit 10 | Per product: `productId`, `name`, `genericName`, `category`, quantities, `grossSales`, `returns`, `netSales`, `cogs`, `grossProfit`, `marginPercent`, `billCount`. |
+| `categories` | `getCategoryBreakdown` | Category rows and totals. |
+| `inventoryRisk` | `getInventoryRisk` | `asOf`, `expiring`, `cumulative`, `expired` buckets, and `lowStock` counts and value. No batch or product lists. |
+| `slowMovers` | `getSlowMovers` (90 days) | `asOf`, `days`, `slowCoverDays`, `deadCount`, `slowCount`, `deadValueAtCost`, `slowValueAtCost`. No product list. |
+| `creditOutstanding` | `getCreditOutstanding` | `asOf`, `customerCount`, `overLimitCount`, `balance`, `ageing`, `unappliedCredit`. Totals only. |
+| `supplierDues` | `getSupplierDues` | `asOf`, `supplierCount`, `outstandingBalance`, `ageing`, `unappliedCredit`. Totals only. |
+
+`inventoryRisk`, `slowMovers`, `creditOutstanding` and `supplierDues` are as of today (`asOf`), not as of the month end, because stock and balances are only stored as current values.
+
+**Privacy.** No customer or supplier rows, IDs, names or phone numbers, and no Rx patient or doctor names. Each section is built from an explicit field list in the route, so a field added to a service later does not reach the agent until someone adds it there. The tests check that a customer the service lists by name and phone does not appear anywhere in the response.
+
+**Errors**
+
+| Status | `error` | When |
+| --- | --- | --- |
+| `400` | `VALIDATION_ERROR` | Bad `month` or unknown parameter |
+| `401` | `UNAUTHORIZED` | Token missing, malformed or wrong (a user JWT included) |
+| `403` | `FORBIDDEN` | Caller is not on loopback or a private network |
+| `429` | `RATE_LIMIT_EXCEEDED` | Over 30 requests a minute from one address |
+| `500` | `INTERNAL_ERROR` | Unexpected error. The server logs only the error message. |
+| `503` | `INTERNAL_API_DISABLED` | `AGENT_SERVICE_TOKEN` not set (or under 32 characters) |
+
+Example (development seed, November 2026; lists cut to one item):
+
+```http
+GET /api/internal/reports/monthly?month=2026-11
+Authorization: Bearer <AGENT_SERVICE_TOKEN>
+```
+
+```json
+{
+  "month": "2026-11",
+  "previousMonth": "2026-10",
+  "period": { "from": "2026-11-01", "to": "2026-11-30" },
+  "previousPeriod": { "from": "2026-10-01", "to": "2026-10-31" },
+  "isCurrentMonth": false,
+  "currency": "LKR",
+  "timezone": "Asia/Colombo",
+  "sales": {
+    "current": {
+      "period": { "from": "2026-11-01", "to": "2026-11-30" },
+      "grossSales": "2019343.26", "returns": "5376.45", "netSales": "2013966.81",
+      "cogs": "1433652.20", "cogsBeforeReturns": "1436145.61", "returnedCogs": "2493.41",
+      "grossProfit": "580314.61", "marginPercent": "28.81", "billCount": 3817,
+      "averageBill": "527.63", "taxCollected": "0.00"
+    },
+    "previous": { "period": { "from": "2026-10-01", "to": "2026-10-31" }, "netSales": "2097678.15", "...": "..." },
+    "change": {
+      "netSales": { "current": "2013966.81", "previous": "2097678.15", "change": "-83711.34", "changePercent": "-3.99" },
+      "billCount": { "current": 3817, "previous": 3949, "change": -132, "changePercent": "-3.34" },
+      "marginPercent": { "current": "28.81", "previous": "28.96", "change": "-0.15", "changePercent": null },
+      "...": "..."
+    }
+  },
+  "topProducts": {
+    "limit": 10,
+    "byQuantity": [
+      {
+        "productId": "fce4aba1-f237-405b-a023-ae90bf602ed3", "name": "Metformin 850mg",
+        "genericName": "Metformin Hydrochloride", "category": "Antidiabetic",
+        "quantitySold": "15199.00", "quantityReturned": "0.00", "netQuantity": "15199.00",
+        "grossSales": "90842.94", "returns": "0.00", "netSales": "90842.94", "cogs": "65340.50",
+        "grossProfit": "25502.44", "marginPercent": "28.07", "billCount": 343
+      }
+    ],
+    "byProfit": [ { "name": "Glucophage 500mg", "grossProfit": "43603.68", "...": "..." } ]
+  },
+  "categories": {
+    "categories": [
+      { "category": "Antidiabetic", "productCount": 4, "grossSales": "431843.29", "returns": "340.00", "netSales": "431503.29",
+        "cogs": "319591.63", "grossProfit": "111911.66", "marginPercent": "25.94", "sharePercent": "21.43" }
+    ],
+    "totals": { "grossSales": "2019343.26", "returns": "5376.45", "netSales": "2013966.81", "cogs": "1433652.20", "grossProfit": "580314.61", "marginPercent": "28.81" }
+  },
+  "inventoryRisk": {
+    "asOf": "2026-12-09",
+    "expiring": {
+      "days0to30": { "batchCount": 1, "quantity": "10.00", "valueAtCost": "100.00" },
+      "days31to60": { "batchCount": 1, "quantity": "15.00", "valueAtCost": "150.00" },
+      "days61to90": { "batchCount": 2, "quantity": "44.00", "valueAtCost": "57563.31" }
+    },
+    "cumulative": {
+      "within30": { "batchCount": 1, "quantity": "10.00", "valueAtCost": "100.00" },
+      "within60": { "batchCount": 2, "quantity": "25.00", "valueAtCost": "250.00" },
+      "within90": { "batchCount": 4, "quantity": "69.00", "valueAtCost": "57813.31" }
+    },
+    "expired": { "batchCount": 2, "quantity": "112.00", "valueAtCost": "8805.00" },
+    "lowStock": { "productCount": 3, "outOfStockCount": 0, "valueAtCost": "9339.80" }
+  },
+  "slowMovers": {
+    "asOf": "2026-12-09", "days": 90, "slowCoverDays": 180,
+    "deadCount": 2, "slowCount": 0, "deadValueAtCost": "10300.00", "slowValueAtCost": "0.00"
+  },
+  "creditOutstanding": {
+    "asOf": "2026-12-09", "customerCount": 20, "overLimitCount": 0, "balance": "87126.22",
+    "ageing": { "0_30": "45617.56", "31_60": "4762.79", "61_90": "8263.50", "over_90": "28482.37" }, "unappliedCredit": "0.00"
+  },
+  "supplierDues": {
+    "asOf": "2026-12-09", "supplierCount": 4, "outstandingBalance": "1797422.71",
+    "ageing": { "0_30": "1248784.31", "31_60": "548638.40", "61_90": "0.00", "over_90": "0.00" }, "unappliedCredit": "0.00"
+  }
+}
+```

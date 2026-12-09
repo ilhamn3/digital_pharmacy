@@ -35,6 +35,7 @@ services:
       CLIENT_URL: http://localhost:3000
       TIMEZONE: Asia/Colombo
       CURRENCY: LKR
+      AGENT_SERVICE_TOKEN: ${AGENT_SERVICE_TOKEN:-}
     ports:
       - "4000:4000"
 
