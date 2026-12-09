@@ -9,10 +9,10 @@ export const pool = new Pool({
   max: 20,
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 2000,
-});
-
-pool.on('connect', (client) => {
-  client.query("SET timezone TO 'Asia/Colombo'");
+  // Session timezone is a startup parameter, set by the server during the connection handshake.
+  // A `SET timezone` from pool.on('connect') could not be awaited, so it overlapped the client's
+  // first real query (pg deprecation warning; an error in pg@9).
+  options: '-c timezone=Asia/Colombo',
 });
 
 pool.on('error', (err) => {
