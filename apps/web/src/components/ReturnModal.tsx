@@ -23,6 +23,15 @@ interface ReturnModalProps {
   onReturnSuccess: () => void;
 }
 
+interface ReturnEligibility {
+  saleBusinessDate: string;
+  todayBusinessDate: string;
+  daysSinceSale: number;
+  windowDays: number;
+  isLateReturn: boolean;
+  lateReturnAllowedForRole: boolean;
+}
+
 interface ItemReturnState {
   saleItemId: string;
   quantity: number;
@@ -37,7 +46,6 @@ export const ReturnModal: React.FC<ReturnModalProps> = ({
 }) => {
   const { user } = useAuth();
   const isCashier = user?.role === 'cashier';
-  const isOwner = user?.role === 'owner';
 
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
@@ -49,7 +57,8 @@ export const ReturnModal: React.FC<ReturnModalProps> = ({
   const [returnItems, setReturnItems] = useState<Record<string, ItemReturnState>>({});
   const [refundMethod, setRefundMethod] = useState<'cash' | 'card' | 'credit'>('cash');
   const [reason, setReason] = useState<string>('');
-  const [ownerOverrideReason, setOwnerOverrideReason] = useState<string>('');
+  const [lateReturnReason, setLateReturnReason] = useState<string>('');
+  const [eligibility, setEligibility] = useState<ReturnEligibility | null>(null);
 
   useEffect(() => {
     if (isOpen && sale) {
@@ -69,13 +78,22 @@ export const ReturnModal: React.FC<ReturnModalProps> = ({
     setReturnItems({});
     setRefundMethod('cash');
     setReason('');
-    setOwnerOverrideReason('');
+    setLateReturnReason('');
+    setEligibility(null);
   };
 
   const loadSaleData = async () => {
     if (!sale) return;
     setIsLoading(true);
     setError(null);
+
+    // Step 8c: days since the bill (Colombo business dates) and whether this is a late return.
+    api
+      .get<ReturnEligibility>(`/sales/${sale.id}/return-eligibility`)
+      .then((r) => {
+        if (r && typeof r.daysSinceSale === 'number' && typeof r.isLateReturn === 'boolean') setEligibility(r);
+      })
+      .catch(() => undefined);
 
     try {
       const [saleRes, returnsRes] = await Promise.all([
@@ -173,7 +191,9 @@ export const ReturnModal: React.FC<ReturnModalProps> = ({
         ? itemLineTotal.dividedBy(grossSubtotal).times(billDiscount)
         : new Decimal(0);
 
-      const netLineTotal = itemLineTotal.minus(discountShare);
+      // VAT: exclusive bills refund the line's VAT on top; inclusive prices already contain it.
+      const lineTax = saleDetails.taxInclusive ? new Decimal(0) : new Decimal(item.taxAmount || 0);
+      const netLineTotal = itemLineTotal.minus(discountShare).plus(lineTax);
       const refundUnitPrice = netLineTotal.dividedBy(originalQty);
       const itemRefund = refundUnitPrice.times(returnQty).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
 
@@ -197,6 +217,8 @@ export const ReturnModal: React.FC<ReturnModalProps> = ({
   }, [saleDetails, returnItems]);
 
   const isRxBlockedForCashier = isCashier && hasRxItemSelected;
+  const isLate = eligibility?.isLateReturn === true;
+  const isLateBlocked = isLate && !eligibility?.lateReturnAllowedForRole;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -212,6 +234,16 @@ export const ReturnModal: React.FC<ReturnModalProps> = ({
 
     if (isRxBlockedForCashier) {
       setError('Prescription (Rx) item returns must be authorized and processed by a Pharmacist or Owner.');
+      return;
+    }
+
+    if (isLateBlocked) {
+      setError('Late returns can only be accepted by a pharmacist or the owner.');
+      return;
+    }
+
+    if (isLate && !lateReturnReason.trim()) {
+      setError('A reason is required to accept a late return.');
       return;
     }
 
@@ -232,7 +264,7 @@ export const ReturnModal: React.FC<ReturnModalProps> = ({
         idempotencyKey: crypto.randomUUID(),
         refundMethod,
         reason: reason.trim(),
-        ownerOverrideReason: ownerOverrideReason.trim() || undefined,
+        ...(isLate ? { lateReturnReason: lateReturnReason.trim() } : {}),
         items: itemsPayload
       };
 
@@ -249,8 +281,10 @@ export const ReturnModal: React.FC<ReturnModalProps> = ({
         setError('Return quantity exceeds remaining sold quantity.');
       } else if (err.error === 'RX_RETURN_REQUIRES_PHARMACIST') {
         setError('Prescription item returns must be authorized by a Pharmacist or Owner.');
-      } else if (err.error === 'RETURN_WINDOW_EXPIRED') {
-        setError('Return window has expired. Owner override reason is required.');
+      } else if (err.error === 'LATE_RETURN_REQUIRES_PHARMACIST') {
+        setError('Late returns can only be accepted by a pharmacist or the owner.');
+      } else if (err.error === 'LATE_RETURN_REASON_REQUIRED' || err.error === 'RETURN_WINDOW_EXPIRED') {
+        setError('This is a late return: enter the reason it is being accepted.');
       } else if (err.error === 'SALE_DATE_DAY_CLOSED' || err.message?.includes('closed')) {
         setError('This business date has already been closed. Returns cannot be processed against a closed date.');
       } else {
@@ -489,19 +523,45 @@ export const ReturnModal: React.FC<ReturnModalProps> = ({
                 </div>
               </div>
 
-              {/* Owner Override Reason if applicable */}
-              {isOwner && (
-                <div>
-                  <label className="block text-xs font-semibold text-slate-600 mb-1">
-                    Owner Override Reason (Optional, required if return window &gt; 7 days has elapsed)
-                  </label>
-                  <input
-                    type="text"
-                    value={ownerOverrideReason}
-                    onChange={(e) => setOwnerOverrideReason(e.target.value)}
-                    placeholder="e.g. Owner authorized warranty exception"
-                    className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs focus:outline-none focus:border-purple-500"
-                  />
+              {/* Step 8c: late return warning (days since the bill vs the return window) */}
+              {eligibility && (
+                <p className="text-[11px] text-slate-500" data-testid="return-days">
+                  Bill date {eligibility.saleBusinessDate}: {eligibility.daysSinceSale} day
+                  {eligibility.daysSinceSale === 1 ? '' : 's'} ago (return window {eligibility.windowDays} days).
+                </p>
+              )}
+              {isLate && (
+                <div
+                  role="alert"
+                  data-testid="late-return-warning"
+                  className={`p-3 border text-xs rounded-lg space-y-2 ${
+                    isLateBlocked ? 'bg-red-50 border-red-200 text-red-700' : 'bg-amber-50 border-amber-300 text-amber-900'
+                  }`}
+                >
+                  <div className="flex items-start space-x-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>
+                      <strong>Late return: {eligibility!.daysSinceSale} days since the bill</strong> (window{' '}
+                      {eligibility!.windowDays} days). The customer gets a full refund, but the items are{' '}
+                      <strong>not put back on the shelf</strong>: they are held as &quot;pending supplier return&quot;.
+                      {isLateBlocked && ' Only a pharmacist or the owner can accept a late return.'}
+                    </span>
+                  </div>
+                  {!isLateBlocked && (
+                    <div>
+                      <label htmlFor="late-return-reason" className="block text-xs font-semibold mb-1">
+                        Reason for accepting a late return (required)
+                      </label>
+                      <input
+                        id="late-return-reason"
+                        type="text"
+                        value={lateReturnReason}
+                        onChange={(e) => setLateReturnReason(e.target.value)}
+                        placeholder="e.g. Unopened, customer was travelling"
+                        className="w-full px-3 py-1.5 border border-amber-300 rounded-lg text-xs focus:outline-none focus:border-amber-500 bg-white"
+                      />
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -538,7 +598,8 @@ export const ReturnModal: React.FC<ReturnModalProps> = ({
                       isSubmitting ||
                       !hasAnyItemsSelected ||
                       calculatedRefundPreview.lte(0) ||
-                      isRxBlockedForCashier
+                      isRxBlockedForCashier ||
+                      isLateBlocked
                     }
                     className="px-5 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-bold text-xs shadow-sm transition-colors flex items-center space-x-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
                   >

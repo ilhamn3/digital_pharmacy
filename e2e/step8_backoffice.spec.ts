@@ -64,12 +64,12 @@ test.describe('Step 8 Back-Office UI End-to-End Suite', () => {
     const optVal = await prodSelect.locator(`option:has-text("${prodName}")`).getAttribute('value');
     await prodSelect.selectOption(optVal!);
 
-    // Batch, expiry, packs=2, packCost=100, mrp=150
+    // Batch, expiry, packs=2, packCost=100, pack MRP=150
     await dialog.locator('input.font-mono').first().fill(batchNo);
-    await dialog.locator('input[type="date"]').nth(1).fill('2028-12-31');
+    await dialog.locator('input[title="Expiry date"]').first().fill('2028-12-31');
     await dialog.locator('input[title="Packs Received"]').fill('2');
     await dialog.locator('input[title="Pack Cost"]').fill('100');
-    await dialog.locator('input[title="MRP per unit"]').fill('150');
+    await dialog.locator('input[title="MRP per pack"]').fill('150');
     await maybeScreenshot(page, 'purchase_grn_modal.png');
 
     await dialog.locator('button:has-text("Submit Purchase (GRN)")').click();

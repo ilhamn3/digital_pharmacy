@@ -5,8 +5,27 @@ import { pool } from '../db/pool.js';
 import { authenticate } from '../middleware/auth.js';
 import { AuthenticatedRequest } from '../types/auth.js';
 import { logAudit, logAuditWithClient } from '../services/audit.service.js';
+import { loadBusinessSettings } from '../services/business-settings.service.js';
+import { enteredUnitPrice, toBaseQuantity } from '../services/pricing.service.js';
 
 export const holdBillRouter = Router();
+
+/** Price of one ENTERED unit from a batch: a whole pack (its pack price) or one loose base unit. */
+function heldUnitPrice(
+  sellMode: 'pack' | 'loose',
+  batch: { mrp: Decimal.Value; pack_price?: string | null; pack_size?: number | null },
+  packSize: number,
+  looseStep: Decimal,
+  looseOverride: string | null
+): Decimal {
+  return enteredUnitPrice({
+    sellMode,
+    batch: { mrp: batch.mrp, packPrice: batch.pack_price ?? null, packSize: batch.pack_size ?? null },
+    packSize,
+    step: looseStep,
+    looseOverride
+  });
+}
 
 // All hold-bill operations require authentication
 holdBillRouter.use(authenticate);
@@ -17,8 +36,13 @@ function getClientIp(req: AuthenticatedRequest): string {
 
 const holdBillItemSchema = z.object({
   productId: z.string().uuid(),
+  /**
+   * In the entered unit: packs (sellMode 'pack') or base units (sellMode 'loose').
+   * Omitted (pre-Step 8c clients): base units, stored as 'loose' for products with packs.
+   */
   quantity: z.number().positive(),
-  discountAmount: z.number().min(0).default(0)
+  discountAmount: z.number().min(0).default(0),
+  sellMode: z.enum(['pack', 'loose']).optional()
 });
 
 const createHoldBillSchema = z.object({
@@ -65,7 +89,7 @@ holdBillRouter.post('/', async (req: AuthenticatedRequest, res: Response) => {
     // 1. Verify all products exist and are active
     const productIds = Array.from(new Set(items.map((i) => i.productId)));
     const prodRes = await client.query(
-      `SELECT id, name, is_active FROM products WHERE id = ANY($1)`,
+      `SELECT id, name, is_active, pack_size, loose_price::text FROM products WHERE id = ANY($1)`,
       [productIds]
     );
 
@@ -113,23 +137,36 @@ holdBillRouter.post('/', async (req: AuthenticatedRequest, res: Response) => {
     );
     const holdBill = holdRes.rows[0];
 
-    // 4. Insert hold_bill_items (estimate unit_price using earliest active batch MRP or 0.00 without stock deduction)
+    // 4. Insert hold_bill_items (estimated price per ENTERED unit from the earliest active batch, no stock deduction)
+    const business = await loadBusinessSettings(client);
     const insertedItems = [];
     for (const item of items) {
+      const product = prodMap.get(item.productId);
+      const packSize = Number(product.pack_size) || 1;
+      const sellMode: 'pack' | 'loose' = item.sellMode ?? (packSize > 1 ? 'loose' : 'pack');
+      if (item.sellMode === 'loose' && packSize <= 1) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          error: 'LOOSE_NOT_AVAILABLE',
+          message: `Product '${product.name}' has a pack size of 1 and cannot be sold loose.`
+        });
+      }
       const batchRes = await client.query(
-        `SELECT mrp FROM batches 
+        `SELECT mrp, pack_price::text, pack_size FROM batches
          WHERE product_id = $1 AND is_active = true AND current_quantity > 0 AND expiry_date >= CURRENT_DATE 
          ORDER BY expiry_date ASC LIMIT 1`,
         [item.productId]
       );
-      const estUnitPrice = batchRes.rows[0]?.mrp ? Number(batchRes.rows[0].mrp) : 0.00;
+      const estUnitPrice = batchRes.rows[0]?.mrp
+        ? heldUnitPrice(sellMode, batchRes.rows[0], packSize, business.looseStep, product.loose_price).toFixed(2)
+        : '0.00';
 
       const itemRes = await client.query(
         `INSERT INTO hold_bill_items (
-           hold_bill_id, product_id, quantity, unit_price, discount_amount
-         ) VALUES ($1, $2, $3, $4, $5)
+           hold_bill_id, product_id, quantity, unit_price, discount_amount, sell_mode
+         ) VALUES ($1, $2, $3, $4, $5, $6)
          RETURNING *`,
-        [holdBill.id, item.productId, item.quantity, estUnitPrice, item.discountAmount]
+        [holdBill.id, item.productId, item.quantity, estUnitPrice, item.discountAmount, sellMode]
       );
 
       insertedItems.push({
@@ -173,7 +210,8 @@ holdBillRouter.post('/', async (req: AuthenticatedRequest, res: Response) => {
           productName: i.product_name,
           quantity: Number(i.quantity),
           unitPrice: Number(i.unit_price),
-          discountAmount: Number(i.discount_amount)
+          discountAmount: Number(i.discount_amount),
+          sellMode: i.sell_mode
         }))
       }
     });
@@ -260,7 +298,8 @@ holdBillRouter.get('/:id/resume', async (req: AuthenticatedRequest, res: Respons
 
     // Fetch items
     const itemsRes = await client.query(
-      `SELECT hbi.*, p.name as product_name, p.is_rx_required, p.allow_fractional_qty
+      `SELECT hbi.*, p.name as product_name, p.is_rx_required, p.allow_fractional_qty,
+              p.pack_size, p.loose_price::text AS loose_price
        FROM hold_bill_items hbi
        JOIN products p ON hbi.product_id = p.id
        WHERE hbi.hold_bill_id = $1
@@ -268,7 +307,8 @@ holdBillRouter.get('/:id/resume', async (req: AuthenticatedRequest, res: Respons
       [holdBillId]
     );
 
-    // Re-price and check current stock availability for each item
+    // Re-price (per entered unit) and check current stock availability (base units) for each item
+    const business = await loadBusinessSettings(client);
     const repricedItems = [];
     let allAvailable = true;
 
@@ -277,7 +317,7 @@ holdBillRouter.get('/:id/resume', async (req: AuthenticatedRequest, res: Respons
 
       // Query available batches
       const batchRes = await client.query(
-        `SELECT id, batch_no, mrp, current_quantity, expiry_date
+        `SELECT id, batch_no, mrp, pack_price::text, pack_size, current_quantity, expiry_date
          FROM batches
          WHERE product_id = $1 
            AND is_active = true 
@@ -294,11 +334,18 @@ holdBillRouter.get('/:id/resume', async (req: AuthenticatedRequest, res: Respons
           (sum, b) => sum.plus(new Decimal(b.current_quantity)),
           new Decimal(0)
         );
-        currentMrpDec = new Decimal(batchRes.rows[0].mrp);
+        currentMrpDec = heldUnitPrice(
+          item.sell_mode,
+          batchRes.rows[0],
+          Number(item.pack_size) || 1,
+          business.looseStep,
+          item.loose_price
+        );
       }
 
       const requestedQtyDec = new Decimal(item.quantity);
-      const isSufficient = availableStockDec.gte(requestedQtyDec);
+      const packSize = Number(item.pack_size) || 1;
+      const isSufficient = availableStockDec.gte(toBaseQuantity(requestedQtyDec, item.sell_mode, packSize));
       if (!isSufficient) {
         allAvailable = false;
       }
@@ -313,6 +360,8 @@ holdBillRouter.get('/:id/resume', async (req: AuthenticatedRequest, res: Respons
         isRxRequired: item.is_rx_required,
         allowFractionalQty: item.allow_fractional_qty,
         quantity: requestedQtyDec.toFixed(2),
+        sellMode: item.sell_mode,
+        packSize,
         discountAmount: new Decimal(item.discount_amount || 0).toFixed(2),
         currentMrp: currentMrpDec.toFixed(2),
         heldPrice: heldPriceDec.toFixed(2),

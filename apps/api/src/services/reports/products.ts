@@ -120,7 +120,8 @@ const PRODUCT_SQL = `
   plain AS (
     SELECT si.sale_id, si.product_id, si.quantity, si.line_total,
            si.quantity * si.unit_cost_price AS cost,
-           0::numeric AS bill_discount
+           0::numeric AS bill_discount,
+           CASE WHEN s.tax_inclusive THEN si.tax_amount ELSE 0 END AS inc_tax
     FROM sale_items si
     JOIN sales s ON s.id = si.sale_id
     CROSS JOIN bounds b
@@ -131,6 +132,7 @@ const PRODUCT_SQL = `
     SELECT si.sale_id, si.product_id, si.quantity, si.line_total,
            si.quantity * si.unit_cost_price AS cost,
            s.subtotal, s.discount_amount,
+           CASE WHEN s.tax_inclusive THEN si.tax_amount ELSE 0 END AS inc_tax,
            row_number() OVER (PARTITION BY si.sale_id ORDER BY si.id DESC) = 1 AS is_last
     FROM sale_items si
     JOIN sales s ON s.id = si.sale_id
@@ -147,7 +149,8 @@ const PRODUCT_SQL = `
     SELECT sh.sale_id, sh.product_id, sh.quantity, sh.line_total, sh.cost,
            CASE WHEN sh.is_last
                 THEN sh.discount_amount - sum(sh.share) OVER (PARTITION BY sh.sale_id)
-                ELSE sh.share END AS bill_discount
+                ELSE sh.share END AS bill_discount,
+           sh.inc_tax
     FROM shares sh
   ),
   allocated AS (
@@ -158,7 +161,7 @@ const PRODUCT_SQL = `
   sold AS (
     SELECT product_id,
            sum(quantity)                        AS qty,
-           sum(line_total - bill_discount)      AS gross,
+           sum(line_total - bill_discount - inc_tax) AS gross,
            sum(cost)                            AS cost,
            count(DISTINCT sale_id)::int         AS bills
     FROM allocated

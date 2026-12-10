@@ -62,7 +62,8 @@ export async function getSalesTrend(
     sold AS (
       SELECT date_trunc($3, (s.created_at AT TIME ZONE 'Asia/Colombo')::date::timestamp)::date AS bucket,
              count(*)::int                         AS bills,
-             sum(s.subtotal - s.discount_amount)   AS gross,
+             sum(s.subtotal - s.discount_amount
+                 - CASE WHEN s.tax_inclusive THEN s.tax_amount ELSE 0 END) AS gross,
              sum(s.tax_amount)                     AS tax
       FROM sales s, bounds b
       WHERE s.status = 'completed' AND s.created_at >= b.t0 AND s.created_at < b.t1

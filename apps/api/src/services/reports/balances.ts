@@ -5,6 +5,7 @@ import { Ageing, AGEING_BUCKETS, AgeingBucket, ageingToMoney, ageLedger, daysBet
 import { colomboDateSchema, ReportParamsError } from './params.js';
 import { AsOfOptions } from './stock.js';
 import { Money, Queryable } from './types.js';
+import { computeSupplierInvoices } from './supplier-invoices.js';
 
 /**
  * Customer credit and supplier dues. As-of-now reports (balances are current; date filters do not
@@ -59,13 +60,24 @@ export interface SupplierDue {
   daysSinceLastPayment: number | null;
   /** Latest purchase (GRN) date that was not voided. */
   lastPurchaseDate: string | null;
+  /** Step 8c: open invoice amounts past their due date (FIFO, see ./supplier-invoices.ts). */
+  overdueAmount: Money;
+  /** Step 8c: open invoice amounts due today or within the next 7 days. */
+  dueIn7DaysAmount: Money;
 }
 
 export interface SupplierDuesReport {
   asOf: string;
   /** Suppliers with a non-zero balance, largest first. */
   suppliers: SupplierDue[];
-  totals: { supplierCount: number; outstandingBalance: Money; ageing: Ageing; unappliedCredit: Money };
+  totals: {
+    supplierCount: number;
+    outstandingBalance: Money;
+    ageing: Ageing;
+    unappliedCredit: Money;
+    overdueAmount: Money;
+    dueIn7DaysAmount: Money;
+  };
 }
 
 const asOfSchema = z.object({ today: colomboDateSchema.optional() }).strict();
@@ -134,14 +146,16 @@ export async function getCreditOutstanding(options: AsOfOptions = {}, db: Querya
 
   const ledger = (
     await db.query(
-      `SELECT l.customer_id, l.amount::text AS amount, l.ref_id,
-              (l.created_at AT TIME ZONE 'Asia/Colombo')::date::text AS date,
+      `SELECT l.customer_id, l.amount::text AS amount, COALESCE(l.ref_id::text, l.id::text) AS ref_id,
+              COALESCE(l.effective_date, (l.created_at AT TIME ZONE 'Asia/Colombo')::date)::text AS date,
               CASE WHEN l.ref_type = 'sale_void' THEN l.ref_id
                    WHEN l.ref_type = 'sales_return' THEN sr.original_sale_id END AS target
        FROM customer_ledger l
        LEFT JOIN sales_returns sr ON l.ref_type = 'sales_return' AND sr.id = l.ref_id
        WHERE l.customer_id IN (SELECT id FROM customers WHERE credit_balance <> 0)
-       ORDER BY l.customer_id, l.created_at, l.id`
+       ORDER BY l.customer_id,
+                COALESCE(l.effective_date, (l.created_at AT TIME ZONE 'Asia/Colombo')::date),
+                l.created_at, l.id`
     )
   ).rows;
   const entries = groupEntries(ledger, 'customer_id');
@@ -215,6 +229,9 @@ export async function getSupplierDues(options: AsOfOptions = {}, db: Queryable =
     )
   ).rows;
   const entries = groupEntries(ledger, 'supplier_id');
+  const due = new Map(
+    (await computeSupplierInvoices(db, asOf, suppliers.map((s) => s.id))).suppliers.map((d) => [d.supplierId, d])
+  );
 
   const rows: SupplierDue[] = suppliers.map((s) => {
     const aged = ageLedger(withOpening(s, entries.get(s.id) ?? []), asOf);
@@ -229,7 +246,9 @@ export async function getSupplierDues(options: AsOfOptions = {}, db: Queryable =
       lastPaymentDate: s.last_payment_date,
       lastPaymentAmount: s.last_payment_amount,
       daysSinceLastPayment: s.last_payment_date ? daysBetween(s.last_payment_date, asOf) : null,
-      lastPurchaseDate: s.last_purchase_date
+      lastPurchaseDate: s.last_purchase_date,
+      overdueAmount: due.get(s.id)?.overdueAmount ?? '0.00',
+      dueIn7DaysAmount: due.get(s.id)?.dueIn7DaysAmount ?? '0.00'
     };
   });
   rows.sort((a, b) => new Decimal(b.outstandingBalance).comparedTo(a.outstandingBalance) || a.name.localeCompare(b.name));
@@ -241,7 +260,9 @@ export async function getSupplierDues(options: AsOfOptions = {}, db: Queryable =
       supplierCount: rows.length,
       outstandingBalance: sumMoney(rows.map((r) => r.outstandingBalance)),
       ageing: sumAgeing(rows),
-      unappliedCredit: sumMoney(rows.map((r) => r.unappliedCredit))
+      unappliedCredit: sumMoney(rows.map((r) => r.unappliedCredit)),
+      overdueAmount: sumMoney(rows.map((r) => r.overdueAmount)),
+      dueIn7DaysAmount: sumMoney(rows.map((r) => r.dueIn7DaysAmount))
     }
   };
 }

@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
-import { CartItem, Customer, CartPreviewTotals, ProductSearchResult, HoldBill } from '../types/pos.js';
-import { calculateCartTotals, calculateItemLine } from '../utils/cartMath.js';
+import { CartItem, Customer, CartPreviewTotals, ProductSearchResult, HoldBill, SellMode } from '../types/pos.js';
+import { baseUnitsOf, calculateCartTotals, calculateItemLine } from '../utils/cartMath.js';
+import Decimal from 'decimal.js';
 import { loadCartState, saveCartState, clearCartState } from '../utils/storage.js';
 import { api } from '../utils/api.js';
 
@@ -14,7 +15,10 @@ interface PosContextType {
   idempotencyKey: string | null;
   totals: CartPreviewTotals;
   taxRate: number;
+  pricesIncludeTax: boolean;
   hasRxItems: boolean;
+  /** Step 8c: switch a line between whole packs and loose units (pack size > 1 only). */
+  setItemSellMode: (productId: string, mode: SellMode) => Promise<{ success: boolean; message?: string }>;
   addItem: (product: ProductSearchResult, quantity?: number) => Promise<{ success: boolean; message?: string }>;
   updateItemQty: (productId: string, newQty: number) => { success: boolean; message?: string };
   updateItemDiscount: (productId: string, discountType: 'percent' | 'amount', discountValue: number) => void;
@@ -43,7 +47,25 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [patientName, setPatientNameState] = useState<string>(initial.patientName || '');
   const [notes, setNotesState] = useState<string>(initial.notes || '');
   const [idempotencyKey, setIdempotencyKey] = useState<string | null>(initial.idempotencyKey);
-  const [taxRate] = useState<number>(0.0); // Can be loaded from system settings
+  const [taxRate, setTaxRate] = useState<number>(0.0);
+  const [pricesIncludeTax, setPricesIncludeTax] = useState<boolean>(false);
+
+  // Till settings (VAT rate, inclusive/exclusive). Readable by every role; no cost data.
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .get<{ taxRate?: string; pricesIncludeTax?: boolean }>('/settings/pos-config')
+      .then((cfg) => {
+        if (cancelled || !cfg) return;
+        const rate = Number(cfg.taxRate);
+        if (Number.isFinite(rate)) setTaxRate(rate);
+        setPricesIncludeTax(cfg.pricesIncludeTax === true);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [priceChangeWarning, setPriceChangeWarning] = useState<string | null>(null);
 
   // Invalidate idempotency key whenever cart content changes
@@ -66,8 +88,9 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Running totals preview strictly using Decimal.js
   const totals = useMemo(() => {
-    return calculateCartTotals(items, billDiscount, taxRate);
-  }, [items, billDiscount, taxRate]);
+    // Inclusive VAT is already inside the prices: the preview adds nothing on top.
+    return calculateCartTotals(items, billDiscount, pricesIncludeTax ? 0 : taxRate);
+  }, [items, billDiscount, taxRate, pricesIncludeTax]);
 
   const hasRxItems = useMemo(() => {
     return items.some((i) => i.isRxRequired);
@@ -98,7 +121,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (existingIndex >= 0) {
         const current = items[existingIndex];
         const nextQty = current.quantity + quantity;
-        if (nextQty > availableStock) {
+        if (baseUnitsOf(current, nextQty) > availableStock) {
           return {
             success: false,
             message: `Cannot add more. Only ${availableStock} units available in stock.`
@@ -124,12 +147,17 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       let unitPrice = '0.00';
       let batches: any[] = [];
       let allowFractionalQty = false;
+      let packPrice: string | null = null;
+      let loosePrice: string | null = null;
+      let isTaxable = true;
+      const packSize = Math.max(1, Number(product.packSize || 1));
 
       try {
         const prodRes = await api.get<{ product: any }>(`/products/${product.id}`);
         const p = prodRes?.product;
         if (p) {
           allowFractionalQty = Boolean(p.allowFractionalQty || p.allow_fractional_qty);
+          isTaxable = p.isTaxable !== false;
           batches = p.batches || [];
 
           // Nearest expiry among non-expired batches
@@ -137,6 +165,8 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (validBatches.length > 0) {
             nearestExpiry = validBatches[0].expiryDate;
             unitPrice = String(validBatches[0].mrp);
+            packPrice = validBatches[0].packPrice != null ? String(validBatches[0].packPrice) : null;
+            loosePrice = validBatches[0].loosePrice != null ? String(validBatches[0].loosePrice) : null;
           } else if (p.minMrp) {
             unitPrice = String(p.minMrp);
           }
@@ -148,7 +178,21 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         unitPrice = product.minMrp ? String(product.minMrp) : '0.00';
       }
 
-      const initialQty = Math.min(quantity, availableStock);
+      // Default: whole packs. The pack price comes from the server; older servers only send the
+      // MRP per unit, so fall back to MRP x pack size.
+      if (!packPrice) packPrice = new Decimal(unitPrice || 0).times(packSize).toFixed(2);
+      let sellMode: SellMode = 'pack';
+      let initialQty = quantity;
+      if (packSize > 1 && quantity * packSize > availableStock) {
+        if (!loosePrice) {
+          return { success: false, message: `Only ${availableStock} ${product.unit}s in stock: less than one pack.` };
+        }
+        sellMode = 'loose'; // less than a pack left: offer loose units
+        initialQty = Math.min(quantity, availableStock);
+      } else if (packSize <= 1) {
+        initialQty = Math.min(quantity, availableStock);
+      }
+      unitPrice = sellMode === 'loose' ? String(loosePrice) : packPrice;
       const calculated = calculateItemLine(initialQty, unitPrice, 'percent', 0);
 
       const newItem: CartItem = {
@@ -160,6 +204,10 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         packSize: product.packSize || 1,
         isRxRequired: product.isRxRequired,
         allowFractionalQty,
+        sellMode,
+        packPrice,
+        loosePrice: packSize > 1 ? loosePrice : null,
+        isTaxable,
         quantity: initialQty,
         unitPrice,
         discountType: 'percent',
@@ -195,10 +243,14 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return { success: false, message: `Product '${item.productName}' requires integer quantity.` };
       }
 
-      if (newQty > item.availableStock) {
+      if (item.sellMode !== 'loose' && Number(item.packSize || 1) > 1 && !Number.isInteger(newQty)) {
+        return { success: false, message: `Sell whole packs of '${item.productName}', or switch the line to loose.` };
+      }
+
+      if (baseUnitsOf(item, newQty) > item.availableStock) {
         return {
           success: false,
-          message: `Requested quantity (${newQty}) exceeds available stock (${item.availableStock}).`
+          message: `Requested quantity (${newQty}${item.sellMode === 'pack' && Number(item.packSize) > 1 ? ' packs' : ''}) exceeds available stock (${item.availableStock} units).`
         };
       }
 
@@ -238,6 +290,59 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       setItems(updated);
       invalidateIdempotencyKey();
+    },
+    [items, invalidateIdempotencyKey]
+  );
+
+  const setItemSellMode = useCallback(
+    async (productId: string, mode: SellMode): Promise<{ success: boolean; message?: string }> => {
+      const item = items.find((i) => i.productId === productId);
+      if (!item) return { success: false, message: 'Item not in cart' };
+      if (Number(item.packSize || 1) <= 1 && mode === 'loose') {
+        return { success: false, message: `'${item.productName}' is not sold loose (pack size 1).` };
+      }
+      if ((item.sellMode ?? 'pack') === mode) return { success: true };
+
+      let { packPrice, loosePrice } = item;
+      if ((mode === 'pack' && !packPrice) || (mode === 'loose' && !loosePrice)) {
+        try {
+          const res = await api.get<{ product: any }>(`/products/${productId}`);
+          const b = (res?.product?.batches || []).find((x: any) => !x.isExpired && Number(x.currentQuantity) > 0);
+          packPrice = b?.packPrice != null ? String(b.packPrice) : packPrice;
+          loosePrice = b?.loosePrice != null ? String(b.loosePrice) : loosePrice;
+        } catch {
+          // handled below
+        }
+      }
+      const price = mode === 'pack' ? packPrice : loosePrice;
+      if (!price) return { success: false, message: 'Price not available. Try again.' };
+
+      // Keep the same number of units on screen, capped by stock.
+      let qty = Math.max(1, Math.floor(item.quantity));
+      if (baseUnitsOf({ ...item, sellMode: mode }, qty) > item.availableStock) {
+        qty = mode === 'pack' ? Math.floor(item.availableStock / Number(item.packSize)) : Math.floor(item.availableStock);
+      }
+      if (qty <= 0) return { success: false, message: 'Not enough stock for a full pack.' };
+
+      const calculated = calculateItemLine(qty, price, item.discountType, item.discountValue);
+      setItems((prev) =>
+        prev.map((i) =>
+          i.productId === productId
+            ? {
+                ...i,
+                sellMode: mode,
+                packPrice,
+                loosePrice,
+                quantity: qty,
+                unitPrice: price,
+                discountAmount: calculated.discountAmount,
+                lineTotal: calculated.lineTotal
+              }
+            : i
+        )
+      );
+      invalidateIdempotencyKey();
+      return { success: true };
     },
     [items, invalidateIdempotencyKey]
   );
@@ -300,8 +405,10 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const newItems: CartItem[] = holdBill.items.map((hi) => {
         const qty = Number(hi.quantity);
+        // Held lines are priced per entered unit (pack or loose) by the server.
         const price = String(hi.currentMrp);
         const calculated = calculateItemLine(qty, price, 'percent', 0);
+        const sellMode: SellMode = hi.sellMode === 'loose' ? 'loose' : 'pack';
 
         return {
           productId: hi.productId,
@@ -309,9 +416,12 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           genericName: hi.genericName,
           barcode: hi.barcode,
           unit: hi.unit,
-          packSize: 1,
+          packSize: Number(hi.packSize || 1),
           isRxRequired: false,
           allowFractionalQty: false,
+          sellMode,
+          packPrice: sellMode === 'pack' ? price : null,
+          loosePrice: sellMode === 'loose' ? price : null,
           quantity: qty,
           unitPrice: price,
           discountType: 'percent',
@@ -361,7 +471,9 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         idempotencyKey,
         totals,
         taxRate,
+        pricesIncludeTax,
         hasRxItems,
+        setItemSellMode,
         addItem,
         updateItemQty,
         updateItemDiscount,

@@ -104,6 +104,15 @@ export const SupplierDuesWidget: React.FC = () => {
       )
     },
     { key: 'due', header: 'Outstanding', align: 'right', render: (s) => <span className="font-semibold">{formatMoney(s.outstandingBalance)}</span> },
+    {
+      key: 'overdue',
+      header: 'Overdue',
+      align: 'right',
+      render: (s) => (
+        <span className={Number(s.overdueAmount ?? 0) > 0 ? 'font-semibold text-red-700' : ''}>{formatMoney(s.overdueAmount)}</span>
+      )
+    },
+    { key: 'due7', header: 'Due in 7 days', align: 'right', render: (s) => formatMoney(s.dueIn7DaysAmount) },
     ...ageingColumns<SupplierDue>(),
     { key: 'oldest', header: 'Oldest unpaid', align: 'right', render: (s) => daysText(s.daysOutstanding) },
     { key: 'lastPayment', header: 'Last paid', align: 'right', render: (s) => formatDate(s.lastPaymentDate) },
@@ -124,6 +133,21 @@ export const SupplierDuesWidget: React.FC = () => {
       <WidgetState query={query} isEmpty={!!data && data.suppliers.length === 0} emptyMessage="Nothing is owed to suppliers." skeleton={<SkeletonRows rows={5} />}>
         {() =>
           data && (
+            <>
+            <div className="grid grid-cols-2 gap-2 mb-3" data-testid="supplier-due-cards">
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2">
+                <div className="text-[11px] font-semibold text-red-700">Overdue</div>
+                <div className="text-sm font-bold text-red-800" data-testid="supplier-overdue-total">
+                  {formatMoney(data.totals.overdueAmount)}
+                </div>
+              </div>
+              <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2">
+                <div className="text-[11px] font-semibold text-amber-700">Due in next 7 days</div>
+                <div className="text-sm font-bold text-amber-800" data-testid="supplier-due7-total">
+                  {formatMoney(data.totals.dueIn7DaysAmount)}
+                </div>
+              </div>
+            </div>
             <DataTable
               caption="Supplier dues with ageing"
               columns={columns}
@@ -133,10 +157,19 @@ export const SupplierDuesWidget: React.FC = () => {
               footer={
                 <FooterRow
                   label="Total"
-                  cells={[formatMoney(data.totals.outstandingBalance), ...AGEING_BUCKETS.map((b) => formatMoney(data.totals.ageing[b])), '', '', '']}
+                  cells={[
+                    formatMoney(data.totals.outstandingBalance),
+                    formatMoney(data.totals.overdueAmount),
+                    formatMoney(data.totals.dueIn7DaysAmount),
+                    ...AGEING_BUCKETS.map((b) => formatMoney(data.totals.ageing[b])),
+                    '',
+                    '',
+                    ''
+                  ]}
                 />
               }
             />
+            </>
           )
         }
       </WidgetState>

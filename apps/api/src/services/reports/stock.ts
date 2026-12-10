@@ -124,12 +124,27 @@ export interface CategoryValuation {
   expiredValueAtCost: Money;
 }
 
+export interface AwaitingSupplierReturn {
+  /** Open entries in pending_supplier_returns (late customer returns not yet resolved). */
+  itemCount: number;
+  quantity: Quantity;
+  /** ROUND(SUM(quantity * unit_cost), 2). Not part of `totals`: these units are not sellable stock. */
+  valueAtCost: Money;
+}
+
 export interface StockValuationReport {
   asOf: string;
   /** Highest value at cost first. */
   categories: CategoryValuation[];
   /** Sums of the category rows. */
   totals: Omit<CategoryValuation, 'category'>;
+  /** Step 8c: separate line for late-returned units held for the supplier (not in stock, not in totals). */
+  awaitingSupplierReturn: AwaitingSupplierReturn;
+  /**
+   * Step 8c: late-returned units already sent to the supplier whose credit is not confirmed yet
+   * (status sent_to_supplier), at cost. Not in stock and not in totals; no ledger entry until credited.
+   */
+  awaitingSupplierCredit: AwaitingSupplierReturn;
 }
 
 const asOfSchema = z.object({ today: colomboDateSchema.optional() }).strict();
@@ -397,9 +412,22 @@ export async function getStockValuation(options: AsOfOptions = {}, db: Queryable
   }));
   categories.sort((a, b) => D(b.valueAtCost).comparedTo(a.valueAtCost) || a.category.localeCompare(b.category));
   const sum = (pick: (c: CategoryValuation) => string) => categories.reduce((a, c) => a.plus(pick(c)), new Decimal(0));
+  const queue = async (status: string) =>
+    (
+      await db.query(
+        `SELECT count(*)::int AS n, COALESCE(sum(quantity), 0)::text AS qty,
+                COALESCE(ROUND(sum(quantity * unit_cost), 2), 0)::numeric(14,2)::text AS cost
+         FROM pending_supplier_returns WHERE status = $1`,
+        [status]
+      )
+    ).rows[0];
+  const pending = await queue('pending');
+  const sent = await queue('sent_to_supplier');
   return {
     asOf,
     categories,
+    awaitingSupplierReturn: { itemCount: pending.n, quantity: qty(D(pending.qty)), valueAtCost: pending.cost },
+    awaitingSupplierCredit: { itemCount: sent.n, quantity: qty(D(sent.qty)), valueAtCost: sent.cost },
     totals: {
       productCount: categories.reduce((a, c) => a + c.productCount, 0),
       batchCount: categories.reduce((a, c) => a + c.batchCount, 0),

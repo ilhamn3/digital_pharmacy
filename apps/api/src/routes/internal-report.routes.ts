@@ -76,7 +76,9 @@ const pickSummary = (s: SalesSummary) => ({
   marginPercent: s.marginPercent,
   billCount: s.billCount,
   averageBill: s.averageBill,
-  taxCollected: s.taxCollected
+  taxCollected: s.taxCollected,
+  taxRefunded: s.taxRefunded,
+  netTaxCollected: s.netTaxCollected
 });
 
 const pickProduct = (p: ProductPerformance) => ({
@@ -150,7 +152,9 @@ const pickSupplierDues = (r: SupplierDuesReport) => ({
   supplierCount: r.totals.supplierCount,
   outstandingBalance: r.totals.outstandingBalance,
   ageing: r.totals.ageing,
-  unappliedCredit: r.totals.unappliedCredit
+  unappliedCredit: r.totals.unappliedCredit,
+  overdueAmount: r.totals.overdueAmount,
+  dueIn7DaysAmount: r.totals.dueIn7DaysAmount
 });
 
 /**

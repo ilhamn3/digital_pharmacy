@@ -4,7 +4,10 @@ export interface PurchaseLineMathInput {
   packsReceived: number | string;
   packSize: number | string;
   packCost: number | string;
-  mrp: number | string;
+  /** MRP per base unit (pre-8c form). */
+  mrp?: number | string;
+  /** Step 8c: MRP of one pack as printed; takes precedence over `mrp`. */
+  packMrp?: number | string;
   expiryDate: string; // YYYY-MM-DD
   batchNo?: string;
 }
@@ -13,6 +16,8 @@ export interface PurchaseLineMathResult {
   quantity: string; // 2 dp
   unitCostPrice: string; // 4 dp
   lineTotal: string; // 2 dp
+  /** MRP per base unit (2 dp) derived from the pack MRP, as the server stores it; null without one. */
+  mrpPerUnit: string | null;
   warnings: string[];
   isExpired: boolean;
 }
@@ -36,6 +41,8 @@ export function calculatePurchaseLine(
   const packs = new Decimal(line.packsReceived || 0);
   const packSize = new Decimal(line.packSize || 1);
   const packCost = new Decimal(line.packCost || 0);
+  const hasPackMrp = line.packMrp !== undefined && line.packMrp !== '';
+  const packMrp = new Decimal((hasPackMrp ? line.packMrp : 0) || 0);
   const mrp = new Decimal(line.mrp || 0);
 
   const quantityDec = packs.times(packSize).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
@@ -47,7 +54,14 @@ export function calculatePurchaseLine(
   const warnings: string[] = [];
   let isExpired = false;
 
-  if (mrp.gt(0) && unitCostDec.gt(0) && mrp.lt(unitCostDec)) {
+  let mrpPerUnit: string | null = null;
+  if (hasPackMrp) {
+    // Same rule as the server: pack MRP / pack size, half-up to 2 dp (display and valuation only).
+    mrpPerUnit = packSize.gt(0) ? packMrp.dividedBy(packSize).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2) : null;
+    if (packMrp.gt(0) && packCost.gt(0) && packMrp.lt(packCost)) {
+      warnings.push(`Pack MRP (Rs. ${packMrp.toFixed(2)}) is below pack cost (Rs. ${packCost.toFixed(2)}).`);
+    }
+  } else if (mrp.gt(0) && unitCostDec.gt(0) && mrp.lt(unitCostDec)) {
     warnings.push(
       `MRP (Rs. ${mrp.toFixed(2)}) is below computed unit cost (Rs. ${unitCostDec.toFixed(4)}).`
     );
@@ -70,6 +84,7 @@ export function calculatePurchaseLine(
     quantity: quantityDec.toFixed(2),
     unitCostPrice: unitCostDec.toFixed(4),
     lineTotal: lineTotalDec.toFixed(2),
+    mrpPerUnit,
     warnings,
     isExpired
   };

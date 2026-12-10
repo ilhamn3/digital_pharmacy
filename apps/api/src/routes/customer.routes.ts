@@ -1,4 +1,4 @@
-import { Router, Response } from 'express';
+import express, { Router, Response } from 'express';
 import { z } from 'zod';
 import Decimal from 'decimal.js';
 import crypto from 'crypto';
@@ -8,6 +8,14 @@ import { requireRoles } from '../middleware/rbac.js';
 import { logAudit, logAuditWithClient } from '../services/audit.service.js';
 import { AuthenticatedRequest } from '../types/auth.js';
 import { getColomboDateFormatted } from '../utils/date.js';
+import { CSV_MAX_FILE_SIZE_BYTES } from '../utils/csv.js';
+import {
+  hashCsv,
+  normalisePhone,
+  OPENING_BALANCE_MAX_ROWS,
+  parseOpeningBalanceCsv,
+  validateOpeningBalanceRows
+} from '../services/customer-opening-balance.service.js';
 
 const router = Router();
 
@@ -95,6 +103,306 @@ router.get('/', authenticate, async (req: AuthenticatedRequest, res: Response) =
   } catch (error) {
     console.error('List customers error:', error);
     return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to fetch customers' });
+  }
+});
+
+/**
+ * POST /api/v1/customers/import-opening-balances   (Owner only)
+ *
+ * Body: JSON { csvContent, filename?, dryRun?, fileHash? } or text/csv with ?dry_run=true&fileHash=...
+ * 1. Dry run (dryRun: true): validates, returns preview, errors (with line numbers), warnings and
+ *    the file hash. Nothing is written.
+ * 2. Commit: the same file plus the fileHash from the dry run. A different file => 409 FILE_CHANGED.
+ * All-or-nothing; idempotent by file hash (re-sending an imported file returns the earlier import).
+ * One opening_balance ledger entry per customer (dated as_of_date via effective_date), one audit
+ * entry per customer and one for the import, all in one transaction.
+ */
+router.post(
+  '/import-opening-balances',
+  authenticate,
+  requireRoles('owner'),
+  express.text({ type: ['text/csv'], limit: '2mb' }),
+  async (req: AuthenticatedRequest, res: Response) => {
+    const ipAddress = getClientIp(req);
+    const userId = req.user!.id;
+    const body: any = req.body;
+    const isText = typeof body === 'string';
+    const csvText: unknown = isText ? body : body?.csvContent;
+    const isDryRun =
+      req.query.dry_run === 'true' || req.query.dryRun === 'true' || (!isText && (body?.dryRun === true || body?.dry_run === true));
+    const expectedHash = (isText ? req.query.fileHash : body?.fileHash) as unknown;
+    const filename = !isText && typeof body?.filename === 'string' ? body.filename.slice(0, 255) : null;
+
+    if (typeof csvText !== 'string' || csvText.trim() === '') {
+      return res.status(400).json({ error: 'INVALID_PAYLOAD', message: 'Send the CSV as text/csv or as { csvContent: string }' });
+    }
+    if (Buffer.byteLength(csvText, 'utf8') > CSV_MAX_FILE_SIZE_BYTES) {
+      return res.status(413).json({ error: 'PAYLOAD_TOO_LARGE', message: 'CSV file size exceeds 5MB limit' });
+    }
+
+    const fileHash = hashCsv(csvText);
+    const parsed = parseOpeningBalanceCsv(csvText);
+    if (parsed.rows.length === 0) {
+      return res.status(400).json({ error: 'EMPTY_IMPORT', message: 'No data rows found in the file', errors: parsed.errors });
+    }
+    if (parsed.rows.length > OPENING_BALANCE_MAX_ROWS) {
+      return res.status(400).json({
+        error: 'ROW_LIMIT_EXCEEDED',
+        message: `The file has ${parsed.rows.length} rows; the maximum is ${OPENING_BALANCE_MAX_ROWS}. Split it into smaller files.`
+      });
+    }
+
+    const previous = await pool.query(
+      `SELECT id, file_hash, filename, row_count, customers_created, total_amount::text AS total_amount, created_at
+       FROM customer_opening_balance_imports WHERE file_hash = $1`,
+      [fileHash]
+    );
+    const previousImport = previous.rows[0]
+      ? {
+          id: previous.rows[0].id,
+          fileHash: previous.rows[0].file_hash,
+          filename: previous.rows[0].filename,
+          rowCount: previous.rows[0].row_count,
+          customersCreated: previous.rows[0].customers_created,
+          totalAmount: previous.rows[0].total_amount,
+          createdAt: previous.rows[0].created_at
+        }
+      : null;
+
+    if (!isDryRun) {
+      if (typeof expectedHash !== 'string' || !expectedHash) {
+        return res.status(400).json({
+          error: 'FILE_HASH_REQUIRED',
+          message: 'Run a dry run first and send its fileHash with the commit.'
+        });
+      }
+      if (expectedHash !== fileHash) {
+        return res.status(409).json({
+          error: 'FILE_CHANGED',
+          message: 'The file is not the one that was checked in the dry run. Run the dry run again.'
+        });
+      }
+      if (previousImport) {
+        return res.status(200).json({ message: 'This file was already imported (idempotent).', alreadyImported: true, import: previousImport });
+      }
+    }
+
+    const today = getColomboDateFormatted(new Date());
+    const loadContext = async (db: { query: typeof pool.query }) => {
+      const closed = await db.query(`SELECT business_date::text AS d FROM day_end_closes WHERE status = 'closed'`);
+      const customers = await db.query(
+        `SELECT c.id, c.name, c.phone, c.credit_limit::text AS credit_limit,
+                EXISTS (SELECT 1 FROM customer_ledger l WHERE l.customer_id = c.id AND l.entry_type = 'opening_balance') AS has_opening
+         FROM customers c WHERE c.phone IS NOT NULL`
+      );
+      const byPhone = new Map<string, any>();
+      for (const c of customers.rows) {
+        byPhone.set(normalisePhone(c.phone), {
+          id: c.id,
+          name: c.name,
+          phone: c.phone,
+          creditLimit: c.credit_limit,
+          hasOpeningBalance: c.has_opening
+        });
+      }
+      return { today, closedDates: new Set<string>(closed.rows.map((r: any) => r.d)), customersByPhone: byPhone };
+    };
+
+    const ctx = await loadContext(pool);
+    const result = validateOpeningBalanceRows(parsed.rows, parsed.lineNumbers, ctx);
+    const errors = [...parsed.errors, ...result.errors].sort((a, b) => a.lineNumber - b.lineNumber);
+    const totalAmount = result.valid.reduce((s, r) => s.plus(r.openingBalance), new Decimal(0));
+    const todayClosed = ctx.closedDates.has(today);
+
+    if (isDryRun) {
+      return res.status(200).json({
+        dryRun: true,
+        fileHash,
+        alreadyImported: previousImport !== null,
+        previousImport,
+        totalRows: parsed.rows.length,
+        validCount: result.valid.length,
+        errorCount: errors.length,
+        warningCount: result.warnings.length,
+        customersToCreate: result.valid.filter((r) => r.action === 'create_customer').length,
+        totalAmount: totalAmount.toFixed(2),
+        canCommit: errors.length === 0 && !todayClosed && previousImport === null,
+        todayClosed,
+        rows: result.valid,
+        errors,
+        warnings: result.warnings
+      });
+    }
+
+    if (todayClosed) {
+      return res.status(400).json({ error: 'DAY_CLOSED', message: `Business date ${today} has already been closed.` });
+    }
+    if (errors.length > 0) {
+      return res.status(422).json({
+        error: 'IMPORT_VALIDATION_FAILED',
+        message: `${errors.length} error(s). Nothing was imported.`,
+        errors,
+        warnings: result.warnings
+      });
+    }
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(`SELECT pg_advisory_xact_lock_shared(hashtext($1))`, [`day_end:${today}`]);
+      // Serialise opening-balance imports so two owners cannot race on the same customers.
+      await client.query(`SELECT pg_advisory_xact_lock(hashtext('customer_opening_balance_import'))`);
+
+      // Re-validate inside the transaction (customers or closed days may have changed since).
+      const txCtx = await loadContext(client);
+      if (txCtx.closedDates.has(today)) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: 'DAY_CLOSED', message: `Business date ${today} has already been closed.` });
+      }
+      const recheck = validateOpeningBalanceRows(parsed.rows, parsed.lineNumbers, txCtx);
+      if (recheck.errors.length > 0) {
+        await client.query('ROLLBACK');
+        return res.status(422).json({
+          error: 'IMPORT_VALIDATION_FAILED',
+          message: `${recheck.errors.length} error(s). Nothing was imported.`,
+          errors: recheck.errors,
+          warnings: recheck.warnings
+        });
+      }
+
+      const customersCreated = recheck.valid.filter((r) => r.action === 'create_customer').length;
+      const importRes = await client.query(
+        `INSERT INTO customer_opening_balance_imports (file_hash, filename, row_count, customers_created, total_amount, imported_by)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING id, file_hash, filename, row_count, customers_created, total_amount::text AS total_amount, created_at`,
+        [fileHash, filename, recheck.valid.length, customersCreated, totalAmount.toFixed(2), userId]
+      );
+      const imp = importRes.rows[0];
+
+      const entries: Array<{ customerId: string; ledgerId: string; created: boolean; amount: string; asOfDate: string }> = [];
+      for (const row of recheck.valid) {
+        let customerId = row.existingCustomerId;
+        let created = false;
+        if (!customerId) {
+          const c = await client.query(
+            `INSERT INTO customers (name, phone, credit_balance, credit_limit, is_active)
+             VALUES ($1, $2, 0.00, $3, true) RETURNING *`,
+            [row.customerName, row.phone, row.creditLimit]
+          );
+          customerId = c.rows[0].id as string;
+          created = true;
+          await logAuditWithClient(client, {
+            userId,
+            action: 'CUSTOMER_CREATE',
+            entity: 'CUSTOMER',
+            entityId: customerId,
+            afterState: { ...c.rows[0], source: 'opening_balance_import', importId: imp.id },
+            ipAddress
+          });
+        }
+        const bal = await client.query(`SELECT credit_balance FROM customers WHERE id = $1 FOR UPDATE`, [customerId]);
+        const before = new Decimal(bal.rows[0].credit_balance);
+        const after = before.plus(row.openingBalance);
+        const ledger = await client.query(
+          `INSERT INTO customer_ledger (customer_id, entry_type, amount, balance_after, ref_type, ref_id, created_by, effective_date)
+           VALUES ($1, 'opening_balance', $2, $3, 'opening_balance_import', $4, $5, $6)
+           RETURNING id`,
+          [customerId, row.openingBalance, after.toFixed(2), imp.id, userId, row.asOfDate]
+        );
+        await logAuditWithClient(client, {
+          userId,
+          action: 'CUSTOMER_OPENING_BALANCE_CREATED',
+          entity: 'CUSTOMER',
+          entityId: customerId,
+          beforeState: { creditBalance: before.toFixed(2) },
+          afterState: {
+            creditBalance: after.toFixed(2),
+            openingBalance: row.openingBalance,
+            asOfDate: row.asOfDate,
+            importId: imp.id,
+            lineNumber: row.lineNumber,
+            customerCreated: created
+          },
+          ipAddress
+        });
+        entries.push({ customerId, ledgerId: ledger.rows[0].id, created, amount: row.openingBalance, asOfDate: row.asOfDate });
+      }
+
+      await logAuditWithClient(client, {
+        userId,
+        action: 'CUSTOMER_OPENING_BALANCES_IMPORTED',
+        entity: 'CUSTOMER_OPENING_BALANCE_IMPORT',
+        entityId: imp.id,
+        afterState: {
+          fileHash,
+          filename,
+          rowCount: recheck.valid.length,
+          customersCreated,
+          totalAmount: totalAmount.toFixed(2),
+          warningCount: recheck.warnings.length
+        },
+        ipAddress
+      });
+
+      await client.query('COMMIT');
+      return res.status(201).json({
+        message: `Imported ${entries.length} opening balance(s); ${customersCreated} new customer(s).`,
+        alreadyImported: false,
+        import: {
+          id: imp.id,
+          fileHash: imp.file_hash,
+          filename: imp.filename,
+          rowCount: imp.row_count,
+          customersCreated: imp.customers_created,
+          totalAmount: imp.total_amount,
+          createdAt: imp.created_at
+        },
+        entries,
+        warnings: recheck.warnings
+      });
+    } catch (error: any) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      if (error.code === '23505') {
+        const again = await pool.query(`SELECT id FROM customer_opening_balance_imports WHERE file_hash = $1`, [fileHash]);
+        if (again.rows.length > 0) {
+          return res.status(200).json({ message: 'This file was already imported (idempotent).', alreadyImported: true, import: { id: again.rows[0].id, fileHash } });
+        }
+        return res.status(409).json({ error: 'CONFLICT', message: 'A customer in this file was changed by someone else. Run the dry run again.' });
+      }
+      console.error('Customer opening balance import error:', error instanceof Error ? error.message : error);
+      return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to import opening balances' });
+    } finally {
+      client.release();
+    }
+  }
+);
+
+/**
+ * GET /api/v1/customers/opening-balance-imports   (Owner only) - import history.
+ */
+router.get('/opening-balance-imports', authenticate, requireRoles('owner'), async (_req: AuthenticatedRequest, res: Response) => {
+  try {
+    const r = await pool.query(
+      `SELECT i.id, i.file_hash, i.filename, i.row_count, i.customers_created, i.total_amount::text AS total_amount,
+              i.created_at, u.username AS imported_by
+       FROM customer_opening_balance_imports i JOIN users u ON u.id = i.imported_by
+       ORDER BY i.created_at DESC LIMIT 100`
+    );
+    return res.json({
+      imports: r.rows.map((i) => ({
+        id: i.id,
+        fileHash: i.file_hash,
+        filename: i.filename,
+        rowCount: i.row_count,
+        customersCreated: i.customers_created,
+        totalAmount: i.total_amount,
+        importedBy: i.imported_by,
+        createdAt: i.created_at
+      }))
+    });
+  } catch (error) {
+    console.error('List opening balance imports error:', error);
+    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to list imports' });
   }
 });
 
@@ -712,7 +1020,7 @@ router.get('/:id/ledger', authenticate, async (req: AuthenticatedRequest, res: R
     const total = countRes.rows[0].total;
 
     const ledgerRes = await pool.query(
-      `SELECT cl.*, u.username as created_by_username
+      `SELECT cl.*, cl.effective_date::text AS effective_date_text, u.username as created_by_username
        FROM customer_ledger cl
        LEFT JOIN users u ON cl.created_by = u.id
        ${whereClause}
@@ -729,6 +1037,7 @@ router.get('/:id/ledger', authenticate, async (req: AuthenticatedRequest, res: R
       refType: l.ref_type,
       refId: l.ref_id,
       createdBy: l.created_by_username,
+      effectiveDate: l.effective_date_text,
       createdAt: l.created_at
     }));
 

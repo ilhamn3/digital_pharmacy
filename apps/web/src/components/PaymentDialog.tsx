@@ -22,10 +22,59 @@ interface PaymentDialogProps {
   onSuccess: (receipt: ReceiptData) => void;
 }
 
+interface ServerQuote {
+  totalAmount: string;
+  taxAmount: string;
+  taxRate: string;
+  taxInclusive: boolean;
+  subtotal: string;
+  billDiscount: string;
+}
+
 export const PaymentDialog: React.FC<PaymentDialogProps> = ({ isOpen, onClose, onSuccess }) => {
   const { items, customer, billDiscount, totals, doctorName, patientName, notes, getOrCreateIdempotencyKey, resetIdempotencyKey, clearCart } = usePos();
 
-  const grandTotalDec = useMemo(() => new Decimal(totals.grandTotal || 0), [totals.grandTotal]);
+  // Step 8c: the server prices the bill (loose prices, VAT per line after the bill-discount share).
+  // The cart total is a preview; when the server quote arrives it is the amount charged.
+  const [quote, setQuote] = useState<ServerQuote | null>(null);
+  const [quoteError, setQuoteError] = useState<string | null>(null);
+  const cartItemsPayload = useMemo(
+    () =>
+      items.map((i) => ({
+        productId: i.productId,
+        quantity: i.quantity,
+        discountAmount: Number(i.discountAmount || 0),
+        ...(i.sellMode ? { sellMode: i.sellMode } : {})
+      })),
+    [items]
+  );
+  useEffect(() => {
+    if (!isOpen || items.length === 0) return;
+    let cancelled = false;
+    setQuoteError(null);
+    api
+      .post<{ quote?: ServerQuote }>('/sales/quote', {
+        items: cartItemsPayload,
+        billDiscount: Number(billDiscount || 0),
+        doctorName: doctorName.trim() || null,
+        patientName: patientName.trim() || null
+      })
+      .then((res) => {
+        if (!cancelled && res && res.quote && typeof res.quote.totalAmount === 'string') setQuote(res.quote);
+      })
+      .catch((err: any) => {
+        if (cancelled) return;
+        setQuote(null);
+        // Stock or rule problems are shown now rather than at "Complete sale".
+        if (err?.status === 400 || err?.status === 403) setQuoteError(err?.message || null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, cartItemsPayload, billDiscount, doctorName, patientName, items.length]);
+
+  const effectiveTotal = quote ? quote.totalAmount : totals.grandTotal;
+  const grandTotalDec = useMemo(() => new Decimal(effectiveTotal || 0), [effectiveTotal]);
   const grandTotalNum = grandTotalDec.toNumber();
 
   // Mode: single payment or split payment
@@ -61,8 +110,18 @@ export const PaymentDialog: React.FC<PaymentDialogProps> = ({ isOpen, onClose, o
       setSplitTendered(grandTotalNum);
       getOrCreateIdempotencyKey();
     }
+    if (!isOpen) setQuote(null);
     wasOpenRef.current = isOpen;
   }, [isOpen, grandTotalNum, getOrCreateIdempotencyKey]);
+
+  // When the server total differs from the preview, move the default tender to it.
+  useEffect(() => {
+    if (!isOpen || !quote) return;
+    const total = Number(quote.totalAmount);
+    setTenderedAmount((t) => (t < total ? total : t));
+    setSplitPayments((p) => (p.length === 1 && p[0].type === 'cash' ? [{ type: 'cash', amount: total }] : p));
+    setSplitTendered((t) => (t < total ? total : t));
+  }, [isOpen, quote]);
 
   // Change computation
   const cashChangePreview = useMemo(() => {
@@ -143,11 +202,7 @@ export const PaymentDialog: React.FC<PaymentDialogProps> = ({ isOpen, onClose, o
     const payload = {
       idempotencyKey: key,
       customerId: customer?.id || null,
-      items: items.map((i) => ({
-        productId: i.productId,
-        quantity: i.quantity,
-        discountAmount: Number(i.discountAmount || 0)
-      })),
+      items: cartItemsPayload,
       billDiscount: Number(billDiscount || 0),
       payments: finalPayments,
       tenderedAmount: finalTendered,
@@ -193,7 +248,17 @@ export const PaymentDialog: React.FC<PaymentDialogProps> = ({ isOpen, onClose, o
         <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between">
           <div>
             <h2 className="font-bold text-sm tracking-wide">Finalize Sale & Payment</h2>
-            <p className="text-[11px] text-slate-400">Total Bill: {formatMoney(totals.grandTotal)}</p>
+            <p className="text-[11px] text-slate-400">Total Bill: {formatMoney(effectiveTotal)}</p>
+            {quote && Number(quote.taxAmount) > 0 && (
+              <p className="text-[11px] text-slate-400" data-testid="quote-vat">
+                VAT {Number(quote.taxRate)}%{quote.taxInclusive ? ' (included)' : ''}: {formatMoney(quote.taxAmount)}
+              </p>
+            )}
+            {quoteError && (
+              <p className="text-[11px] text-amber-300" role="alert">
+                {quoteError}
+              </p>
+            )}
           </div>
           <button
             onClick={onClose}
@@ -362,7 +427,7 @@ export const PaymentDialog: React.FC<PaymentDialogProps> = ({ isOpen, onClose, o
                     className="w-full px-3 py-1.5 border border-slate-300 rounded focus:border-emerald-500 focus:outline-none"
                   />
                   <p className="text-[10px] text-slate-400 mt-1">
-                    Terminal charged exact bill amount of {formatMoney(totals.grandTotal)}. Over-tendering not permitted.
+                    Terminal charged exact bill amount of {formatMoney(effectiveTotal)}. Over-tendering not permitted.
                   </p>
                 </div>
               )}
@@ -372,7 +437,7 @@ export const PaymentDialog: React.FC<PaymentDialogProps> = ({ isOpen, onClose, o
                 <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 text-amber-900">
                   <div className="font-bold mb-1">Full Credit Sale</div>
                   <p className="text-[11px]">
-                    Entire bill amount of {formatMoney(totals.grandTotal)} will be charged to{' '}
+                    Entire bill amount of {formatMoney(effectiveTotal)} will be charged to{' '}
                     <strong>{customer?.name}</strong>'s credit account.
                   </p>
                 </div>
@@ -440,7 +505,7 @@ export const PaymentDialog: React.FC<PaymentDialogProps> = ({ isOpen, onClose, o
               <div className="pt-2 border-t border-slate-200 space-y-1">
                 <div className="flex justify-between">
                   <span>Total Bill:</span>
-                  <span className="font-mono font-bold">{formatMoney(totals.grandTotal)}</span>
+                  <span className="font-mono font-bold">{formatMoney(effectiveTotal)}</span>
                 </div>
                 <div className="flex justify-between text-emerald-700">
                   <span>Total Payments Applied:</span>

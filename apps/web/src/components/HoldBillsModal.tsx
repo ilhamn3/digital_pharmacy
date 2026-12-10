@@ -57,7 +57,8 @@ export const HoldBillsModal: React.FC<HoldBillsModalProps> = ({ isOpen, onClose 
         notes: holdNotes.trim() || undefined,
         items: items.map((i) => ({
           productId: i.productId,
-          quantity: i.quantity
+          quantity: i.quantity,
+          ...(i.sellMode ? { sellMode: i.sellMode } : {})
         }))
       });
 

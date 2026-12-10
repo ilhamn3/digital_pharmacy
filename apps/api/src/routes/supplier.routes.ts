@@ -6,24 +6,41 @@ import { requireRoles } from '../middleware/rbac.js';
 import { logAudit, logAuditWithClient } from '../services/audit.service.js';
 import { AuthenticatedRequest } from '../types/auth.js';
 import { getColomboDateFormatted } from '../utils/date.js';
+import { getSupplierInvoicesDue, ReportParamsError } from '../services/reports/index.js';
 
 const router = Router();
 
 // Suppliers management is restricted to Owner and Pharmacist (Cashier has NO access)
 router.use(authenticate, requireRoles('owner', 'pharmacist'));
 
+// Step 8c supplier terms. credit_limit is money (string or number, max 2 dp); null = no limit.
+const creditLimitSchema = z
+  .union([z.string(), z.number()])
+  .transform((v) => String(v).trim())
+  .refine((v) => /^\d{1,10}(\.\d{1,2})?$/.test(v), { message: 'Credit limit must be a non-negative amount with at most 2 decimals' });
+const creditDaysSchema = z.number().int('Credit days must be a whole number').min(0, 'Credit days cannot be negative').max(365);
+
+const TERMS_OWNER_ONLY = {
+  error: 'FORBIDDEN',
+  message: 'Only the owner can set supplier credit terms (credit days and credit limit).'
+};
+
 const createSupplierSchema = z.object({
   name: z.string().min(1, 'Supplier name is required'),
   phone: z.string().optional().nullable(),
   address: z.string().optional().nullable(),
-  outstandingBalance: z.number().min(0, 'Outstanding balance cannot be negative').default(0)
+  outstandingBalance: z.number().min(0, 'Outstanding balance cannot be negative').default(0),
+  creditDays: creditDaysSchema.optional(),
+  creditLimit: creditLimitSchema.optional().nullable()
 });
 
 const updateSupplierSchema = z.object({
   name: z.string().min(1).optional(),
   phone: z.string().optional().nullable(),
   address: z.string().optional().nullable(),
-  isActive: z.boolean().optional()
+  isActive: z.boolean().optional(),
+  creditDays: creditDaysSchema.optional(),
+  creditLimit: creditLimitSchema.optional().nullable()
 });
 
 /**
@@ -66,6 +83,8 @@ router.get('/', async (req: AuthenticatedRequest, res: Response) => {
         phone,
         address,
         outstanding_balance,
+        credit_days,
+        credit_limit,
         is_active,
         created_at,
         updated_at
@@ -88,6 +107,8 @@ router.get('/', async (req: AuthenticatedRequest, res: Response) => {
         phone: s.phone,
         address: s.address,
         outstandingBalance: s.outstanding_balance,
+        creditDays: s.credit_days,
+        creditLimit: s.credit_limit,
         isActive: s.is_active,
         createdAt: s.created_at,
         updatedAt: s.updated_at
@@ -130,6 +151,8 @@ router.get('/:id', async (req: AuthenticatedRequest, res: Response) => {
         phone: supplier.phone,
         address: supplier.address,
         outstandingBalance: supplier.outstanding_balance,
+        creditDays: supplier.credit_days,
+        creditLimit: supplier.credit_limit,
         isActive: supplier.is_active,
         createdAt: supplier.created_at,
         updatedAt: supplier.updated_at,
@@ -147,6 +170,36 @@ router.get('/:id', async (req: AuthenticatedRequest, res: Response) => {
   } catch (error) {
     console.error('Get supplier error:', error);
     return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to fetch supplier details' });
+  }
+});
+
+/**
+ * GET /api/v1/suppliers/:id/dues
+ * Open invoices for one supplier with due dates and status (FIFO allocation). Owner + pharmacist.
+ */
+router.get('/:id/dues', async (req: AuthenticatedRequest, res: Response) => {
+  const supplierId = String(req.params.id);
+  if (!z.string().uuid().safeParse(supplierId).success) {
+    return res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Invalid supplier id' });
+  }
+  try {
+    const exists = await pool.query('SELECT 1 FROM suppliers WHERE id = $1', [supplierId]);
+    if (exists.rows.length === 0) {
+      return res.status(404).json({ error: 'NOT_FOUND', message: 'Supplier not found' });
+    }
+    const report = await getSupplierInvoicesDue({ supplierId });
+    return res.json({
+      asOf: report.asOf,
+      dueSoonDays: report.dueSoonDays,
+      supplier: report.suppliers[0],
+      invoices: report.invoices
+    });
+  } catch (error) {
+    if (error instanceof ReportParamsError) {
+      return res.status(400).json({ error: 'VALIDATION_ERROR', message: error.message });
+    }
+    console.error('Supplier dues error:', error instanceof Error ? error.message : error);
+    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to compute supplier dues' });
   }
 });
 
@@ -235,14 +288,20 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
     });
   }
 
-  const { name, phone, address, outstandingBalance } = parseResult.data;
+  const { name, phone, address, outstandingBalance, creditDays, creditLimit } = parseResult.data;
 
+  if ((creditDays !== undefined && creditDays !== 0) || (creditLimit !== undefined && creditLimit !== null)) {
+    if (req.user!.role !== 'owner') return res.status(403).json(TERMS_OWNER_ONLY);
+  }
+
+  const client = await pool.connect();
   try {
-    const insertRes = await pool.query(
-      `INSERT INTO suppliers (name, phone, address, outstanding_balance, is_active)
-       VALUES ($1, $2, $3, $4, true)
+    await client.query('BEGIN');
+    const insertRes = await client.query(
+      `INSERT INTO suppliers (name, phone, address, outstanding_balance, is_active, credit_days, credit_limit)
+       VALUES ($1, $2, $3, $4, true, $5, $6)
        RETURNING *`,
-      [name, phone || null, address || null, outstandingBalance]
+      [name, phone || null, address || null, outstandingBalance, creditDays ?? 0, creditLimit ?? null]
     );
 
     const newSupplier = insertRes.rows[0];
@@ -253,16 +312,21 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
       entity: 'SUPPLIER',
       entityId: newSupplier.id,
       afterState: newSupplier,
-      ipAddress
+      ipAddress,
+      client
     });
+    await client.query('COMMIT');
 
     return res.status(201).json({
       message: 'Supplier created successfully',
       supplier: newSupplier
     });
   } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
     console.error('Create supplier error:', error);
     return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to create supplier' });
+  } finally {
+    client.release();
   }
 });
 
@@ -284,9 +348,16 @@ router.put('/:id', async (req: AuthenticatedRequest, res: Response) => {
 
   const data = parseResult.data;
 
+  if ((data.creditDays !== undefined || data.creditLimit !== undefined) && req.user!.role !== 'owner') {
+    return res.status(403).json(TERMS_OWNER_ONLY);
+  }
+
+  const client = await pool.connect();
   try {
-    const existing = await pool.query('SELECT * FROM suppliers WHERE id = $1', [supplierId]);
+    await client.query('BEGIN');
+    const existing = await client.query('SELECT * FROM suppliers WHERE id = $1 FOR UPDATE', [supplierId]);
     if (existing.rows.length === 0) {
+      await client.query('ROLLBACK');
       return res.status(404).json({ error: 'NOT_FOUND', message: 'Supplier not found' });
     }
     const beforeSupplier = existing.rows[0];
@@ -299,8 +370,11 @@ router.put('/:id', async (req: AuthenticatedRequest, res: Response) => {
     if (data.phone !== undefined) { updates.push(`phone = $${idx++}`); values.push(data.phone); }
     if (data.address !== undefined) { updates.push(`address = $${idx++}`); values.push(data.address); }
     if (data.isActive !== undefined) { updates.push(`is_active = $${idx++}`); values.push(data.isActive); }
+    if (data.creditDays !== undefined) { updates.push(`credit_days = $${idx++}`); values.push(data.creditDays); }
+    if (data.creditLimit !== undefined) { updates.push(`credit_limit = $${idx++}`); values.push(data.creditLimit); }
 
     if (updates.length === 0) {
+      await client.query('ROLLBACK');
       return res.status(400).json({ error: 'NO_CHANGES', message: 'No fields provided to update' });
     }
 
@@ -313,26 +387,34 @@ router.put('/:id', async (req: AuthenticatedRequest, res: Response) => {
       RETURNING *
     `;
 
-    const updateRes = await pool.query(updateQuery, values);
+    const updateRes = await client.query(updateQuery, values);
     const updatedSupplier = updateRes.rows[0];
 
+    const termsChanged =
+      String(beforeSupplier.credit_days) !== String(updatedSupplier.credit_days) ||
+      String(beforeSupplier.credit_limit) !== String(updatedSupplier.credit_limit);
     await logAudit({
       userId: req.user!.id,
-      action: 'SUPPLIER_UPDATE',
+      action: termsChanged ? 'SUPPLIER_TERMS_UPDATED' : 'SUPPLIER_UPDATE',
       entity: 'SUPPLIER',
       entityId: supplierId,
       beforeState: beforeSupplier,
       afterState: updatedSupplier,
-      ipAddress
+      ipAddress,
+      client
     });
+    await client.query('COMMIT');
 
     return res.json({
       message: 'Supplier updated successfully',
       supplier: updatedSupplier
     });
   } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
     console.error('Update supplier error:', error);
     return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to update supplier' });
+  } finally {
+    client.release();
   }
 });
 

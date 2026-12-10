@@ -43,12 +43,6 @@ export interface AgeingResult {
   oldestOpenDate: string | null;
 }
 
-interface Lot {
-  date: string;
-  refId: string;
-  open: Decimal;
-}
-
 const ZERO = new Decimal(0);
 
 /** Whole days from `from` to `to` (both YYYY-MM-DD). */
@@ -63,12 +57,23 @@ export function bucketFor(ageDays: number): AgeingBucket {
   return 'over_90';
 }
 
+export interface AllocatedLot {
+  /** Business date of the debt-opening entry. */
+  date: string;
+  refId: string;
+  /** Amount the lot opened with (after any unapplied credit was used against it). */
+  original: Decimal;
+  /** Still unpaid after FIFO allocation. */
+  open: Decimal;
+}
+
 /**
- * Ages one account's ledger as of `today`. Entries must be in ledger order (oldest first).
- * Lots dated after `today` count as 0 days old.
+ * Applies the allocation rules above to one account's ledger (oldest first) and returns every
+ * debt lot with what is still open, plus unapplied credit. Shared by ageing and supplier
+ * invoice dues (Step 8c), so both always agree.
  */
-export function ageLedger(entries: LedgerEntry[], today: string): AgeingResult {
-  const lots: Lot[] = [];
+export function allocateLedger(entries: LedgerEntry[]): { lots: AllocatedLot[]; unappliedCredit: Decimal } {
+  const lots: AllocatedLot[] = [];
   let credit = ZERO;
 
   const payOldest = (amount: Decimal): Decimal => {
@@ -89,7 +94,7 @@ export function ageLedger(entries: LedgerEntry[], today: string): AgeingResult {
       const fromCredit = Decimal.min(credit, amount);
       credit = credit.minus(fromCredit);
       const open = amount.minus(fromCredit);
-      if (open.gt(0)) lots.push({ date: e.date, refId: e.refId, open });
+      if (open.gt(0)) lots.push({ date: e.date, refId: e.refId, original: open, open });
     } else if (amount.lt(0)) {
       let left = amount.negated();
       if (e.targetRefId) {
@@ -103,6 +108,15 @@ export function ageLedger(entries: LedgerEntry[], today: string): AgeingResult {
       credit = credit.plus(payOldest(left));
     }
   }
+  return { lots, unappliedCredit: credit };
+}
+
+/**
+ * Ages one account's ledger as of `today`. Entries must be in ledger order (oldest first).
+ * Lots dated after `today` count as 0 days old.
+ */
+export function ageLedger(entries: LedgerEntry[], today: string): AgeingResult {
+  const { lots, unappliedCredit: credit } = allocateLedger(entries);
 
   const ageing: Record<AgeingBucket, Decimal> = { '0_30': ZERO, '31_60': ZERO, '61_90': ZERO, over_90: ZERO };
   let owed = ZERO;

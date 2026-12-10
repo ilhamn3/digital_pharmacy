@@ -52,7 +52,10 @@ export const FIXTURE_FEBRUARY = {
   marginPercent: '27.65',
   billCount: 7,
   averageBill: '84.00',
-  taxCollected: '5.00'
+  taxCollected: '5.00',
+  // Step 8c: the fixture's returns carry no VAT.
+  taxRefunded: '0.00',
+  netTaxCollected: '5.00'
 };
 
 /** Colombo wall-clock time -> UTC Date (Asia/Colombo is fixed UTC+05:30). */
