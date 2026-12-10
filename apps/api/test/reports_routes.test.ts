@@ -21,6 +21,7 @@ const REPORTS: Record<string, string> = {
   'stock-valuation': '',
   'credit-outstanding': '',
   'supplier-dues': '',
+  'supplier-invoices-due': '',
   compare: 'month=2025-03'
 };
 
@@ -223,10 +224,20 @@ describe('Report routes /api/v1/reports', () => {
       const json = (await (await get('/stock-valuation')).json()) as any;
       const lines = text.replace(/^﻿/, '').trim().split('\r\n');
       expect(lines[0]).toBe('Category,Products,Batches,Quantity,Value at Cost,Value at MRP,Expired Value at Cost');
-      expect(lines).toHaveLength(json.categories.length + 2);
+      // Categories, Total, then the Step 8c "awaiting supplier return" and "sent to supplier, credit not
+      // confirmed" lines (neither is part of the totals).
+      expect(lines).toHaveLength(json.categories.length + 4);
       const t = json.totals;
-      expect(lines[lines.length - 1]).toBe(
+      expect(lines[lines.length - 3]).toBe(
         ['Total', t.productCount, t.batchCount, t.quantity, t.valueAtCost, t.valueAtMrp, t.expiredValueAtCost].join(',')
+      );
+      const a = json.awaitingSupplierReturn;
+      expect(lines[lines.length - 2]).toBe(
+        ['Awaiting supplier return (not in stock)', '', a.itemCount, a.quantity, a.valueAtCost, '', ''].join(',')
+      );
+      const c = json.awaitingSupplierCredit;
+      expect(lines[lines.length - 1]).toBe(
+        ['Sent to supplier - credit not confirmed (not in stock)', '', c.itemCount, c.quantity, c.valueAtCost, '', ''].join(',')
       );
     });
 

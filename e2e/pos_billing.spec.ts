@@ -248,6 +248,9 @@ test.describe('POS Billing Step 6 Hardened End-to-End Test Suite', () => {
     const option = page.locator('li[role="option"]').first();
     await expect(option).toBeVisible();
     await option.click();
+    // Step 8c: Panadol has pack size 10 and defaults to selling a pack; sell one tablet loose.
+    await page.getByRole('group', { name: /Sell Panadol 500mg by pack or loose/i }).getByRole('button', { name: 'Loose' }).click();
+    await expect(page.getByRole('button', { name: 'Loose', pressed: true })).toBeVisible();
 
     // 3. Open Payment Dialog (F9)
     await page.click('button:has-text("Pay / Checkout")');
@@ -312,6 +315,9 @@ test.describe('POS Billing Step 6 Hardened End-to-End Test Suite', () => {
     const option = page.locator('li[role="option"]').first();
     await expect(option).toBeVisible();
     await option.click();
+    // Step 8c: Panadol has pack size 10 and defaults to selling a pack; sell one tablet loose.
+    await page.getByRole('group', { name: /Sell Panadol 500mg by pack or loose/i }).getByRole('button', { name: 'Loose' }).click();
+    await expect(page.getByRole('button', { name: 'Loose', pressed: true })).toBeVisible();
     await expect(page.locator('tbody tr')).toHaveCount(1);
 
     // Open Payment Dialog
@@ -377,6 +383,9 @@ test.describe('POS Billing Step 6 Hardened End-to-End Test Suite', () => {
     const option = page.locator('li[role="option"]').first();
     await expect(option).toBeVisible();
     await option.click();
+    // Step 8c: Panadol has pack size 10 and defaults to selling a pack; sell one tablet loose.
+    await page.getByRole('group', { name: /Sell Panadol 500mg by pack or loose/i }).getByRole('button', { name: 'Loose' }).click();
+    await expect(page.getByRole('button', { name: 'Loose', pressed: true })).toBeVisible();
 
     await page.click('button:has-text("Pay / Checkout")');
     await expect(page.getByText('Finalize Sale & Payment')).toBeVisible();

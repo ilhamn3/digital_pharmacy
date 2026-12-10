@@ -22,8 +22,25 @@ const testMigrationDbUrl = parsedUrl.toString();
 const appPassword = process.env.APP_DB_PASSWORD || 'pharmacy_app_pass';
 const testAppDbUrl = `postgres://pharmacy_app:${appPassword}@${parsedUrl.host}/${TEST_DB_NAME}`;
 
-export async function resetTestDatabase() {
-  console.log(`\n🔄 [TEST DB RESET] Resetting dedicated test database: ${TEST_DB_NAME}...`);
+/**
+ * Grants mode.
+ * - 'broad' (default): after the migrations, grant pharmacy_app SELECT/INSERT/UPDATE on every table
+ *   (the long-standing test setup).
+ * - 'migrations-only' (`--grants=migrations-only` or TEST_DB_GRANTS=migrations-only): pharmacy_app
+ *   gets ONLY what migrations 001-012 grant, as in production. Only the LOGIN password is set.
+ *   Used by `npm run test:grants` to prove the app works under its real least-privilege role.
+ */
+export type GrantsMode = 'broad' | 'migrations-only';
+
+function grantsModeFromArgs(): GrantsMode {
+  const arg = process.argv.find((a) => a.startsWith('--grants='))?.split('=')[1] ?? process.env.TEST_DB_GRANTS;
+  if (arg === undefined || arg === 'broad') return 'broad';
+  if (arg === 'migrations-only') return 'migrations-only';
+  throw new Error(`Unknown grants mode '${arg}' (expected 'broad' or 'migrations-only')`);
+}
+
+export async function resetTestDatabase(grantsMode: GrantsMode = grantsModeFromArgs()) {
+  console.log(`\n🔄 [TEST DB RESET] Resetting dedicated test database: ${TEST_DB_NAME} (grants: ${grantsMode})...`);
 
   const adminClient = new Client({ connectionString: adminPostgresUrl });
   await adminClient.connect();
@@ -54,7 +71,7 @@ export async function resetTestDatabase() {
     migrationsTable: 'pgmigrations',
     log: () => {} // Silent migration output
   });
-  console.log(`✅ Migrations 001-009 applied cleanly.`);
+  console.log(`✅ Migrations applied cleanly.`);
 
   // 4. Configure pharmacy_app permissions on pharmacy_test
   const configClient = new Client({ connectionString: testMigrationDbUrl });
@@ -67,7 +84,11 @@ export async function resetTestDatabase() {
           EXECUTE format('ALTER ROLE pharmacy_app WITH LOGIN PASSWORD %L', '${appPassword}');
         END IF;
       END $$;
-
+    `);
+    if (grantsMode === 'migrations-only') {
+      console.log(`✅ pharmacy_app keeps only the privileges granted by the migrations (no broad test grants).`);
+    } else {
+      await configClient.query(`
       GRANT USAGE ON SCHEMA public TO pharmacy_app;
       GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO pharmacy_app;
       GRANT DELETE ON refresh_tokens, hold_bill_items TO pharmacy_app;
@@ -76,7 +97,8 @@ export async function resetTestDatabase() {
       ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE ON TABLES TO pharmacy_app;
       ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO pharmacy_app;
     `);
-    console.log(`✅ Privileges granted to pharmacy_app on '${TEST_DB_NAME}'.`);
+      console.log(`✅ Privileges granted to pharmacy_app on '${TEST_DB_NAME}'.`);
+    }
   } finally {
     await configClient.end();
   }

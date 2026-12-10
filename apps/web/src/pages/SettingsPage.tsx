@@ -15,13 +15,65 @@ const SETTING_HELP: Record<string, string> = {
   tax_rate: 'Default tax percentage applied during billing (0 for tax-exempt retail medicines).',
   role_discount_limits: 'Maximum discount percentage each staff role can apply at POS without higher authorization.',
   rx_settings: 'Controls whether prescription (Rx) items require Pharmacist/Owner verification at POS.',
-  sales_settings: 'Controls same-day void enforcement, return window days, and whether cashiers can process returns up to a cap.',
+  sales_settings: 'Controls same-day void enforcement and whether cashiers can process returns up to a cap. The return window now lives in customer_return_window_days.',
   inventory_settings: 'Controls shelf-life threshold, stock adjustment approval thresholds, and daily adjustment limits.',
   receipt_settings: '80mm thermal receipt header, tagline, footer, and generic/batch display options.',
   currency_settings: 'Currency code, symbol, and decimal places (LKR / Rs.).'
 };
 
+/** Keys edited through the structured "Billing, VAT & returns" form instead of raw JSON. */
+export const STRUCTURED_KEYS = [
+  'tax_rate',
+  'prices_include_tax',
+  'loose_price_rounding',
+  'customer_return_window_days',
+  'block_over_supplier_limit',
+  'shop_details',
+  'receipt_settings'
+] as const;
+
+interface BusinessForm {
+  taxRate: string;
+  pricesIncludeTax: boolean;
+  looseStep: string;
+  returnWindowDays: string;
+  blockOverSupplierLimit: boolean;
+  shopName: string;
+  shopAddress: string;
+  shopPhone: string;
+  vatRegistrationNo: string;
+  receiptFooter: string;
+}
+
+const TWO_DP = /^\d+(\.\d{1,2})?$/;
+
+export function validateBusinessForm(f: BusinessForm): string | null {
+  if (!TWO_DP.test(f.taxRate.trim()) || Number(f.taxRate) > 100) return 'VAT rate must be a number from 0 to 100 (at most 2 decimals).';
+  if (!TWO_DP.test(f.looseStep.trim()) || Number(f.looseStep) <= 0) return 'Loose price rounding must be greater than 0 (at most 2 decimals).';
+  if (!/^\d+$/.test(f.returnWindowDays.trim()) || Number(f.returnWindowDays) > 365) return 'Return window must be a whole number of days from 0 to 365.';
+  return null;
+}
+
+function formFromSettings(list: SettingItem[]): BusinessForm {
+  const get = (k: string) => list.find((s) => s.key === k)?.value ?? {};
+  const shop = get('shop_details');
+  return {
+    taxRate: String(get('tax_rate').rate ?? 0),
+    pricesIncludeTax: Boolean(get('prices_include_tax').enabled),
+    looseStep: String(get('loose_price_rounding').step ?? '0.50'),
+    returnWindowDays: String(get('customer_return_window_days').days ?? 7),
+    blockOverSupplierLimit: Boolean(get('block_over_supplier_limit').enabled),
+    shopName: shop.name ?? '',
+    shopAddress: shop.address ?? '',
+    shopPhone: shop.phone ?? '',
+    vatRegistrationNo: shop.vat_registration_no ?? '',
+    receiptFooter: get('receipt_settings').footer ?? ''
+  };
+}
+
 export const SettingsPage: React.FC = () => {
+  const [form, setForm] = useState<BusinessForm | null>(null);
+  const [isSavingForm, setIsSavingForm] = useState(false);
   const [settings, setSettings] = useState<SettingItem[]>([]);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [isLoading, setIsLoading] = useState(false);
@@ -41,6 +93,7 @@ export const SettingsPage: React.FC = () => {
         initialDrafts[s.key] = JSON.stringify(s.value, null, 2);
       }
       setDrafts(initialDrafts);
+      setForm(formFromSettings(list));
     } catch (err) {
       setError(getFriendlyErrorMessage(err, 'Failed to load settings'));
     } finally {
@@ -68,7 +121,11 @@ export const SettingsPage: React.FC = () => {
       setError('tax_rate.rate must be a number between 0 and 100.');
       return;
     }
-    if (key === 'sales_settings' && (typeof parsedValue?.return_window_days !== 'number' || parsedValue.return_window_days < 0)) {
+    if (
+      key === 'sales_settings' &&
+      parsedValue?.return_window_days !== undefined &&
+      (typeof parsedValue.return_window_days !== 'number' || parsedValue.return_window_days < 0)
+    ) {
       setError('sales_settings.return_window_days must be a non-negative number.');
       return;
     }
@@ -84,6 +141,86 @@ export const SettingsPage: React.FC = () => {
       setSavingKey(null);
     }
   };
+
+  const saveBusinessForm = async () => {
+    if (!form) return;
+    setError(null);
+    setStatusMessage(null);
+    const invalid = validateBusinessForm(form);
+    if (invalid) {
+      setError(invalid);
+      return;
+    }
+    const current = (k: string) => settings.find((s) => s.key === k)?.value ?? {};
+    const updates: Array<[string, any]> = [
+      ['tax_rate', { ...current('tax_rate'), rate: Number(form.taxRate) }],
+      ['prices_include_tax', { enabled: form.pricesIncludeTax }],
+      ['loose_price_rounding', { step: Number(form.looseStep) }],
+      ['customer_return_window_days', { days: Number(form.returnWindowDays) }],
+      ['block_over_supplier_limit', { enabled: form.blockOverSupplierLimit }],
+      [
+        'shop_details',
+        {
+          ...current('shop_details'),
+          name: form.shopName,
+          address: form.shopAddress,
+          phone: form.shopPhone,
+          vat_registration_no: form.vatRegistrationNo
+        }
+      ],
+      ['receipt_settings', { ...current('receipt_settings'), footer: form.receiptFooter }]
+    ];
+    // Only send keys that exist and actually changed (each PUT is its own audited change).
+    const changed = updates.filter(
+      ([k, v]) => settings.some((s) => s.key === k) && JSON.stringify(current(k)) !== JSON.stringify(v)
+    );
+    if (changed.length === 0) {
+      setStatusMessage('No changes to save.');
+      return;
+    }
+    setIsSavingForm(true);
+    try {
+      for (const [k, v] of changed) {
+        await api.put(`/settings/${k}`, { value: v });
+      }
+      setStatusMessage(`Saved ${changed.map(([k]) => k).join(', ')} (audited).`);
+      await loadSettings();
+    } catch (err) {
+      setError(getFriendlyErrorMessage(err, 'Failed to save settings'));
+      await loadSettings();
+    } finally {
+      setIsSavingForm(false);
+    }
+  };
+
+  const field = (label: string, key: keyof BusinessForm, props: React.InputHTMLAttributes<HTMLInputElement> = {}) => (
+    <label className="block text-[11px] font-semibold text-slate-600">
+      {label}
+      <input
+        aria-label={label}
+        value={String(form?.[key] ?? '')}
+        onChange={(e) => setForm((f) => (f ? { ...f, [key]: e.target.value } : f))}
+        className="mt-1 w-full px-2 py-1.5 border border-slate-300 rounded text-xs font-normal text-slate-900"
+        {...props}
+      />
+    </label>
+  );
+
+  const toggle = (label: string, key: 'pricesIncludeTax' | 'blockOverSupplierLimit', help: string) => (
+    <label className="flex items-start gap-2 text-[11px] text-slate-700">
+      <input
+        type="checkbox"
+        aria-label={label}
+        checked={Boolean(form?.[key])}
+        onChange={(e) => setForm((f) => (f ? { ...f, [key]: e.target.checked } : f))}
+        className="mt-0.5"
+      />
+      <span>
+        <span className="font-semibold">{label}</span>
+        <span className="block text-slate-500">{help}</span>
+      </span>
+    </label>
+  );
 
   return (
     <div className="max-w-[1440px] mx-auto p-4 space-y-4">
@@ -112,8 +249,41 @@ export const SettingsPage: React.FC = () => {
           Loading settings...
         </div>
       ) : (
+        <>
+        {form && (
+          <div className="bg-white rounded-lg border border-slate-200 p-4 shadow-sm space-y-3" data-testid="business-settings-form">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-bold text-slate-900">Billing, VAT & returns</h3>
+              <button
+                type="button"
+                disabled={isSavingForm}
+                onClick={saveBusinessForm}
+                className="inline-flex items-center space-x-1 px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-xs font-semibold disabled:opacity-50"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{isSavingForm ? 'Saving...' : 'Save business settings'}</span>
+              </button>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {field('VAT rate (%)', 'taxRate', { inputMode: 'decimal' })}
+              {field('Loose price rounding (Rs.)', 'looseStep', { inputMode: 'decimal' })}
+              {field('Customer return window (days)', 'returnWindowDays', { inputMode: 'numeric' })}
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {toggle('Prices include VAT', 'pricesIncludeTax', 'On: shelf prices already contain VAT (VAT is shown inside the total). Off: VAT is added on top.')}
+              {toggle('Block purchases over supplier credit limit', 'blockOverSupplierLimit', 'Off: a GRN over the limit is saved with a warning. On: it is refused.')}
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {field('Shop name', 'shopName')}
+              {field('Shop phone', 'shopPhone')}
+              {field('Shop address', 'shopAddress')}
+              {field('VAT registration no.', 'vatRegistrationNo')}
+            </div>
+            {field('Receipt footer', 'receiptFooter')}
+          </div>
+        )}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {settings.map((s) => (
+          {settings.filter((s) => !(STRUCTURED_KEYS as readonly string[]).includes(s.key)).map((s) => (
             <div key={s.key} className="bg-white rounded-lg border border-slate-200 p-4 shadow-sm space-y-2 text-xs">
               <div className="flex items-center justify-between">
                 <h3 className="font-mono font-bold text-slate-900">{s.key}</h3>
@@ -139,6 +309,7 @@ export const SettingsPage: React.FC = () => {
             </div>
           ))}
         </div>
+        </>
       )}
     </div>
   );

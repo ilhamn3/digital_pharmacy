@@ -51,10 +51,11 @@ Read-only sales, stock and money-owed reports for the owner and pharmacist, a CS
 | `/stock-valuation` | none | as of now |
 | `/credit-outstanding` | none | as of now |
 | `/supplier-dues` | none | as of now |
+| `/supplier-invoices-due` | none | as of now (Step 8c) |
 | `/compare` | `month=YYYY-MM` (2000-01 or later) | month |
 | `/<name>/export.csv` | same as `/<name>` | CSV of the same data |
 
-Examples below come from the 6-month development seed (`docs/dev-sales-history-seed.md`). Lists are cut to one item.
+Examples below come from the 6-month development seed (`docs/dev-sales-history-seed.md`). Lists are cut to one item. The Step 8c fields in these examples (`taxRefunded`, `netTaxCollected`, `overdueAmount`, `dueIn7DaysAmount`, `awaitingSupplierReturn`, `awaitingSupplierCredit` and the whole of section 2.11) are illustrative values, not regenerated from the seed.
 
 ### 2.1 `GET /summary`
 
@@ -73,9 +74,13 @@ Examples below come from the 6-month development seed (`docs/dev-sales-history-s
   "marginPercent": "28.95",
   "billCount": 4495,
   "averageBill": "532.92",
-  "taxCollected": "0.00"
+  "taxCollected": "0.00",
+  "taxRefunded": "0.00",
+  "netTaxCollected": "0.00"
 }
 ```
+
+Step 8c added `taxRefunded`, the VAT refunded on returns in the period (by return date), and `netTaxCollected` = `taxCollected − taxRefunded`. See section 4.6.
 
 ### 2.2 `GET /sales-trend`
 
@@ -222,9 +227,15 @@ Current stock at cost and at MRP by category, covering all active batches with s
       "valueAtCost": "239053.66", "valueAtMrp": "338878.50", "expiredValueAtCost": "0.00" }
   ],
   "totals": { "productCount": 49, "batchCount": 100, "quantity": "145664.00",
-    "valueAtCost": "1320845.54", "valueAtMrp": "1914534.00", "expiredValueAtCost": "12165.00" }
+    "valueAtCost": "1320845.54", "valueAtMrp": "1914534.00", "expiredValueAtCost": "12165.00" },
+  "awaitingSupplierReturn": { "itemCount": 2, "quantity": "20.00", "valueAtCost": "60.00" },
+  "awaitingSupplierCredit": { "itemCount": 1, "quantity": "5.00", "valueAtCost": "15.00" }
 }
 ```
+
+`awaitingSupplierReturn` (Step 8c) covers late customer returns waiting to go back to the supplier (`pending_supplier_returns` with status `pending`), valued at their batch cost. It is **not** included in `totals` or the category rows, because those units are not in sellable stock. The CSV has an extra row after the total, "Awaiting supplier return (not in stock)".
+
+`awaitingSupplierCredit` (Step 8c fix pass) covers items already sent to the supplier whose credit the supplier has not yet confirmed (status `sent_to_supplier`), also at batch cost and also outside `totals`. The supplier balance does not change until the credit is recorded. The CSV ends with the row "Sent to supplier - credit not confirmed (not in stock)".
 
 ### 2.8 `GET /credit-outstanding`
 
@@ -254,13 +265,19 @@ Customers who owe money or hold store credit, sorted by balance. Ageing buckets 
 
 What the pharmacy owes each supplier, with the same ageing, the last payment and the last received purchase.
 
+Step 8c added two fields to each supplier and to `totals`, both computed from the open invoices in section 2.11:
+- `overdueAmount`: open amounts past their due date.
+- `dueIn7DaysAmount`: open amounts due from today up to 7 days from now.
+
+The CSV has matching `Overdue` and `Due in 7 Days` columns.
+
 ```json
 {
   "asOf": "2026-12-05",
   "suppliers": [
     {
       "supplierId": "cf9116d9-e71f-4d01-9f9b-ca4bda00de38", "name": "Island Ethical Pharma Traders",
-      "outstandingBalance": "720999.61",
+      "outstandingBalance": "720999.61", "overdueAmount": "180053.38", "dueIn7DaysAmount": "0.00",
       "ageing": { "0_30": "540946.23", "31_60": "180053.38", "61_90": "0.00", "over_90": "0.00" },
       "unappliedCredit": "0.00", "oldestUnpaidDate": "2026-10-28", "daysOutstanding": 38,
       "lastPaymentDate": "2026-11-25", "lastPaymentAmount": "342883.93",
@@ -268,12 +285,53 @@ What the pharmacy owes each supplier, with the same ageing, the last payment and
     }
   ],
   "totals": {
-    "supplierCount": 4, "outstandingBalance": "2128604.42",
+    "supplierCount": 4, "outstandingBalance": "2128604.42", "overdueAmount": "387745.62", "dueIn7DaysAmount": "0.00",
     "ageing": { "0_30": "1740858.80", "31_60": "387745.62", "61_90": "0.00", "over_90": "0.00" },
     "unappliedCredit": "0.00"
   }
 }
 ```
+
+### 2.11 `GET /supplier-invoices-due` (Step 8c)
+
+`GET /api/v1/reports/supplier-invoices-due` (owner and pharmacist) lists every open supplier invoice with its due date. `GET /api/v1/suppliers/:id/dues` returns the same rows for one supplier.
+
+- **Due date:** `purchases.due_date`, which is the purchase date + the supplier's `credit_days` unless the owner set it on the GRN.
+- **Allocation:** payments, returns and voids are applied **FIFO** with the same allocation as ageing (section 4.5), so `Σ outstanding − unappliedCredit` = the supplier's balance.
+- **Opening balance:** a supplier opening balance with no ledger row appears as one invoice, `invoiceNo: "Opening balance"`, dated on the supplier's creation date and due `credit_days` later.
+- **Status:** with `daysToDue` = due date − `asOf` in Colombo days:
+
+  | `status` | When |
+  | --- | --- |
+  | `overdue` | `daysToDue < 0` (`daysOverdue = −daysToDue`) |
+  | `due_soon` | `0 ≤ daysToDue ≤ 7` |
+  | `not_due` | otherwise |
+
+```json
+{
+  "asOf": "2026-12-10",
+  "dueSoonDays": 7,
+  "invoices": [
+    {
+      "supplierId": "cf9116d9-e71f-4d01-9f9b-ca4bda00de38", "supplierName": "Island Ethical Pharma Traders",
+      "purchaseId": "0d4c5a1e-3c41-4b8a-9a3c-7f0c2f1d9e11", "invoiceNo": "IET-2026-1104",
+      "invoiceDate": "2026-11-04", "dueDate": "2026-12-04",
+      "invoiceAmount": "180053.38", "allocated": "0.00", "outstanding": "180053.38",
+      "daysToDue": -6, "daysOverdue": 6, "status": "overdue"
+    }
+  ],
+  "suppliers": [
+    {
+      "supplierId": "cf9116d9-e71f-4d01-9f9b-ca4bda00de38", "supplierName": "Island Ethical Pharma Traders",
+      "creditDays": 30, "creditLimit": "1000000.00", "outstandingBalance": "720999.61", "openInvoiceCount": 3,
+      "overdueAmount": "180053.38", "dueIn7DaysAmount": "0.00", "notDueAmount": "540946.23", "unappliedCredit": "0.00"
+    }
+  ],
+  "totals": { "supplierCount": 4, "openInvoiceCount": 9, "outstanding": "2128604.42", "overdueAmount": "387745.62", "dueIn7DaysAmount": "0.00", "notDueAmount": "1740858.80" }
+}
+```
+
+The CSV export has one row per open invoice. Like every report export, it writes the `REPORT_EXPORTED` audit before the file is sent.
 
 ### 2.10 `GET /compare`
 
@@ -307,7 +365,7 @@ A calendar month against the month before, both as whole months. `isCurrentMonth
 - **Encoding:** UTF-8 with a byte-order mark and CRLF line endings, so Excel shows Sinhala and Tamil names correctly.
 - **Formula injection:** text cells starting with `=`, `+`, `-` or `@` are prefixed with `'`. Plain numbers such as `-87.00` are left as numbers (`generateCsv(..., { keepPlainNumbers: true })`), so negative amounts stay numeric in Excel.
 - **File name:** `report-<name>-<from>_to_<to>.csv` for period reports, `report-compare-<month>.csv`, or `report-<name>-as-of-<date>.csv`.
-- **Totals:** `categories`, `stock-valuation`, `credit-outstanding` and `supplier-dues` end with a `Total` row. Ageing becomes four columns.
+- **Totals:** `categories`, `stock-valuation`, `credit-outstanding` and `supplier-dues` end with a `Total` row. Ageing becomes four columns. `stock-valuation` also adds two rows after the total: "Awaiting supplier return (not in stock)" and "Sent to supplier - credit not confirmed (not in stock)".
 - **Headers:** `Content-Type: text/csv; charset=utf-8`, `Content-Disposition: attachment`, `Cache-Control: no-store`.
 - **Audit:** every successful export writes `REPORT_EXPORTED` before the file is sent: `entity: 'report'`, `entity_id: <name>`, the user, IP address, and `after_state = { report, params, rowCount, format: 'csv' }`. If the audit write fails, the export fails. Rejected (`400`) and forbidden (`403`) exports write nothing.
 
@@ -322,6 +380,7 @@ A calendar month against the month before, both as whole months. `isCurrentMonth
 - **Returns** = Σ `sales_return_items.line_total` (after the bill discount share, excluding tax), counted on the **return's** business date, even when the sale was in an earlier period.
 - **Net sales** = gross sales − returns.
 - **Tax collected** = Σ `tax_amount` of completed sales, reported separately and never part of revenue.
+- **Tax-inclusive bills (Step 8c):** when `sales.tax_inclusive` is true, the VAT is inside `subtotal`, so `tax_amount` is subtracted from gross sales. The same applies in the trend, product and category reports. Revenue excludes tax in both modes.
 
 ### 4.2 Cost and profit
 
@@ -346,6 +405,13 @@ Product COGS is shared out from the once-rounded total using largest-remainder r
 - A balance the ledger does not explain, such as a supplier opening balance entered with no ledger row, is treated as debt dated on the account's creation date and is paid off first.
 - For every account, Σ ageing − `unappliedCredit` = current balance. The tests check this.
 - Buckets count days from the debt date to `asOf`: 0–30, 31–60, 61–90, over 90.
+
+### 4.6 VAT on returns (Step 8c)
+
+- `sales_return_items.line_total` stays **tax-exclusive**, so "Returns" above is unchanged.
+- The VAT refunded with each return line is stored in `sales_return_items.tax_amount`, and the customer gets `line_total + tax_amount` back.
+- **Tax refunded** = Σ `sales_return_items.tax_amount` on the return's business date. **Net tax collected** = tax collected − tax refunded.
+- Late returns (after the return window) are refunded in full but not restocked. Their cost stays in COGS, as for damaged returns (`is_restocked = false`).
 
 ---
 
@@ -556,14 +622,14 @@ All money is a 2-decimal string in LKR; counts are numbers.
 | Field | Source | Notes |
 | --- | --- | --- |
 | `month`, `previousMonth`, `period`, `previousPeriod`, `isCurrentMonth` | `getMonthComparison` | |
-| `sales.current`, `sales.previous` | `getMonthComparison` → `SalesSummary` | Every `SalesSummary` field. |
+| `sales.current`, `sales.previous` | `getMonthComparison` → `SalesSummary` | Every `SalesSummary` field, including `taxRefunded` and `netTaxCollected` (Step 8c). |
 | `sales.change` | `getMonthComparison` | `grossSales`, `returns`, `netSales`, `cogs`, `grossProfit`, `taxCollected`, `billCount`, `averageBill`, `marginPercent`, each `{ current, previous, change, changePercent }`. Margin change is in percentage points. |
 | `topProducts.byQuantity`, `topProducts.byProfit` | `getTopProducts` with `by: 'quantity'` / `'profit'`, limit 10 | Per product: `productId`, `name`, `genericName`, `category`, quantities, `grossSales`, `returns`, `netSales`, `cogs`, `grossProfit`, `marginPercent`, `billCount`. |
 | `categories` | `getCategoryBreakdown` | Category rows and totals. |
 | `inventoryRisk` | `getInventoryRisk` | `asOf`, `expiring`, `cumulative`, `expired` buckets, and `lowStock` counts and value. No batch or product lists. |
 | `slowMovers` | `getSlowMovers` (90 days) | `asOf`, `days`, `slowCoverDays`, `deadCount`, `slowCount`, `deadValueAtCost`, `slowValueAtCost`. No product list. |
 | `creditOutstanding` | `getCreditOutstanding` | `asOf`, `customerCount`, `overLimitCount`, `balance`, `ageing`, `unappliedCredit`. Totals only. |
-| `supplierDues` | `getSupplierDues` | `asOf`, `supplierCount`, `outstandingBalance`, `ageing`, `unappliedCredit`. Totals only. |
+| `supplierDues` | `getSupplierDues` | `asOf`, `supplierCount`, `outstandingBalance`, `overdueAmount`, `dueIn7DaysAmount` (Step 8c), `ageing`, `unappliedCredit`. Totals only. |
 
 `inventoryRisk`, `slowMovers`, `creditOutstanding` and `supplierDues` are as of today (`asOf`), not as of the month end, because stock and balances are only stored as current values.
 
@@ -602,7 +668,7 @@ Authorization: Bearer <AGENT_SERVICE_TOKEN>
       "grossSales": "2019343.26", "returns": "5376.45", "netSales": "2013966.81",
       "cogs": "1433652.20", "cogsBeforeReturns": "1436145.61", "returnedCogs": "2493.41",
       "grossProfit": "580314.61", "marginPercent": "28.81", "billCount": 3817,
-      "averageBill": "527.63", "taxCollected": "0.00"
+      "averageBill": "527.63", "taxCollected": "0.00", "taxRefunded": "0.00", "netTaxCollected": "0.00"
     },
     "previous": { "period": { "from": "2026-10-01", "to": "2026-10-31" }, "netSales": "2097678.15", "...": "..." },
     "change": {
@@ -657,6 +723,7 @@ Authorization: Bearer <AGENT_SERVICE_TOKEN>
   },
   "supplierDues": {
     "asOf": "2026-12-09", "supplierCount": 4, "outstandingBalance": "1797422.71",
+    "overdueAmount": "548638.40", "dueIn7DaysAmount": "0.00",
     "ageing": { "0_30": "1248784.31", "31_60": "548638.40", "61_90": "0.00", "over_90": "0.00" }, "unappliedCredit": "0.00"
   }
 }

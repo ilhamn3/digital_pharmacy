@@ -11,6 +11,9 @@ import { Money, Percent, Queryable, ReportPeriod } from './types.js';
  * - Returns are counted by their own business date (`sales_returns.business_date`),
  *   even when the original sale was in an earlier period.
  * - All revenue is after item and bill discounts and excludes tax; tax is reported separately.
+ * - Step 8c: when shelf prices include VAT (`sales.tax_inclusive`), the VAT inside the price is
+ *   subtracted so revenue still excludes tax. Return `line_total` is always tax-exclusive; the VAT
+ *   refunded on returns is `sales_return_items.tax_amount`.
  */
 export interface SalesSummary {
   period: ReportPeriod;
@@ -36,6 +39,10 @@ export interface SalesSummary {
   averageBill: Money | null;
   /** Sum of `tax_amount` for completed sales. */
   taxCollected: Money;
+  /** Step 8c: VAT refunded on returns in the period (sum of `sales_return_items.tax_amount`, by return date). */
+  taxRefunded: Money;
+  /** Step 8c: taxCollected - taxRefunded. */
+  netTaxCollected: Money;
 }
 
 /**
@@ -60,7 +67,8 @@ export async function getSalesSummary(period: ReportPeriod, db: Queryable = pool
     ),
     sold AS (
       SELECT count(*)::int                                   AS bills,
-             COALESCE(sum(s.subtotal - s.discount_amount), 0) AS gross,
+             COALESCE(sum(s.subtotal - s.discount_amount
+                          - CASE WHEN s.tax_inclusive THEN s.tax_amount ELSE 0 END), 0) AS gross,
              COALESCE(sum(s.tax_amount), 0)                   AS tax
       FROM sales s, bounds b
       WHERE s.status = 'completed' AND s.created_at >= b.t0 AND s.created_at < b.t1
@@ -74,13 +82,14 @@ export async function getSalesSummary(period: ReportPeriod, db: Queryable = pool
     ),
     returned AS (
       SELECT COALESCE(sum(ri.line_total), 0) AS value,
+             COALESCE(sum(ri.tax_amount), 0) AS tax,
              COALESCE(ROUND(sum(ri.quantity * ri.unit_cost_price) FILTER (WHERE ri.is_restocked), 2), 0) AS cogs
       FROM sales_returns sr
       JOIN sales_return_items ri ON ri.sales_return_id = sr.id
       WHERE sr.business_date BETWEEN $1::date AND $2::date
     ),
     totals AS (
-      SELECT sold.bills, sold.gross, sold.tax,
+      SELECT sold.bills, sold.gross, sold.tax, returned.tax AS tax_refunded,
              returned.value                               AS returns,
              sold.gross - returned.value                  AS net,
              sold_cost.cogs                               AS cogs_before,
@@ -98,7 +107,9 @@ export async function getSalesSummary(period: ReportPeriod, db: Queryable = pool
            (net - cogs)::numeric(14,2)::text   AS profit,
            CASE WHEN net = 0 THEN NULL ELSE ROUND((net - cogs) * 100 / net, 2)::numeric(14,2)::text END AS margin,
            CASE WHEN bills = 0 THEN NULL ELSE ROUND(net / bills, 2)::numeric(14,2)::text END             AS avg_bill,
-           tax::numeric(14,2)::text            AS tax
+           tax::numeric(14,2)::text            AS tax,
+           tax_refunded::numeric(14,2)::text   AS tax_refunded,
+           (tax - tax_refunded)::numeric(14,2)::text AS net_tax
     FROM totals
     `,
     [from, to]
@@ -117,6 +128,8 @@ export async function getSalesSummary(period: ReportPeriod, db: Queryable = pool
     marginPercent: r.margin,
     billCount: r.bills,
     averageBill: r.avg_bill,
-    taxCollected: r.tax
+    taxCollected: r.tax,
+    taxRefunded: r.tax_refunded,
+    netTaxCollected: r.net_tax
   };
 }

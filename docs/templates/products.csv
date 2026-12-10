@@ -1,0 +1,5 @@
+product_name,generic_name,barcode,category,unit,pack_size,is_rx_required,is_taxable,reorder_level
+Panadol 500mg,Paracetamol,8901234567890,Analgesics,tablet,10,false,false,100
+Amoxil 250mg,Amoxicillin,8901234567891,Antibiotics,capsule,10,true,false,50
+Vitamin C 1000mg Effervescent,Ascorbic Acid,8901234567892,Supplements,tablet,20,false,true,30
+Hand Sanitizer 100ml,,8901234567893,Personal Care,bottle,1,false,true,20

@@ -172,6 +172,10 @@ export interface SupplierDue {
   supplierId: string;
   name: string;
   outstandingBalance: Money;
+  /** Open invoices past their due date (purchase date + credit days, or the owner's override). */
+  overdueAmount?: Money;
+  /** Open invoices due within the next 7 days (not yet overdue). */
+  dueIn7DaysAmount?: Money;
   ageing: Ageing;
   unappliedCredit: Money;
   oldestUnpaidDate: string | null;
@@ -185,7 +189,14 @@ export interface SupplierDue {
 export interface SupplierDuesReport {
   asOf: string;
   suppliers: SupplierDue[];
-  totals: { supplierCount: number; outstandingBalance: Money; ageing: Ageing; unappliedCredit: Money };
+  totals: {
+    supplierCount: number;
+    outstandingBalance: Money;
+    overdueAmount?: Money;
+    dueIn7DaysAmount?: Money;
+    ageing: Ageing;
+    unappliedCredit: Money;
+  };
 }
 
 export interface MoneyChange {

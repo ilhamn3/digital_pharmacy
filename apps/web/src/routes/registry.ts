@@ -44,6 +44,12 @@ const SettingsPage = lazy(() =>
 const DashboardPage = lazy(() =>
   import('../pages/DashboardPage.js').then((m) => ({ default: m.DashboardPage }))
 );
+const SupplierReturnsPage = lazy(() =>
+  import('../pages/SupplierReturnsPage.js').then((m) => ({ default: m.SupplierReturnsPage }))
+);
+const OpeningBalancesPage = lazy(() =>
+  import('../pages/OpeningBalancesPage.js').then((m) => ({ default: m.OpeningBalancesPage }))
+);
 const AuditLogsPage = lazy(() =>
   import('../pages/AuditLogsPage.js').then((m) => ({ default: m.AuditLogsPage }))
 );
@@ -112,6 +118,20 @@ export const ROUTE_REGISTRY: RouteEntry[] = [
     roles: ['owner', 'pharmacist'],
     group: 'backoffice',
     element: StockPage
+  },
+  {
+    path: '/supplier-returns',
+    label: 'Return to Supplier',
+    roles: ['owner', 'pharmacist'],
+    group: 'backoffice',
+    element: SupplierReturnsPage
+  },
+  {
+    path: '/opening-balances',
+    label: 'Opening Balances',
+    roles: ['owner'],
+    group: 'admin',
+    element: OpeningBalancesPage
   },
   {
     path: '/users',

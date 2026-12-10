@@ -14,3 +14,4 @@ export * from './stock.js';
 export * from './ageing.js';
 export * from './balances.js';
 export * from './compare.js';
+export * from './supplier-invoices.js';

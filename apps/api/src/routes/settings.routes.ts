@@ -5,6 +5,7 @@ import { authenticate, getClientIp } from '../middleware/auth.js';
 import { requireRoles } from '../middleware/rbac.js';
 import { AuthenticatedRequest } from '../types/auth.js';
 import { logAudit } from '../services/audit.service.js';
+import { loadBusinessSettings, SETTING_VALUE_SCHEMAS } from '../services/business-settings.service.js';
 
 const router = Router();
 
@@ -25,6 +26,28 @@ router.get('/', requireRoles('owner', 'pharmacist'), async (_req: AuthenticatedR
   } catch (error) {
     console.error('List settings error:', error);
     return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to retrieve settings' });
+  }
+});
+
+/**
+ * GET /api/v1/settings/pos-config
+ * The settings every till needs (all roles, cashier included). No cost, margin or supplier data.
+ * Declared before /:key so it is not captured by it.
+ */
+router.get('/pos-config', async (_req: AuthenticatedRequest, res: Response) => {
+  try {
+    const s = await loadBusinessSettings(pool);
+    return res.json({
+      taxRate: s.taxRate.toFixed(2),
+      pricesIncludeTax: s.pricesIncludeTax,
+      looseStep: s.looseStep.toFixed(2),
+      returnWindowDays: s.returnWindowDays,
+      shop: s.shop,
+      receiptFooter: s.receiptFooter
+    });
+  } catch (error) {
+    console.error('POS config error:', error);
+    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to retrieve POS settings' });
   }
 });
 
@@ -72,15 +95,31 @@ router.put('/:key', requireRoles('owner'), async (req: AuthenticatedRequest, res
   const { value, description } = parseResult.data;
   const userId = req.user!.id;
 
+  // Step 8c keys have a strict shape; anything else keeps the generic validation above.
+  const valueSchema = SETTING_VALUE_SCHEMAS[key];
+  if (valueSchema) {
+    const valueCheck = valueSchema.safeParse(value);
+    if (!valueCheck.success) {
+      return res.status(400).json({
+        error: 'VALIDATION_ERROR',
+        message: `Invalid value for setting '${key}'`,
+        details: valueCheck.error.format()
+      });
+    }
+  }
+
+  const client = await pool.connect();
   try {
-    const existing = await pool.query('SELECT key, value, description FROM settings WHERE key = $1', [key]);
+    await client.query('BEGIN');
+    const existing = await client.query('SELECT key, value, description FROM settings WHERE key = $1 FOR UPDATE', [key]);
     if (existing.rows.length === 0) {
+      await client.query('ROLLBACK');
       return res.status(404).json({ error: 'NOT_FOUND', message: `Setting '${key}' not found` });
     }
 
     const beforeState = existing.rows[0];
 
-    const updateRes = await pool.query(
+    const updateRes = await client.query(
       `UPDATE settings
        SET value = $1,
            description = COALESCE($2, description),
@@ -99,16 +138,21 @@ router.put('/:key', requireRoles('owner'), async (req: AuthenticatedRequest, res
       entityId: key,
       beforeState,
       afterState: updatedSetting,
-      ipAddress
+      ipAddress,
+      client
     });
+    await client.query('COMMIT');
 
     return res.json({
       message: `Setting '${key}' updated successfully`,
       setting: updatedSetting
     });
   } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
     console.error('Update setting error:', error);
     return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to update setting' });
+  } finally {
+    client.release();
   }
 });
 

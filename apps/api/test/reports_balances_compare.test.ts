@@ -179,7 +179,10 @@ describe('getSupplierDues', () => {
         lastPaymentDate: '2024-02-25',
         lastPaymentAmount: '700.00',
         daysSinceLastPayment: 14,
-        lastPurchaseDate: '2024-02-10'
+        lastPurchaseDate: '2024-02-10',
+        // Step 8c: fixture purchases use the default 0 credit days, so everything open is overdue.
+        overdueAmount: '800.00',
+        dueIn7DaysAmount: '0.00'
       });
     });
   });

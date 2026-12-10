@@ -28,6 +28,8 @@ interface ProductRow {
   unit: string;
   packSize: number;
   isRxRequired: boolean;
+  isTaxable?: boolean;
+  loosePrice?: string | null;
   reorderLevel: string;
   isActive: boolean;
   totalStock: string;
@@ -92,6 +94,8 @@ export const ProductsPage: React.FC = () => {
   const [formPackSize, setFormPackSize] = useState('1');
   const [formReorderLevel, setFormReorderLevel] = useState('10');
   const [formIsRx, setFormIsRx] = useState(false);
+  const [formIsTaxable, setFormIsTaxable] = useState(true);
+  const [formLoosePrice, setFormLoosePrice] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
 
@@ -144,6 +148,8 @@ export const ProductsPage: React.FC = () => {
     setFormPackSize('1');
     setFormReorderLevel('10');
     setFormIsRx(false);
+    setFormIsTaxable(true);
+    setFormLoosePrice('');
     setFormError(null);
     setIsFormOpen(true);
   };
@@ -158,6 +164,8 @@ export const ProductsPage: React.FC = () => {
     setFormPackSize(String(p.packSize));
     setFormReorderLevel(String(p.reorderLevel));
     setFormIsRx(p.isRxRequired);
+    setFormIsTaxable(Boolean(p.isTaxable));
+    setFormLoosePrice(p.loosePrice ?? '');
     setFormError(null);
     setIsFormOpen(true);
   };
@@ -196,6 +204,12 @@ export const ProductsPage: React.FC = () => {
 
     setIsSaving(true);
     try {
+      const loose = formLoosePrice.trim();
+      if (loose && packSizeNum > 1 && !/^\d+(\.\d{1,2})?$/.test(loose)) {
+        setFormError('Loose price must be an amount with at most 2 decimals.');
+        setIsSaving(false);
+        return;
+      }
       const payload = {
         name: formName.trim(),
         genericName: formGeneric.trim() || null,
@@ -204,6 +218,9 @@ export const ProductsPage: React.FC = () => {
         unit: formUnit.trim(),
         packSize: packSizeNum,
         isRxRequired: formIsRx,
+        isTaxable: formIsTaxable,
+        // Empty = use pack price / pack size rounded up; pack size 1 has no loose option.
+        loosePrice: packSizeNum > 1 && loose ? loose : null,
         reorderLevel: reorderNum
       };
 
@@ -441,6 +458,7 @@ export const ProductsPage: React.FC = () => {
                         </div>
                         <div className="text-[11px] text-slate-500">
                           {p.genericName || '—'} · Pack {p.packSize} {p.unit}
+                          {p.isTaxable ? ' · VAT' : ''}
                         </div>
                       </td>
                       <td className="px-3 py-2.5 font-mono text-slate-700">{p.barcode || '—'}</td>
@@ -632,6 +650,32 @@ export const ProductsPage: React.FC = () => {
                 />
                 <span className="font-medium text-slate-700">Prescription Required (Rx)</span>
               </label>
+              <label className="flex items-center space-x-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  aria-label="Taxable (VAT)"
+                  checked={formIsTaxable}
+                  onChange={(e) => setFormIsTaxable(e.target.checked)}
+                  className="rounded border-slate-300 text-emerald-600"
+                />
+                <span className="font-medium text-slate-700">Taxable (VAT applies)</span>
+              </label>
+              {parseInt(formPackSize, 10) > 1 && (
+                <div>
+                  <label htmlFor="product-loose-price" className="block font-semibold text-slate-700 mb-1">
+                    Loose price per {formUnit || 'unit'} (optional)
+                  </label>
+                  <input
+                    id="product-loose-price"
+                    type="text"
+                    inputMode="decimal"
+                    placeholder="Auto: pack price ÷ pack size, rounded up"
+                    value={formLoosePrice}
+                    onChange={(e) => setFormLoosePrice(e.target.value)}
+                    className="w-full px-3 py-1.5 border border-slate-300 rounded-lg"
+                  />
+                </div>
+              )}
               <div className="pt-3 flex justify-end space-x-2 border-t border-slate-100">
                 <button
                   type="button"

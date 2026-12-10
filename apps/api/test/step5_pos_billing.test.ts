@@ -1603,7 +1603,9 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
       expect(data1.isDuplicate).toBe(false);
       expect(data1.reprintCount).toBe(0);
       expect(data1.receiptText).not.toContain('*** DUPLICATE / REPRINT ***');
-      expect(data1.receiptText).toContain('CITY HEALTH PHARMACY');
+      // Step 8c: the header comes from the shop_details setting (no hard-coded shop name).
+      const shopName = (await pool.query(`SELECT value->>'name' AS n FROM settings WHERE key = 'shop_details'`)).rows[0].n;
+      expect(data1.receiptText).toContain(String(shopName).toUpperCase());
       expect(data1.receiptText).toContain(billNo);
 
       // 2. Second fetch: duplicate reprint

@@ -6,10 +6,22 @@ import { requireRoles } from '../middleware/rbac.js';
 import { logAudit } from '../services/audit.service.js';
 import { AuthenticatedRequest } from '../types/auth.js';
 import { parseCsv, generateCsv, CSV_MAX_FILE_SIZE_BYTES, CSV_MAX_ROW_COUNT } from '../utils/csv.js';
+import Decimal from 'decimal.js';
+import { loadBusinessSettings } from '../services/business-settings.service.js';
+import { batchPackPrice, enteredUnitPrice } from '../services/pricing.service.js';
 
 const router = Router();
 
 // Validation Schemas
+// Optional per-product loose (single unit) price override. Money as a string or number,
+// at most 2 decimals, strictly positive. Null clears the override.
+const moneyOverride = z
+  .union([z.string(), z.number()])
+  .transform((v) => String(v).trim())
+  .refine((v) => /^\d+(\.\d{1,2})?$/.test(v) && new Decimal(v).gt(0), {
+    message: 'Loose price must be a positive amount with at most 2 decimals'
+  });
+
 const createProductSchema = z.object({
   name: z.string().min(1, 'Product name is required'),
   genericName: z.string().optional().nullable(),
@@ -18,7 +30,9 @@ const createProductSchema = z.object({
   unit: z.string().min(1, 'Unit is required (e.g. tablet, capsule, bottle)'),
   packSize: z.number().int().min(1, 'Pack size must be at least 1').default(1),
   isRxRequired: z.boolean().default(false),
-  reorderLevel: z.number().min(0, 'Reorder level cannot be negative').default(10)
+  reorderLevel: z.number().min(0, 'Reorder level cannot be negative').default(10),
+  isTaxable: z.boolean().default(true),
+  loosePrice: moneyOverride.optional().nullable()
 });
 
 const updateProductSchema = z.object({
@@ -30,7 +44,9 @@ const updateProductSchema = z.object({
   packSize: z.number().int().min(1).optional(),
   isRxRequired: z.boolean().optional(),
   reorderLevel: z.number().min(0).optional(),
-  isActive: z.boolean().optional()
+  isActive: z.boolean().optional(),
+  isTaxable: z.boolean().optional(),
+  loosePrice: moneyOverride.optional().nullable()
 });
 
 /**
@@ -91,6 +107,8 @@ router.get('/', authenticate, async (req: AuthenticatedRequest, res: Response) =
         p.is_rx_required,
         p.reorder_level,
         p.is_active,
+        p.is_taxable,
+        p.loose_price,
         p.created_at,
         p.updated_at,
         COALESCE(SUM(b.current_quantity) FILTER (WHERE b.expiry_date >= CURRENT_DATE), 0)::NUMERIC(12,2) AS total_stock,
@@ -124,6 +142,8 @@ router.get('/', authenticate, async (req: AuthenticatedRequest, res: Response) =
         isRxRequired: p.is_rx_required,
         reorderLevel: p.reorder_level,
         isActive: p.is_active,
+        isTaxable: p.is_taxable,
+        loosePrice: p.loose_price,
         totalStock: p.total_stock,
         expiredQuantity: p.expired_quantity,
         expiredStock: p.expired_quantity,
@@ -155,6 +175,7 @@ router.get('/export-csv', authenticate, requireRoles('owner', 'pharmacist'), asy
         p.pack_size,
         p.is_rx_required,
         p.reorder_level,
+        p.is_taxable,
         p.is_active,
         COALESCE(SUM(b.current_quantity), 0)::NUMERIC(12,2) AS total_stock
       FROM products p
@@ -172,6 +193,7 @@ router.get('/export-csv', authenticate, requireRoles('owner', 'pharmacist'), asy
       { key: 'pack_size', label: 'Pack Size' },
       { key: 'is_rx_required', label: 'Rx Required' },
       { key: 'reorder_level', label: 'Reorder Level' },
+      { key: 'is_taxable', label: 'Taxable' },
       { key: 'total_stock', label: 'Total Stock' },
       { key: 'is_active', label: 'Is Active' }
     ];
@@ -222,6 +244,8 @@ router.get('/:id', authenticate, async (req: AuthenticatedRequest, res: Response
            b.batch_no,
            b.expiry_date,
            b.mrp,
+           b.pack_price::text AS pack_price,
+           b.pack_size AS batch_pack_size,
            b.initial_quantity,
            b.current_quantity,
            b.is_active,
@@ -235,6 +259,8 @@ router.get('/:id', authenticate, async (req: AuthenticatedRequest, res: Response
            b.expiry_date,
            b.cost_price,
            b.mrp,
+           b.pack_price::text AS pack_price,
+           b.pack_size AS batch_pack_size,
            b.initial_quantity,
            b.current_quantity,
            b.is_active,
@@ -246,6 +272,9 @@ router.get('/:id', authenticate, async (req: AuthenticatedRequest, res: Response
          ORDER BY b.expiry_date ASC, b.created_at ASC`;
 
     const batchRes = await pool.query(batchQuery, [productId]);
+    const settings = await loadBusinessSettings(pool);
+    const batchPack = (b: any) =>
+      batchPackPrice({ mrp: b.mrp, packPrice: b.pack_price, packSize: b.batch_pack_size }, Number(product.pack_size) || 1);
 
     return res.json({
       product: {
@@ -259,6 +288,9 @@ router.get('/:id', authenticate, async (req: AuthenticatedRequest, res: Response
         isRxRequired: product.is_rx_required,
         reorderLevel: product.reorder_level,
         isActive: product.is_active,
+        isTaxable: product.is_taxable,
+        loosePrice: product.loose_price,
+        looseAvailable: Number(product.pack_size) > 1,
         totalStock: product.total_stock,
         expiredQuantity: product.expired_quantity,
         expiredStock: product.expired_quantity,
@@ -268,6 +300,18 @@ router.get('/:id', authenticate, async (req: AuthenticatedRequest, res: Response
             batchNo: b.batch_no,
             expiryDate: b.expiry_date,
             mrp: b.mrp,
+            // Step 8c: the pack price as entered (batches.pack_price), and the loose price from it.
+            packPrice: batchPack(b).toFixed(2),
+            loosePrice:
+              Number(product.pack_size) > 1
+                ? enteredUnitPrice({
+                    sellMode: 'loose',
+                    batch: { mrp: b.mrp, packPrice: b.pack_price, packSize: b.batch_pack_size },
+                    packSize: Number(product.pack_size),
+                    step: settings.looseStep,
+                    looseOverride: product.loose_price
+                  }).toFixed(2)
+                : null,
             initialQuantity: b.initial_quantity,
             currentQuantity: b.current_quantity,
             isExpired: b.is_expired
@@ -303,6 +347,13 @@ router.post('/', authenticate, requireRoles('owner', 'pharmacist'), async (req: 
 
   const data = parseResult.data;
 
+  if (data.loosePrice && data.packSize <= 1) {
+    return res.status(400).json({
+      error: 'LOOSE_NOT_AVAILABLE',
+      message: 'A loose price can only be set for products with a pack size greater than 1'
+    });
+  }
+
   try {
     if (data.barcode) {
       const barcodeCheck = await pool.query('SELECT id FROM products WHERE barcode = $1', [data.barcode]);
@@ -316,9 +367,10 @@ router.post('/', authenticate, requireRoles('owner', 'pharmacist'), async (req: 
 
     const insertRes = await pool.query(
       `INSERT INTO products (
-         name, generic_name, barcode, category, unit, pack_size, is_rx_required, reorder_level, is_active
+         name, generic_name, barcode, category, unit, pack_size, is_rx_required, reorder_level, is_active,
+         is_taxable, loose_price
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true, $9, $10)
        RETURNING *`,
       [
         data.name,
@@ -328,7 +380,9 @@ router.post('/', authenticate, requireRoles('owner', 'pharmacist'), async (req: 
         data.unit,
         data.packSize,
         data.isRxRequired,
-        data.reorderLevel
+        data.reorderLevel,
+        data.isTaxable,
+        data.packSize > 1 ? data.loosePrice ?? null : null
       ]
     );
 
@@ -401,6 +455,22 @@ router.put('/:id', authenticate, requireRoles('owner', 'pharmacist'), async (req
     if (data.isRxRequired !== undefined) { updates.push(`is_rx_required = $${idx++}`); values.push(data.isRxRequired); }
     if (data.reorderLevel !== undefined) { updates.push(`reorder_level = $${idx++}`); values.push(data.reorderLevel); }
     if (data.isActive !== undefined) { updates.push(`is_active = $${idx++}`); values.push(data.isActive); }
+    if (data.isTaxable !== undefined) { updates.push(`is_taxable = $${idx++}`); values.push(data.isTaxable); }
+
+    const effectivePackSize = data.packSize ?? Number(beforeProduct.pack_size);
+    if (data.loosePrice !== undefined) {
+      if (data.loosePrice !== null && effectivePackSize <= 1) {
+        return res.status(400).json({
+          error: 'LOOSE_NOT_AVAILABLE',
+          message: 'A loose price can only be set for products with a pack size greater than 1'
+        });
+      }
+      updates.push(`loose_price = $${idx++}`);
+      values.push(data.loosePrice);
+    } else if (data.packSize !== undefined && data.packSize <= 1 && beforeProduct.loose_price !== null) {
+      // Pack size reduced to 1: a loose override no longer makes sense.
+      updates.push(`loose_price = NULL`);
+    }
 
     if (updates.length === 0) {
       return res.status(400).json({ error: 'NO_CHANGES', message: 'No fields provided to update' });
@@ -547,6 +617,7 @@ router.post('/import-csv', authenticate, requireRoles('owner', 'pharmacist'), as
       unit: string;
       packSize: number;
       isRxRequired: boolean;
+      isTaxable?: boolean;
       reorderLevel: number;
       batchNo: string;
       expiryDate: string; // ISO format YYYY-MM-DD
@@ -603,6 +674,16 @@ router.post('/import-csv', authenticate, requireRoles('owner', 'pharmacist'), as
     const category = (r.category || 'General').trim();
     const unit = (r.unit || 'tablet').trim();
     const isRxRequired = String(r.is_rx_required || r.rx || 'false').toLowerCase() === 'true';
+
+    // VAT flag: optional column, defaults to taxable. Accepts true/false/yes/no/1/0.
+    let isTaxable = true;
+    const taxableRawOriginal = r.is_taxable ?? r.taxable ?? '';
+    const taxableRaw = String(taxableRawOriginal).trim().toLowerCase();
+    if (taxableRaw !== '') {
+      if (['true', 'yes', 'y', '1'].includes(taxableRaw)) isTaxable = true;
+      else if (['false', 'no', 'n', '0'].includes(taxableRaw)) isTaxable = false;
+      else errors.push(`is_taxable must be true/false, received: '${taxableRawOriginal}'`);
+    }
 
     // Pack size validation
     const packSizeRaw = r.pack_size;
@@ -724,6 +805,7 @@ router.post('/import-csv', authenticate, requireRoles('owner', 'pharmacist'), as
           unit,
           packSize,
           isRxRequired,
+          isTaxable,
           reorderLevel,
           batchNo,
           expiryDate: parsedExpiry!,
@@ -787,9 +869,10 @@ router.post('/import-csv', authenticate, requireRoles('owner', 'pharmacist'), as
       } else {
         const newPRes = await client.query(
           `INSERT INTO products (
-             name, generic_name, barcode, category, unit, pack_size, is_rx_required, reorder_level, is_active
+             name, generic_name, barcode, category, unit, pack_size, is_rx_required, reorder_level, is_active,
+             is_taxable
            )
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true, $9)
            RETURNING id`,
           [
             d.productName,
@@ -799,7 +882,8 @@ router.post('/import-csv', authenticate, requireRoles('owner', 'pharmacist'), as
             d.unit,
             d.packSize,
             d.isRxRequired,
-            d.reorderLevel
+            d.reorderLevel,
+            d.isTaxable ?? true
           ]
         );
         productId = newPRes.rows[0].id;

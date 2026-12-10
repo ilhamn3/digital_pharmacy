@@ -15,6 +15,7 @@ import {
   getSlowMovers,
   getStockValuation,
   getSupplierDues,
+  getSupplierInvoicesDue,
   getTopProducts,
   parseGranularity,
   parseReportPeriod,
@@ -29,7 +30,7 @@ import {
  *
  * Period reports take `from` and `to` (YYYY-MM-DD Colombo dates, inclusive, under 24 months).
  * As-of-now reports (slow-movers, inventory-risk, stock-valuation, credit-outstanding,
- * supplier-dues) use current stock and balances and ignore `from`/`to` if sent.
+ * supplier-dues, supplier-invoices-due) use current stock and balances and ignore `from`/`to` if sent.
  *
  * Every report also has `/<name>/export.csv` (UTF-8 with BOM, formula cells escaped). Each export
  * writes a REPORT_EXPORTED audit entry with the report name, parameters and user before the file
@@ -157,7 +158,22 @@ const reports: Record<string, ReportDefinition<any>> = {
         h('category', 'Category'), h('productCount', 'Products'), h('batchCount', 'Batches'), h('quantity', 'Quantity'),
         h('valueAtCost', 'Value at Cost'), h('valueAtMrp', 'Value at MRP'), h('expiredValueAtCost', 'Expired Value at Cost')
       ],
-      rows: [...d.categories, { category: 'Total', ...d.totals }]
+      rows: [
+        ...d.categories,
+        { category: 'Total', ...d.totals },
+        {
+          category: 'Awaiting supplier return (not in stock)',
+          batchCount: d.awaitingSupplierReturn.itemCount,
+          quantity: d.awaitingSupplierReturn.quantity,
+          valueAtCost: d.awaitingSupplierReturn.valueAtCost
+        },
+        {
+          category: 'Sent to supplier - credit not confirmed (not in stock)',
+          batchCount: d.awaitingSupplierCredit.itemCount,
+          quantity: d.awaitingSupplierCredit.quantity,
+          valueAtCost: d.awaitingSupplierCredit.valueAtCost
+        }
+      ]
     })
   },
 
@@ -187,11 +203,35 @@ const reports: Record<string, ReportDefinition<any>> = {
         ...AGEING_BUCKETS.map((b) => h(`age_${b}`, ageLabel(b))), h('unappliedCredit', 'Advance Paid'),
         h('oldestUnpaidDate', 'Oldest Unpaid'), h('daysOutstanding', 'Days Outstanding'),
         h('lastPaymentDate', 'Last Payment Date'), h('lastPaymentAmount', 'Last Payment Amount'),
-        h('daysSinceLastPayment', 'Days Since Last Payment'), h('lastPurchaseDate', 'Last Purchase Date')
+        h('daysSinceLastPayment', 'Days Since Last Payment'), h('lastPurchaseDate', 'Last Purchase Date'),
+        h('overdueAmount', 'Overdue'), h('dueIn7DaysAmount', 'Due in 7 Days')
       ],
       rows: [
         ...d.suppliers.map((s: any) => ({ ...s, ...flatAgeing(s.ageing) })),
-        { name: 'Total', outstandingBalance: d.totals.outstandingBalance, unappliedCredit: d.totals.unappliedCredit, ...flatAgeing(d.totals.ageing) }
+        {
+          name: 'Total', outstandingBalance: d.totals.outstandingBalance, unappliedCredit: d.totals.unappliedCredit,
+          ...flatAgeing(d.totals.ageing), overdueAmount: d.totals.overdueAmount, dueIn7DaysAmount: d.totals.dueIn7DaysAmount
+        }
+      ]
+    })
+  },
+
+  'supplier-invoices-due': {
+    run: (q) => getSupplierInvoicesDue(typeof q.supplierId === 'string' && q.supplierId ? { supplierId: q.supplierId } : {}),
+    params: (d) => ({ asOf: d.asOf }),
+    csv: (d) => ({
+      headers: [
+        h('supplierName', 'Supplier'), h('invoiceNo', 'Invoice No'), h('invoiceDate', 'Invoice Date'), h('dueDate', 'Due Date'),
+        h('invoiceAmount', 'Invoice Amount'), h('allocated', 'Paid / Credited'), h('outstanding', 'Outstanding'),
+        h('daysToDue', 'Days to Due'), h('daysOverdue', 'Days Overdue'), h('status', 'Status')
+      ],
+      rows: [
+        ...d.invoices,
+        ...d.suppliers.map((s: any) => ({
+          supplierName: `${s.supplierName} (total)`, outstanding: s.outstandingBalance,
+          status: `overdue ${s.overdueAmount}; due in 7 days ${s.dueIn7DaysAmount}; not due ${s.notDueAmount}`
+        })),
+        { supplierName: 'Total', outstanding: d.totals.outstanding, status: `overdue ${d.totals.overdueAmount}; due in 7 days ${d.totals.dueIn7DaysAmount}` }
       ]
     })
   },

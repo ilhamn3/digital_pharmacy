@@ -133,7 +133,9 @@ describe('getSalesSummary (hand-calculated fixture)', () => {
         marginPercent: null,
         billCount: 0,
         averageBill: null,
-        taxCollected: '0.00'
+        taxCollected: '0.00',
+        taxRefunded: '0.00',
+        netTaxCollected: '0.00'
       });
     });
   });

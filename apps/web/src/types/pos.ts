@@ -6,6 +6,10 @@ export interface BatchDetail {
   initialQuantity: string | number;
   currentQuantity: string | number;
   isExpired?: boolean;
+  /** Step 8c: price of one pack from the server: the batch pack price as entered (else MRP per unit x pack size). */
+  packPrice?: string | null;
+  /** Step 8c: server-computed price of one loose unit (null when pack size is 1). */
+  loosePrice?: string | null;
   costPrice?: string | number; // Only for owner / pharmacist
   supplierName?: string;       // Only for owner / pharmacist
 }
@@ -28,6 +32,8 @@ export interface ProductSearchResult {
   maxMrp: number | string | null;
 }
 
+export type SellMode = 'pack' | 'loose';
+
 export interface CartItem {
   productId: string;
   productName: string;
@@ -37,8 +43,15 @@ export interface CartItem {
   packSize: number;
   isRxRequired: boolean;
   allowFractionalQty?: boolean;
+  /** Step 8c: 'pack' (quantity = packs) or 'loose' (quantity = single units). Pack size 1 is always 'pack'. */
+  sellMode?: SellMode;
+  /** Price of one pack and of one loose unit, from the server. */
+  packPrice?: string | null;
+  loosePrice?: string | null;
+  isTaxable?: boolean;
+  /** In the entered unit (packs or loose units). */
   quantity: number;
-  unitPrice: string; // MRP per unit
+  unitPrice: string; // Price per entered unit (pack price or loose price)
   discountType: 'percent' | 'amount';
   discountValue: number; // e.g. 5% or Rs. 10.00
   discountAmount: string; // Calculated discount amount in Rs.
@@ -86,6 +99,8 @@ export interface HoldBillItem {
   barcode?: string | null;
   unit: string;
   quantity: number;
+  sellMode?: SellMode;
+  packSize?: number;
   currentMrp: number | string;
   heldPrice?: number | string;
   availableStock: number | string;

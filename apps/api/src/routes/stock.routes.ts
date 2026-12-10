@@ -642,6 +642,9 @@ router.post(
       quantity: string;
       costPrice: string;
       mrp: string;
+      /** Step 8c: pack price when the file gave pack_mrp (else derived by the DB from mrp). */
+      packPrice: string | null;
+      packSize: number;
       warnings: string[];
     }> = [];
     const errors: Array<{ rowNumber: number; identifier: string; errors: string[] }> = [];
@@ -662,6 +665,9 @@ router.post(
       const rawPackCost = r.pack_cost ?? r.packCost;
       const rawPackSize = r.pack_size ?? r.packSize;
       const rawMrp = r.mrp ?? '';
+      // Step 8c: MRP of one pack as printed (the pack-price source of truth). Optional; when given,
+      // the per-unit mrp is derived from it and a separate mrp column is ignored.
+      const rawPackMrp = String(r.pack_mrp ?? r.packMrp ?? '').trim();
 
       let product: any = null;
       if (rawProdId) {
@@ -719,8 +725,16 @@ router.post(
       }
 
       let mrpDec: Decimal | null = null;
+      let packPriceDec: Decimal | null = null;
+      const batchPackSize = Number(product?.pack_size) || 1;
       try {
-        mrpDec = new Decimal(String(rawMrp).trim()).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        if (rawPackMrp !== '') {
+          packPriceDec = new Decimal(rawPackMrp).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+          if (packPriceDec.isNegative()) rowErrors.push('pack_mrp cannot be negative');
+          mrpDec = packPriceDec.dividedBy(batchPackSize).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        } else {
+          mrpDec = new Decimal(String(rawMrp).trim()).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        }
         if (mrpDec.isNegative()) rowErrors.push('mrp cannot be negative');
         if (unitCostDec && mrpDec.lt(unitCostDec)) {
           const msg = sanitizeCsvFormula(`Batch '${rawBatchNo}': MRP (${mrpDec.toFixed(2)}) is below unit cost (${unitCostDec.toFixed(4)})`);
@@ -747,6 +761,8 @@ router.post(
           quantity: qtyDec.toFixed(2),
           costPrice: unitCostDec.toFixed(4),
           mrp: mrpDec.toFixed(2),
+          packPrice: packPriceDec ? packPriceDec.toFixed(2) : null,
+          packSize: batchPackSize,
           warnings: rowWarnings
         });
       }
@@ -798,10 +814,11 @@ router.post(
       for (const row of validRows) {
         const batchRes = await client.query(
           `INSERT INTO batches (
-             product_id, batch_no, expiry_date, cost_price, mrp, initial_quantity, current_quantity, is_active
-           ) VALUES ($1, $2, $3, $4, $5, $6, 0.00, true)
+             product_id, batch_no, expiry_date, cost_price, mrp, initial_quantity, current_quantity, is_active,
+             pack_size, pack_price
+           ) VALUES ($1, $2, $3, $4, $5, $6, 0.00, true, $7, $8)
            RETURNING id`,
-          [row.productId, row.batchNo, row.expiryDate, row.costPrice, row.mrp, row.quantity]
+          [row.productId, row.batchNo, row.expiryDate, row.costPrice, row.mrp, row.quantity, row.packSize, row.packPrice]
         );
         const batchId = batchRes.rows[0].id;
         createdBatchIds.push(batchId);
