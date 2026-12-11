@@ -552,13 +552,13 @@ export async function generateSalesHistory(db: Queryable, options: SalesHistoryO
 
   // ---- Settings (same keys billing reads) ---------------------------------
   const settingsRes = await db.query(
-    `SELECT key, value FROM settings WHERE key IN ('tax_rate', 'role_discount_limits', 'inventory_settings', 'sales_settings')`
+    `SELECT key, value FROM settings WHERE key IN ('tax_rate', 'role_discount_limits', 'inventory_settings', 'sales_settings', 'customer_return_window_days')`
   );
   const settings = new Map<string, any>(settingsRes.rows.map((r) => [r.key, r.value]));
   const taxRate = D(typeof settings.get('tax_rate')?.rate === 'number' ? settings.get('tax_rate').rate : 0);
   const roleLimits = settings.get('role_discount_limits') || { cashier: 5, pharmacist: 15, owner: 100 };
   const minShelfLife = Math.max(0, settings.get('inventory_settings')?.min_sellable_shelf_life_days || 0);
-  const returnWindowDays = Number(settings.get('sales_settings')?.return_window_days ?? 7);
+  const returnWindowDays = Number(settings.get('customer_return_window_days')?.days ?? settings.get('sales_settings')?.return_window_days ?? 7);
 
   // ---- Suppliers ----------------------------------------------------------
   const suppliers: SupplierState[] = [];

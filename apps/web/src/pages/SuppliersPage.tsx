@@ -3,7 +3,8 @@ import Decimal from 'decimal.js';
 import { api } from '../utils/api.js';
 import { formatMoney } from '../utils/cartMath.js';
 import { getFriendlyErrorMessage } from '../utils/errors.js';
-import { Search, Plus, Edit2, Power, BookOpen, CreditCard, X, Loader2, AlertTriangle, CheckCircle2 } from 'lucide-react';
+import { Search, Plus, Edit2, Power, BookOpen, CreditCard, X, Loader2, AlertTriangle, CheckCircle2, CalendarClock } from 'lucide-react';
+import { useAuth } from '../context/AuthContext.js';
 
 interface SupplierRow {
   id: string;
@@ -12,7 +13,32 @@ interface SupplierRow {
   address: string | null;
   outstandingBalance: string;
   isActive: boolean;
+  creditDays?: number;
+  creditLimit?: string | null;
 }
+
+export interface SupplierInvoiceDue {
+  purchaseId: string | null;
+  invoiceNo: string | null;
+  invoiceDate: string;
+  dueDate: string;
+  invoiceAmount: string;
+  outstanding: string;
+  daysToDue: number;
+  daysOverdue: number;
+  status: 'not_due' | 'due_soon' | 'overdue';
+}
+
+const DUE_STATUS_STYLE: Record<SupplierInvoiceDue['status'], string> = {
+  overdue: 'bg-red-100 text-red-800 border-red-200',
+  due_soon: 'bg-amber-100 text-amber-800 border-amber-200',
+  not_due: 'bg-slate-100 text-slate-700 border-slate-200'
+};
+const DUE_STATUS_LABEL: Record<SupplierInvoiceDue['status'], string> = {
+  overdue: 'Overdue',
+  due_soon: 'Due soon',
+  not_due: 'Not due'
+};
 
 interface LedgerEntry {
   id: string;
@@ -24,6 +50,33 @@ interface LedgerEntry {
 }
 
 export const SuppliersPage: React.FC = () => {
+  const { user } = useAuth();
+  const isOwner = user?.role === 'owner';
+  const [formCreditDays, setFormCreditDays] = useState('0');
+  const [formCreditLimit, setFormCreditLimit] = useState('');
+
+  // Dues modal
+  const [duesSupplier, setDuesSupplier] = useState<SupplierRow | null>(null);
+  const [dues, setDues] = useState<SupplierInvoiceDue[]>([]);
+  const [duesAsOf, setDuesAsOf] = useState('');
+  const [isLoadingDues, setIsLoadingDues] = useState(false);
+  const [duesError, setDuesError] = useState<string | null>(null);
+
+  const openDues = async (s: SupplierRow) => {
+    setDuesSupplier(s);
+    setDues([]);
+    setDuesError(null);
+    setIsLoadingDues(true);
+    try {
+      const res = await api.get<{ asOf: string; invoices: SupplierInvoiceDue[] }>(`/suppliers/${s.id}/dues`);
+      setDues(res.invoices || []);
+      setDuesAsOf(res.asOf);
+    } catch (err) {
+      setDuesError(getFriendlyErrorMessage(err, 'Failed to load supplier dues'));
+    } finally {
+      setIsLoadingDues(false);
+    }
+  };
   const [suppliers, setSuppliers] = useState<SupplierRow[]>([]);
   const [search, setSearch] = useState('');
   const [isLoading, setIsLoading] = useState(false);
@@ -80,14 +133,29 @@ export const SuppliersPage: React.FC = () => {
       setFormError('Supplier name is required.');
       return;
     }
+    if (isOwner) {
+      if (!/^\d+$/.test(formCreditDays.trim()) || Number(formCreditDays) > 365) {
+        setFormError('Credit days must be a whole number from 0 to 365.');
+        return;
+      }
+      if (formCreditLimit.trim() && !/^\d{1,10}(\.\d{1,2})?$/.test(formCreditLimit.trim())) {
+        setFormError('Credit limit must be an amount with at most 2 decimals (leave empty for no limit).');
+        return;
+      }
+    }
     setIsSaving(true);
     setFormError(null);
     try {
-      const payload = {
+      const payload: Record<string, unknown> = {
         name: formName.trim(),
         phone: formPhone.trim() || null,
         address: formAddress.trim() || null
       };
+      // Credit terms are owner-only on the server; other roles never send them.
+      if (isOwner) {
+        payload.creditDays = Number(formCreditDays);
+        payload.creditLimit = formCreditLimit.trim() || null;
+      }
       if (editing) {
         await api.put(`/suppliers/${editing.id}`, payload);
         setStatusMessage(`Updated supplier "${payload.name}".`);
@@ -196,6 +264,8 @@ export const SuppliersPage: React.FC = () => {
             setFormName('');
             setFormPhone('');
             setFormAddress('');
+            setFormCreditDays('0');
+            setFormCreditLimit('');
             setFormError(null);
             setIsFormOpen(true);
           }}
@@ -255,6 +325,10 @@ export const SuppliersPage: React.FC = () => {
                   <td className="px-3 py-2.5">{s.phone || '—'}</td>
                   <td className="px-3 py-2.5 text-right font-bold text-slate-900">
                     {formatMoney(s.outstandingBalance)}
+                    <div className="text-[10px] font-normal text-slate-500">
+                      {s.creditDays ?? 0} days credit
+                      {s.creditLimit ? ` · limit ${formatMoney(s.creditLimit)}` : ''}
+                    </div>
                   </td>
                   <td className="px-3 py-2.5 text-center">
                     <span
@@ -266,6 +340,14 @@ export const SuppliersPage: React.FC = () => {
                     </span>
                   </td>
                   <td className="px-4 py-2.5 text-right space-x-1">
+                    <button
+                      type="button"
+                      onClick={() => openDues(s)}
+                      className="px-2 py-1 border border-slate-200 rounded hover:bg-slate-100 inline-flex items-center space-x-1"
+                    >
+                      <CalendarClock className="w-3.5 h-3.5" />
+                      <span>Dues</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => openLedger(s)}
@@ -297,6 +379,8 @@ export const SuppliersPage: React.FC = () => {
                         setFormName(s.name);
                         setFormPhone(s.phone || '');
                         setFormAddress(s.address || '');
+                        setFormCreditDays(String(s.creditDays ?? 0));
+                        setFormCreditLimit(s.creditLimit ?? '');
                         setFormError(null);
                         setIsFormOpen(true);
                       }}
@@ -357,6 +441,38 @@ export const SuppliersPage: React.FC = () => {
                   className="w-full px-3 py-1.5 border border-slate-300 rounded-lg"
                 />
               </div>
+              {isOwner ? (
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="supplier-credit-days" className="block font-semibold text-slate-700 mb-1">Credit days</label>
+                    <input
+                      id="supplier-credit-days"
+                      type="text"
+                      inputMode="numeric"
+                      value={formCreditDays}
+                      onChange={(e) => setFormCreditDays(e.target.value)}
+                      className="w-full px-3 py-1.5 border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="supplier-credit-limit" className="block font-semibold text-slate-700 mb-1">Credit limit (Rs.)</label>
+                    <input
+                      id="supplier-credit-limit"
+                      type="text"
+                      inputMode="decimal"
+                      placeholder="No limit"
+                      value={formCreditLimit}
+                      onChange={(e) => setFormCreditLimit(e.target.value)}
+                      className="w-full px-3 py-1.5 border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <p className="text-[11px] text-slate-500">
+                  Credit terms: {editing?.creditDays ?? 0} days
+                  {editing?.creditLimit ? `, limit ${formatMoney(editing.creditLimit)}` : ''} (owner sets these)
+                </p>
+              )}
               <div className="pt-2 flex justify-end space-x-2">
                 <button type="button" onClick={() => setIsFormOpen(false)} className="px-3 py-1.5 border border-slate-300 rounded-lg">
                   Cancel
@@ -366,6 +482,60 @@ export const SuppliersPage: React.FC = () => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {duesSupplier && (
+        <div role="dialog" aria-modal="true" aria-label="Supplier dues" className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl shadow-2xl border border-slate-200 w-full max-w-3xl overflow-hidden max-h-[85vh] flex flex-col">
+            <div className="px-5 py-3.5 bg-slate-900 text-white flex items-center justify-between">
+              <h2 className="font-bold text-sm">Open invoices — {duesSupplier.name}</h2>
+              <button type="button" aria-label="Close dues" onClick={() => setDuesSupplier(null)} className="text-slate-400 hover:text-white">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 overflow-y-auto text-xs space-y-3">
+              <p className="text-slate-500">
+                Payments are applied to the oldest invoice first. As of {duesAsOf || '—'}; due soon = within 7 days.
+              </p>
+              {duesError && <p role="alert" className="text-red-700">{duesError}</p>}
+              {isLoadingDues ? (
+                <div className="py-6 text-center text-slate-400">Loading dues...</div>
+              ) : dues.length === 0 ? (
+                <div className="py-6 text-center text-slate-400">Nothing outstanding.</div>
+              ) : (
+                <table className="w-full text-left" data-testid="supplier-dues-table">
+                  <thead className="bg-slate-50 border-b border-slate-200">
+                    <tr>
+                      <th className="px-3 py-2">Invoice</th>
+                      <th className="px-3 py-2">Invoice date</th>
+                      <th className="px-3 py-2">Due date</th>
+                      <th className="px-3 py-2 text-right">Amount</th>
+                      <th className="px-3 py-2 text-right">Outstanding</th>
+                      <th className="px-3 py-2">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {dues.map((d, idx) => (
+                      <tr key={`${d.purchaseId ?? 'opening'}-${idx}`} className={d.status === 'overdue' ? 'bg-red-50/60' : ''}>
+                        <td className="px-3 py-2 font-mono">{d.invoiceNo || (d.purchaseId ? '—' : 'Opening balance')}</td>
+                        <td className="px-3 py-2">{d.invoiceDate}</td>
+                        <td className={`px-3 py-2 ${d.status === 'overdue' ? 'text-red-700 font-semibold' : ''}`}>{d.dueDate}</td>
+                        <td className="px-3 py-2 text-right">{formatMoney(d.invoiceAmount)}</td>
+                        <td className="px-3 py-2 text-right font-semibold">{formatMoney(d.outstanding)}</td>
+                        <td className="px-3 py-2">
+                          <span className={`px-2 py-0.5 rounded-full border text-[10px] font-semibold ${DUE_STATUS_STYLE[d.status]}`}>
+                            {DUE_STATUS_LABEL[d.status]}
+                            {d.status === 'overdue' ? ` · ${d.daysOverdue}d` : d.status === 'due_soon' ? ` · ${d.daysToDue}d` : ''}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
           </div>
         </div>
       )}

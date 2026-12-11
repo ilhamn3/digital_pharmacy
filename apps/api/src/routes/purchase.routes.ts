@@ -7,6 +7,7 @@ import { authenticate, getClientIp } from '../middleware/auth.js';
 import { requireRoles } from '../middleware/rbac.js';
 import { AuthenticatedRequest } from '../types/auth.js';
 import { logAuditWithClient } from '../services/audit.service.js';
+import { loadBusinessSettings } from '../services/business-settings.service.js';
 
 const router = Router();
 
@@ -21,9 +22,15 @@ const purchaseItemSchema = z.object({
   packsReceived: z.number().positive('Packs received must be greater than 0'),
   packCost: z.number().min(0, 'Pack cost must be non-negative'),
   packSize: z.number().int().positive('Pack size must be at least 1').optional(),
-  mrp: z.number().min(0, 'MRP must be non-negative'),
+  /** MRP per base unit (pre-8c clients). */
+  mrp: z.number().min(0, 'MRP must be non-negative').optional(),
+  /** Step 8c: MRP of one pack as printed; the selling-price source of truth (12 tablets at 25.00). */
+  packMrp: z.number().min(0, 'Pack MRP must be non-negative').optional(),
   overrideExpiry: z.boolean().optional(),
   overrideReason: z.string().optional()
+}).refine((i) => i.mrp !== undefined || i.packMrp !== undefined, {
+  message: 'MRP per pack (packMrp) or MRP per unit (mrp) is required',
+  path: ['packMrp']
 });
 
 const createPurchaseSchema = z.object({
@@ -32,6 +39,8 @@ const createPurchaseSchema = z.object({
   invoiceNo: z.string().min(1, 'Invoice number is required').trim(),
   purchaseDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Purchase date must be in YYYY-MM-DD format'),
   notes: z.string().optional(),
+  // Step 8c: owner-only override of the due date (default purchase date + supplier credit days).
+  dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Due date must be in YYYY-MM-DD format').optional(),
   items: z.array(purchaseItemSchema).min(1, 'Purchase must contain at least one item')
 });
 
@@ -39,6 +48,7 @@ function computePurchasePayloadHash(payload: {
   supplierId: string;
   invoiceNo: string;
   purchaseDate: string;
+  dueDate?: string;
   notes?: string;
   items: Array<{
     productId: string;
@@ -47,13 +57,16 @@ function computePurchasePayloadHash(payload: {
     packsReceived: number;
     packCost: number;
     packSize?: number;
-    mrp: number;
+    mrp?: number;
+    packMrp?: number;
   }>;
 }): string {
-  const canonical = {
+  const canonical: Record<string, unknown> = {
     supplierId: payload.supplierId,
     invoiceNo: payload.invoiceNo.trim().toLowerCase(),
     purchaseDate: payload.purchaseDate,
+    // Only present when sent, so hashes of pre-Step-8c payloads are unchanged.
+    ...(payload.dueDate ? { dueDate: payload.dueDate } : {}),
     notes: payload.notes ? payload.notes.trim() : null,
     items: payload.items.map((i) => ({
       productId: i.productId,
@@ -62,7 +75,9 @@ function computePurchasePayloadHash(payload: {
       packsReceived: new Decimal(i.packsReceived).toFixed(4),
       packCost: new Decimal(i.packCost).toFixed(4),
       packSize: i.packSize ?? null,
-      mrp: new Decimal(i.mrp).toFixed(2)
+      mrp: i.mrp !== undefined ? new Decimal(i.mrp).toFixed(2) : null,
+      // Only present when sent, so hashes of per-unit-MRP payloads are unchanged.
+      ...(i.packMrp !== undefined ? { packMrp: new Decimal(i.packMrp).toFixed(2) } : {})
     }))
   };
   return crypto.createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
@@ -70,7 +85,7 @@ function computePurchasePayloadHash(payload: {
 
 async function fetchCachedPurchaseByIdempotency(userId: string, idempotencyKey: string) {
   const res = await pool.query(
-    `SELECT p.*, s.name as supplier_name
+    `SELECT p.*, p.due_date::text AS due_date_text, s.name as supplier_name
      FROM purchases p
      JOIN suppliers s ON p.supplier_id = s.id
      WHERE p.created_by = $1 AND p.idempotency_key = $2`,
@@ -92,6 +107,7 @@ async function fetchCachedPurchaseByIdempotency(userId: string, idempotencyKey: 
       id: p.id,
       invoiceNo: p.invoice_no,
       purchaseDate: p.purchase_date,
+      dueDate: p.due_date_text,
       totalAmount: p.total_amount,
       status: p.status,
       supplierId: p.supplier_id,
@@ -128,10 +144,19 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
     });
   }
 
-  const { idempotencyKey, supplierId, invoiceNo, purchaseDate, notes, items } = parseResult.data;
+  const { idempotencyKey, supplierId, invoiceNo, purchaseDate, notes, items, dueDate } = parseResult.data;
   const userId = req.user!.id;
   const userRole = req.user!.role;
-  const idempotencyHash = computePurchasePayloadHash({ supplierId, invoiceNo, purchaseDate, notes, items });
+  const idempotencyHash = computePurchasePayloadHash({ supplierId, invoiceNo, purchaseDate, dueDate, notes, items });
+
+  if (dueDate !== undefined) {
+    if (userRole !== 'owner') {
+      return res.status(403).json({ error: 'FORBIDDEN', message: 'Only the owner can override the purchase due date.' });
+    }
+    if (dueDate < purchaseDate) {
+      return res.status(400).json({ error: 'INVALID_DUE_DATE', message: 'Due date cannot be before the purchase date.' });
+    }
+  }
 
   // Fast idempotency check before transaction
   const existingPurchase = await fetchCachedPurchaseByIdempotency(userId, idempotencyKey);
@@ -192,32 +217,39 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
 
     // 1. Lock supplier row
     const supRes = await client.query(
-      `SELECT id, name, outstanding_balance FROM suppliers WHERE id = $1 FOR UPDATE`,
-      [supplierId]
+      `SELECT id, name, outstanding_balance, credit_days, credit_limit,
+              ($2::date + credit_days)::text AS default_due_date
+       FROM suppliers WHERE id = $1 FOR UPDATE`,
+      [supplierId, purchaseDate]
     );
     if (supRes.rows.length === 0) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'NOT_FOUND', message: 'Supplier not found' });
     }
     const supplier = supRes.rows[0];
+    const effectiveDueDate: string = dueDate ?? supplier.default_due_date;
 
     // 2. Pre-calculate line totals and purchase total
+    // All money and quantities in decimal.js (Step 8c fix pass); rounding is half-up as before.
     interface ProcessedItem {
       productId: string;
       productName: string;
       batchNo: string;
       expiryDate: string;
-      packsReceived: number;
-      packCost: number;
+      packsReceived: Decimal;
+      packCost: Decimal;
       packSizeSnapshot: number;
-      unitCostPrice: number;
-      quantity: number;
-      mrp: number;
-      lineTotal: number;
+      unitCostPrice: Decimal;
+      quantity: Decimal;
+      /** MRP per base unit (2 dp). */
+      mrp: Decimal;
+      /** MRP of one pack (2 dp): the selling-price source of truth. */
+      packPrice: Decimal;
+      lineTotal: Decimal;
     }
 
     const processedItems: ProcessedItem[] = [];
-    let grandTotal = 0;
+    let grandTotal = new Decimal(0);
 
     for (const item of items) {
       const prodRes = await client.query(
@@ -230,19 +262,35 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
       }
       const product = prodRes.rows[0];
 
-      const packSizeSnapshot = item.packSize || product.pack_size || 1;
-      const quantity = Math.round(item.packsReceived * packSizeSnapshot * 100) / 100;
-      
-      // Unit cost: ROUND(pack_cost / pack_size, 4)
-      const unitCostPrice = Math.round((item.packCost / packSizeSnapshot) * 10000) / 10000;
+      const packSizeSnapshot: number = item.packSize || product.pack_size || 1;
+      const packsReceived = new Decimal(item.packsReceived);
+      const packCost = new Decimal(item.packCost);
+      const quantity = packsReceived.times(packSizeSnapshot).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+
+      // Unit cost: ROUND(pack_cost / pack_size, 4) (NUMERIC(14,4): 25.00 / 12 = 2.0833)
+      const unitCostPrice = packCost.dividedBy(packSizeSnapshot).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
 
       // Line total: ROUND(packs_received * pack_cost, 2)
-      const lineTotal = Math.round(item.packsReceived * item.packCost * 100) / 100;
-      grandTotal = Math.round((grandTotal + lineTotal) * 100) / 100;
+      const lineTotal = packsReceived.times(packCost).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      grandTotal = grandTotal.plus(lineTotal).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
 
-      // MRP below cost warning flag
-      if (item.mrp < unitCostPrice) {
-        warnings.push(`Batch '${item.batchNo}': MRP (Rs. ${item.mrp.toFixed(2)}) is below unit cost (Rs. ${unitCostPrice.toFixed(4)})`);
+      // Selling price. With a pack MRP the pack price is exactly what was entered and the per-unit
+      // MRP is derived (2 dp, display/valuation only); with a per-unit MRP the pack price is derived.
+      let mrp: Decimal;
+      let packPrice: Decimal;
+      if (item.packMrp !== undefined) {
+        packPrice = new Decimal(item.packMrp).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        mrp = packPrice.dividedBy(packSizeSnapshot).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        if (packPrice.lt(packCost)) {
+          warnings.push(`Batch '${item.batchNo}': pack MRP (Rs. ${packPrice.toFixed(2)}) is below pack cost (Rs. ${packCost.toFixed(2)})`);
+        }
+      } else {
+        mrp = new Decimal(item.mrp!);
+        packPrice = mrp.times(packSizeSnapshot).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        // MRP below cost warning flag
+        if (mrp.lt(unitCostPrice)) {
+          warnings.push(`Batch '${item.batchNo}': MRP (Rs. ${mrp.toFixed(2)}) is below unit cost (Rs. ${unitCostPrice.toFixed(4)})`);
+        }
       }
 
       processedItems.push({
@@ -250,22 +298,49 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
         productName: product.name,
         batchNo: item.batchNo,
         expiryDate: item.expiryDate,
-        packsReceived: item.packsReceived,
-        packCost: item.packCost,
+        packsReceived,
+        packCost,
         packSizeSnapshot,
         unitCostPrice,
         quantity,
-        mrp: item.mrp,
+        mrp,
+        packPrice,
         lineTotal
       });
     }
 
+    // 2b. Step 8c supplier credit limit: warn when this purchase takes the payable over the limit;
+    // refuse only when the owner turned on block_over_supplier_limit.
+    let creditLimitWarning: { creditLimit: string; balanceAfter: string; overBy: string } | null = null;
+    if (supplier.credit_limit !== null) {
+      const projected = new Decimal(supplier.outstanding_balance).plus(grandTotal);
+      const limit = new Decimal(supplier.credit_limit);
+      if (projected.gt(limit)) {
+        const business = await loadBusinessSettings(client);
+        const overBy = projected.minus(limit).toFixed(2);
+        if (business.blockOverSupplierLimit) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({
+            error: 'SUPPLIER_CREDIT_LIMIT_EXCEEDED',
+            message: `This purchase takes the amount owed to ${supplier.name} to Rs. ${projected.toFixed(2)}, over the credit limit of Rs. ${limit.toFixed(2)} by Rs. ${overBy}.`,
+            creditLimit: limit.toFixed(2),
+            balanceAfter: projected.toFixed(2),
+            overBy
+          });
+        }
+        creditLimitWarning = { creditLimit: limit.toFixed(2), balanceAfter: projected.toFixed(2), overBy };
+        warnings.push(
+          `Supplier credit limit exceeded: amount owed to ${supplier.name} becomes Rs. ${projected.toFixed(2)} (limit Rs. ${limit.toFixed(2)}, over by Rs. ${overBy}).`
+        );
+      }
+    }
+
     // 3. Insert Purchase
     const purchaseRes = await client.query(
-      `INSERT INTO purchases (supplier_id, invoice_no, purchase_date, total_amount, status, notes, created_by, idempotency_key, idempotency_hash)
-       VALUES ($1, $2, $3, $4, 'received', $5, $6, $7, $8)
-       RETURNING id, supplier_id, invoice_no, purchase_date, total_amount, status, created_at`,
-      [supplierId, invoiceNo, purchaseDate, grandTotal, notes || null, userId, idempotencyKey, idempotencyHash]
+      `INSERT INTO purchases (supplier_id, invoice_no, purchase_date, total_amount, status, notes, created_by, idempotency_key, idempotency_hash, due_date)
+       VALUES ($1, $2, $3, $4, 'received', $5, $6, $7, $8, $9)
+       RETURNING id, supplier_id, invoice_no, purchase_date, due_date::text AS due_date, total_amount, status, created_at`,
+      [supplierId, invoiceNo, purchaseDate, grandTotal.toFixed(2), notes || null, userId, idempotencyKey, idempotencyHash, effectiveDueDate]
     );
     const purchase = purchaseRes.rows[0];
 
@@ -277,18 +352,20 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
       const batchRes = await client.query(
         `INSERT INTO batches (
            product_id, supplier_id, batch_no, expiry_date, cost_price, mrp,
-           initial_quantity, current_quantity, is_active
+           initial_quantity, current_quantity, is_active, pack_size, pack_price
          ) VALUES (
-           $1, $2, $3, $4, $5, $6, $7, 0.00, true
+           $1, $2, $3, $4, $5, $6, $7, 0.00, true, $8, $9
          ) RETURNING id, batch_no, expiry_date, cost_price, mrp`,
         [
           pItem.productId,
           supplierId,
           pItem.batchNo,
           pItem.expiryDate,
-          pItem.unitCostPrice,
-          pItem.mrp,
-          pItem.quantity
+          pItem.unitCostPrice.toFixed(4),
+          pItem.mrp.toFixed(2),
+          pItem.quantity.toFixed(2),
+          pItem.packSizeSnapshot,
+          pItem.packPrice.toFixed(2)
         ]
       );
       const batch = batchRes.rows[0];
@@ -307,12 +384,12 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
           pItem.batchNo,
           pItem.expiryDate,
           pItem.packSizeSnapshot,
-          pItem.packsReceived,
-          pItem.packCost,
-          pItem.quantity,
-          pItem.unitCostPrice,
-          pItem.mrp,
-          pItem.lineTotal
+          pItem.packsReceived.toString(),
+          pItem.packCost.toString(),
+          pItem.quantity.toFixed(2),
+          pItem.unitCostPrice.toFixed(4),
+          pItem.mrp.toFixed(2),
+          pItem.lineTotal.toFixed(2)
         ]
       );
 
@@ -321,28 +398,30 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
         `INSERT INTO stock_movements (
            batch_id, movement_type, qty_change, ref_type, ref_id, created_by
          ) VALUES ($1, 'purchase', $2, 'purchase', $3, $4)`,
-        [batch.id, pItem.quantity, purchase.id, userId]
+        [batch.id, pItem.quantity.toFixed(2), purchase.id, userId]
       );
 
+      // Response shape unchanged: these were plain numbers before the decimal.js switch.
       createdBatches.push({
         batchId: batch.id,
         batchNo: batch.batch_no,
         productName: pItem.productName,
-        quantity: pItem.quantity,
-        unitCostPrice: pItem.unitCostPrice,
-        lineTotal: pItem.lineTotal
+        quantity: pItem.quantity.toNumber(),
+        unitCostPrice: pItem.unitCostPrice.toNumber(),
+        lineTotal: pItem.lineTotal.toNumber(),
+        packPrice: pItem.packPrice.toFixed(2)
       });
     }
 
     // 5. Insert supplier ledger entry (purchase_credit increases payable)
-    const prevBalance = Number(supplier.outstanding_balance);
-    const balanceAfter = Math.round((prevBalance + grandTotal) * 100) / 100;
+    const prevBalance = new Decimal(supplier.outstanding_balance);
+    const balanceAfter = prevBalance.plus(grandTotal).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
 
     await client.query(
       `INSERT INTO supplier_ledger (
          supplier_id, entry_type, amount, balance_after, ref_type, ref_id, created_by
        ) VALUES ($1, 'purchase_credit', $2, $3, 'purchase', $4, $5)`,
-      [supplierId, grandTotal, balanceAfter, purchase.id, userId]
+      [supplierId, grandTotal.toFixed(2), balanceAfter.toFixed(2), purchase.id, userId]
     );
 
     // 6. Write audit log in the same transaction using the same client
@@ -355,9 +434,12 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
         invoiceNo,
         supplierId,
         supplierName: supplier.name,
-        totalAmount: grandTotal,
+        totalAmount: grandTotal.toNumber(),
         itemCount: processedItems.length,
-        batchesCreated: createdBatches.map((b) => b.batchId)
+        batchesCreated: createdBatches.map((b) => b.batchId),
+        dueDate: purchase.due_date,
+        dueDateOverridden: dueDate !== undefined,
+        creditLimitWarning
       },
       ipAddress
     });
@@ -370,12 +452,14 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
         id: purchase.id,
         invoiceNo: purchase.invoice_no,
         purchaseDate: purchase.purchase_date,
+        dueDate: purchase.due_date,
         totalAmount: purchase.total_amount,
         status: purchase.status,
         supplierId,
         supplierName: supplier.name,
-        previousSupplierBalance: prevBalance,
-        newSupplierBalance: balanceAfter,
+        creditLimitWarning,
+        previousSupplierBalance: prevBalance.toNumber(),
+        newSupplierBalance: balanceAfter.toNumber(),
         createdAt: purchase.created_at
       },
       items: createdBatches,
@@ -460,6 +544,7 @@ router.get('/', async (req: AuthenticatedRequest, res: Response) => {
         s.name as supplier_name,
         p.invoice_no,
         p.purchase_date,
+        p.due_date::text AS due_date,
         p.total_amount,
         p.status,
         p.void_reason,
@@ -488,6 +573,7 @@ router.get('/', async (req: AuthenticatedRequest, res: Response) => {
         supplierName: row.supplier_name,
         invoiceNo: row.invoice_no,
         purchaseDate: row.purchase_date,
+        dueDate: row.due_date,
         totalAmount: row.total_amount,
         status: row.status,
         voidReason: row.void_reason,
@@ -513,6 +599,7 @@ router.get('/:id', async (req: AuthenticatedRequest, res: Response) => {
     const purchaseRes = await pool.query(
       `SELECT 
          p.*,
+         p.due_date::text AS due_date_text,
          s.name as supplier_name,
          u.full_name as created_by_name,
          vu.full_name as voided_by_name
@@ -551,6 +638,7 @@ router.get('/:id', async (req: AuthenticatedRequest, res: Response) => {
         supplierName: purchase.supplier_name,
         invoiceNo: purchase.invoice_no,
         purchaseDate: purchase.purchase_date,
+        dueDate: purchase.due_date_text,
         totalAmount: purchase.total_amount,
         status: purchase.status,
         notes: purchase.notes,
@@ -690,16 +778,16 @@ router.post('/:id/void', async (req: AuthenticatedRequest, res: Response) => {
     // 4c. Verify stock depletion
     const depletedBatches = [];
     for (const item of itemsRes.rows) {
-      const currentQty = Number(item.current_quantity);
-      const receivedQty = Number(item.received_quantity);
-      if (currentQty < receivedQty) {
+      const currentQty = new Decimal(item.current_quantity);
+      const receivedQty = new Decimal(item.received_quantity);
+      if (currentQty.lt(receivedQty)) {
         depletedBatches.push({
           batchId: item.batch_id,
           batchNo: item.batch_no,
           productName: item.product_name,
-          receivedQuantity: receivedQty,
-          currentQuantity: currentQty,
-          difference: Math.round((receivedQty - currentQty) * 100) / 100
+          receivedQuantity: receivedQty.toNumber(),
+          currentQuantity: currentQty.toNumber(),
+          difference: receivedQty.minus(currentQty).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber()
         });
       }
     }
@@ -716,14 +804,14 @@ router.post('/:id/void', async (req: AuthenticatedRequest, res: Response) => {
 
     // 5. Reverse stock movements for each batch and deactivate batch
     for (const item of itemsRes.rows) {
-      const qtyToReverse = Number(item.received_quantity);
+      const qtyToReverse = new Decimal(item.received_quantity);
 
       // Insert reversing stock movement (type 'void' with negative qty_change)
       await client.query(
         `INSERT INTO stock_movements (
            batch_id, movement_type, qty_change, ref_type, ref_id, created_by
          ) VALUES ($1, 'void', $2, 'purchase_void', $3, $4)`,
-        [item.batch_id, -qtyToReverse, purchase.id, userId]
+        [item.batch_id, qtyToReverse.negated().toFixed(2), purchase.id, userId]
       );
 
       // Deactivate batch
@@ -734,15 +822,15 @@ router.post('/:id/void', async (req: AuthenticatedRequest, res: Response) => {
     }
 
     // 6. Reversing supplier ledger entry (reduces payable via purchase_void)
-    const prevBalance = Number(supplier.outstanding_balance);
-    const purchaseTotal = Number(purchase.total_amount);
-    const newBalance = Math.round((prevBalance - purchaseTotal) * 100) / 100;
+    const prevBalance = new Decimal(supplier.outstanding_balance);
+    const purchaseTotal = new Decimal(purchase.total_amount);
+    const newBalance = prevBalance.minus(purchaseTotal).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
 
     await client.query(
       `INSERT INTO supplier_ledger (
          supplier_id, entry_type, amount, balance_after, ref_type, ref_id, created_by
        ) VALUES ($1, 'purchase_void', $2, $3, 'purchase_void', $4, $5)`,
-      [supplier.id, -purchaseTotal, newBalance, purchase.id, userId]
+      [supplier.id, purchaseTotal.negated().toFixed(2), newBalance.toFixed(2), purchase.id, userId]
     );
 
     // 7. Update purchase record status to 'voided'
@@ -765,13 +853,13 @@ router.post('/:id/void', async (req: AuthenticatedRequest, res: Response) => {
       entityId: purchase.id,
       beforeState: {
         status: 'received',
-        totalAmount: purchaseTotal,
-        supplierBalanceBefore: prevBalance
+        totalAmount: purchaseTotal.toNumber(),
+        supplierBalanceBefore: prevBalance.toNumber()
       },
       afterState: {
         status: 'voided',
         reason,
-        supplierBalanceAfter: newBalance,
+        supplierBalanceAfter: newBalance.toNumber(),
         voidedBatches: itemsRes.rows.map((i) => i.batch_id)
       },
       ipAddress
@@ -788,8 +876,8 @@ router.post('/:id/void', async (req: AuthenticatedRequest, res: Response) => {
         voidReason: reason,
         supplierId: supplier.id,
         supplierName: supplier.name,
-        previousSupplierBalance: prevBalance,
-        newSupplierBalance: newBalance
+        previousSupplierBalance: prevBalance.toNumber(),
+        newSupplierBalance: newBalance.toNumber()
       }
     });
   } catch (error) {

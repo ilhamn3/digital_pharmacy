@@ -21,8 +21,12 @@ import {
   User as UserIcon,
   PanelLeftClose,
   PanelLeftOpen,
-  Loader2
+  Loader2,
+  LayoutDashboard,
+  Undo2,
+  Upload
 } from 'lucide-react';
+import { api } from '../utils/api.js';
 
 const ROLE_BADGES: Record<UserRole, { label: string; bg: string; text: string; border: string }> = {
   owner: { label: 'OWNER', bg: 'bg-purple-950', text: 'text-purple-300', border: 'border-purple-700' },
@@ -38,6 +42,8 @@ function getRouteIcon(path: string) {
       return History;
     case '/day-end':
       return Coins;
+    case '/dashboard':
+      return LayoutDashboard;
     case '/products':
       return Package;
     case '/suppliers':
@@ -54,6 +60,10 @@ function getRouteIcon(path: string) {
       return SettingsIcon;
     case '/audit-logs':
       return FileText;
+    case '/supplier-returns':
+      return Undo2;
+    case '/opening-balances':
+      return Upload;
     default:
       return FileText;
   }
@@ -66,6 +76,31 @@ export const AppShell: React.FC = () => {
   );
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(false);
   const [isShortcutsOpen, setIsShortcutsOpen] = useState<boolean>(false);
+  const [pendingReturnCount, setPendingReturnCount] = useState<number>(0);
+  const canSeePendingReturns = user?.role === 'owner' || user?.role === 'pharmacist';
+
+  // Nav badge: late customer returns waiting to go back to the supplier (owner + pharmacist only).
+  useEffect(() => {
+    if (!canSeePendingReturns) return;
+    let cancelled = false;
+    const refresh = () => {
+      Promise.resolve()
+        .then(() => api.get<{ pendingCount: number; awaitingCreditCount?: number }>('/supplier-returns/pending/count'))
+        .then((r) => {
+          // Items to send plus shipments' items still waiting for the supplier's credit.
+          if (!cancelled) setPendingReturnCount((Number(r?.pendingCount) || 0) + (Number(r?.awaitingCreditCount) || 0));
+        })
+        .catch(() => undefined);
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 60000);
+    window.addEventListener('pending-supplier-returns-changed', refresh);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener('pending-supplier-returns-changed', refresh);
+    };
+  }, [canSeePendingReturns, currentPath]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -120,6 +155,15 @@ export const AppShell: React.FC = () => {
                 <Icon className="w-4 h-4 shrink-0" />
                 {!isSidebarCollapsed && <span className="truncate">{route.label}</span>}
               </span>
+              {route.path === '/supplier-returns' && pendingReturnCount > 0 && (
+                <span
+                  data-testid="pending-returns-badge"
+                  aria-label={`${pendingReturnCount} awaiting supplier return`}
+                  className="ml-1 px-1.5 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[10px] font-bold"
+                >
+                  {pendingReturnCount}
+                </span>
+              )}
               {!isSidebarCollapsed && route.shortcut && (
                 <kbd className="px-1.5 py-0.5 bg-slate-950 text-[9px] text-slate-400 rounded border border-slate-700">
                   {route.shortcut}

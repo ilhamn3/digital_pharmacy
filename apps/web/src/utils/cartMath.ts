@@ -76,7 +76,32 @@ export function calculateItemLine(
 }
 
 /**
- * Computes running cart preview totals strictly using Decimal.js
+ * Base units (tablets) a cart line takes from stock. Only an explicit 'pack' line counts packs;
+ * lines without a sell mode (carts saved before Step 8c) are already in base units.
+ */
+export function baseUnitsOf(item: Pick<CartItem, 'quantity' | 'sellMode' | 'packSize'>, quantity = item.quantity): number {
+  const packSize = item.sellMode === 'pack' ? Math.max(1, Number(item.packSize || 1)) : 1;
+  return new Decimal(quantity || 0).times(packSize).toNumber();
+}
+
+/** Receipt / cart quantity label: "3 loose", "1 pack", "2 packs", or the plain quantity. */
+export function quantityLabel(sellMode: string | undefined, packSize: number | undefined, baseQuantity: number | string): string {
+  const base = new Decimal(baseQuantity || 0);
+  const fmt = (d: Decimal) => (d.isInteger() ? d.toFixed(0) : d.toDecimalPlaces(4).toString());
+  if (sellMode === 'loose') return `${fmt(base)} loose`;
+  const size = Number(packSize || 1);
+  if (size > 1) {
+    const packs = base.dividedBy(size);
+    if (packs.isInteger()) return `${fmt(packs)} ${packs.equals(1) ? 'pack' : 'packs'}`;
+    return `${fmt(base)} units`;
+  }
+  return fmt(base);
+}
+
+/**
+ * Computes running cart preview totals strictly using Decimal.js.
+ * A preview only: the server prices the bill (VAT per line, bill discount allocation) and the
+ * payment dialog shows the server quote.
  */
 export function calculateCartTotals(
   items: CartItem[],
@@ -95,7 +120,7 @@ export function calculateCartTotals(
 
     grossSum = grossSum.plus(lineGross);
     lineDiscountsSum = lineDiscountsSum.plus(lineDiscount);
-    totalUnits = totalUnits.plus(qty);
+    totalUnits = totalUnits.plus(baseUnitsOf(item));
   }
 
   const billDiscountDec = new Decimal(billDiscount || 0).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);

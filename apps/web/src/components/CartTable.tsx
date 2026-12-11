@@ -2,10 +2,16 @@ import React, { useState } from 'react';
 import { usePos } from '../context/PosContext.js';
 import { useAuth } from '../context/AuthContext.js';
 import { Trash2, AlertCircle, Calendar, Layers, ChevronDown, ChevronRight, Plus, Minus } from 'lucide-react';
-import { formatMoney } from '../utils/cartMath.js';
+import { baseUnitsOf, formatMoney } from '../utils/cartMath.js';
 
 export const CartTable: React.FC = () => {
-  const { items, updateItemQty, updateItemDiscount, removeItem } = usePos();
+  const { items, updateItemQty, updateItemDiscount, removeItem, setItemSellMode } = usePos();
+  const [modeError, setModeError] = useState<string | null>(null);
+
+  const switchMode = async (productId: string, mode: 'pack' | 'loose') => {
+    const r = await setItemSellMode(productId, mode);
+    setModeError(r.success ? null : r.message || 'Could not change the sell mode');
+  };
   const { user } = useAuth();
   const [expandedBatches, setExpandedBatches] = useState<Record<string, boolean>>({});
 
@@ -80,6 +86,9 @@ export const CartTable: React.FC = () => {
   return (
     <div className="bg-white rounded-lg border border-slate-200 shadow-sm overflow-hidden flex flex-col h-full">
       <div className="overflow-x-auto flex-1">
+        {modeError && (
+          <div role="alert" className="mx-3 my-1 text-xs text-red-600">{modeError}</div>
+        )}
         <table className="w-full text-left text-xs border-collapse">
           <thead>
             <tr className="bg-slate-100 text-slate-600 font-semibold border-b border-slate-200 select-none">
@@ -149,13 +158,41 @@ export const CartTable: React.FC = () => {
                       </div>
                     </td>
 
-                    {/* Unit Price */}
+                    {/* Unit Price (per pack or per loose unit) */}
                     <td className="py-2.5 px-3 text-right font-mono text-slate-700">
                       {formatMoney(item.unitPrice)}
+                      {Number(item.packSize || 1) > 1 && item.sellMode && (
+                        <div className="text-[10px] text-slate-400 font-sans">
+                          {item.sellMode === 'loose' ? `per ${item.unit}` : `per pack of ${item.packSize}`}
+                        </div>
+                      )}
                     </td>
 
                     {/* Quantity Selector */}
                     <td className="py-2.5 px-3">
+                      {Number(item.packSize || 1) > 1 && (
+                        <div
+                          role="group"
+                          aria-label={`Sell ${item.productName} by pack or loose`}
+                          className="flex justify-center mb-1 text-[10px] font-bold"
+                        >
+                          {(['pack', 'loose'] as const).map((mode) => (
+                            <button
+                              key={mode}
+                              type="button"
+                              aria-pressed={(item.sellMode ?? 'pack') === mode}
+                              onClick={() => switchMode(item.productId, mode)}
+                              className={`px-2 py-0.5 border first:rounded-l last:rounded-r ${
+                                (item.sellMode ?? 'pack') === mode
+                                  ? 'bg-emerald-600 border-emerald-600 text-white'
+                                  : 'bg-white border-slate-300 text-slate-600 hover:bg-slate-50'
+                              }`}
+                            >
+                              {mode === 'pack' ? 'Pack' : 'Loose'}
+                            </button>
+                          ))}
+                        </div>
+                      )}
                       <div className="flex items-center justify-center space-x-1">
                         <button
                           type="button"
@@ -181,7 +218,7 @@ export const CartTable: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => updateItemQty(item.productId, item.quantity + 1)}
-                          disabled={item.quantity >= item.availableStock}
+                          disabled={baseUnitsOf(item, item.quantity + 1) > item.availableStock}
                           className="w-7 h-7 rounded bg-slate-100 hover:bg-slate-200 disabled:opacity-40 text-slate-700 flex items-center justify-center border border-slate-300 transition-colors"
                         >
                           <Plus className="w-3 h-3" />
@@ -189,6 +226,7 @@ export const CartTable: React.FC = () => {
                       </div>
                       <div className="text-[10px] text-center text-slate-400 mt-0.5">
                         Stock: {item.availableStock} {item.unit}s
+                        {item.sellMode === 'pack' && Number(item.packSize || 1) > 1 && ` (${baseUnitsOf(item)} in cart)`}
                       </div>
                     </td>
 

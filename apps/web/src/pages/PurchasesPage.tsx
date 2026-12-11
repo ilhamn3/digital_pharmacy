@@ -46,7 +46,8 @@ interface GrnLine {
   packsReceived: string;
   packSize: string;
   packCost: string;
-  mrp: string;
+  /** Step 8c: MRP of one pack as printed; the pack's selling price (12 tablets at 25.00 => 25.00). */
+  packMrp: string;
   overrideExpiry: boolean;
   overrideReason: string;
 }
@@ -57,6 +58,7 @@ interface PurchaseRow {
   supplierName: string;
   invoiceNo: string;
   purchaseDate: string;
+  dueDate?: string | null;
   totalAmount: string;
   status: string;
   voidReason: string | null;
@@ -83,6 +85,8 @@ export const PurchasesPage: React.FC = () => {
   const [products, setProducts] = useState<ProductOption[]>([]);
   const [supplierId, setSupplierId] = useState('');
   const [invoiceNo, setInvoiceNo] = useState('');
+  // Owner-only override; empty = purchase date + the supplier's credit days (set by the server).
+  const [dueDate, setDueDate] = useState('');
   const [purchaseDate, setPurchaseDate] = useState(() => new Date().toISOString().split('T')[0]);
   const [notes, setNotes] = useState('');
   const [idempotencyKey, setIdempotencyKey] = useState(() => crypto.randomUUID());
@@ -128,7 +132,7 @@ export const PurchasesPage: React.FC = () => {
     packsReceived: '1',
     packSize: '1',
     packCost: '0.00',
-    mrp: '0.00',
+    packMrp: '0.00',
     overrideExpiry: false,
     overrideReason: ''
   });
@@ -137,6 +141,7 @@ export const PurchasesPage: React.FC = () => {
     setFormError(null);
     setApiWarnings([]);
     setInvoiceNo('');
+    setDueDate('');
     setNotes('');
     setPurchaseDate(new Date().toISOString().split('T')[0]);
     setIdempotencyKey(crypto.randomUUID());
@@ -197,7 +202,7 @@ export const PurchasesPage: React.FC = () => {
         setFormError(`Line ${i + 1}: Packs received must be greater than zero.`);
         return;
       }
-      if (new Decimal(l.packCost || 0).lt(0) || new Decimal(l.mrp || 0).lt(0)) {
+      if (new Decimal(l.packCost || 0).lt(0) || new Decimal(l.packMrp || 0).lt(0)) {
         setFormError(`Line ${i + 1}: Pack cost and MRP cannot be negative.`);
         return;
       }
@@ -210,6 +215,7 @@ export const PurchasesPage: React.FC = () => {
         supplierId,
         invoiceNo: invoiceNo.trim(),
         purchaseDate,
+        ...(isOwner && dueDate ? { dueDate } : {}),
         notes: notes.trim() || undefined,
         items: lines.map((l) => ({
           productId: l.productId,
@@ -218,7 +224,7 @@ export const PurchasesPage: React.FC = () => {
           packsReceived: Number(l.packsReceived),
           packSize: parseInt(l.packSize, 10) || 1,
           packCost: Number(l.packCost),
-          mrp: Number(l.mrp),
+          packMrp: Number(l.packMrp),
           ...(l.overrideExpiry ? { overrideExpiry: true, overrideReason: l.overrideReason.trim() } : {})
         }))
       };
@@ -347,7 +353,10 @@ export const PurchasesPage: React.FC = () => {
                 <tr key={p.id} className="hover:bg-slate-50/70">
                   <td className="px-4 py-2.5 font-mono font-semibold text-slate-900">{p.invoiceNo}</td>
                   <td className="px-3 py-2.5">{p.supplierName}</td>
-                  <td className="px-3 py-2.5">{String(p.purchaseDate).split('T')[0]}</td>
+                  <td className="px-3 py-2.5">
+                    {String(p.purchaseDate).split('T')[0]}
+                    {p.dueDate && <div className="text-[10px] text-slate-500">due {p.dueDate}</div>}
+                  </td>
                   <td className="px-3 py-2.5 text-center">{p.itemCount}</td>
                   <td className="px-3 py-2.5 text-right font-bold">{formatMoney(p.totalAmount)}</td>
                   <td className="px-3 py-2.5 text-center">
@@ -458,6 +467,22 @@ export const PurchasesPage: React.FC = () => {
                     className="w-full px-3 py-1.5 border border-slate-300 rounded-lg"
                   />
                 </div>
+                {isOwner && (
+                  <div>
+                    <label htmlFor="grn-due-date" className="block font-semibold text-slate-700 mb-1">
+                      Due date (optional)
+                    </label>
+                    <input
+                      id="grn-due-date"
+                      type="date"
+                      min={purchaseDate}
+                      value={dueDate}
+                      onChange={(e) => setDueDate(e.target.value)}
+                      className="w-full px-3 py-1.5 border border-slate-300 rounded-lg"
+                    />
+                    <p className="text-[10px] text-slate-500 mt-0.5">Empty = purchase date + supplier credit days.</p>
+                  </div>
+                )}
               </div>
 
               {/* Lines */}
@@ -549,6 +574,7 @@ export const PurchasesPage: React.FC = () => {
                           />
                           <input
                             type="date"
+                            title="Expiry date"
                             value={line.expiryDate}
                             onChange={(e) => updateLine(line.key, { expiryDate: e.target.value })}
                             className="w-full px-2 py-1 border border-slate-300 rounded text-[11px]"
@@ -581,7 +607,7 @@ export const PurchasesPage: React.FC = () => {
                         </div>
 
                         <div>
-                          <label className="block text-[11px] text-slate-600 mb-0.5">Pack Cost / MRP *</label>
+                          <label className="block text-[11px] text-slate-600 mb-0.5">Pack Cost / Pack MRP *</label>
                           <div className="flex space-x-1">
                             <input
                               type="number"
@@ -596,14 +622,15 @@ export const PurchasesPage: React.FC = () => {
                               type="number"
                               min="0"
                               step="0.01"
-                              value={line.mrp}
-                              onChange={(e) => updateLine(line.key, { mrp: e.target.value })}
+                              value={line.packMrp}
+                              onChange={(e) => updateLine(line.key, { packMrp: e.target.value })}
                               className="w-1/2 px-2 py-1.5 border border-slate-300 rounded"
-                              title="MRP per unit"
+                              title="MRP per pack"
                             />
                           </div>
                           <div className="text-[10px] text-slate-700 mt-0.5">
-                            Unit Cost: <span className="font-mono font-semibold">Rs. {math.unitCostPrice}</span> · Total:{' '}
+                            Unit Cost: <span className="font-mono font-semibold">Rs. {math.unitCostPrice}</span>
+                            {math.mrpPerUnit && <> · MRP/unit: <span className="font-mono">Rs. {math.mrpPerUnit}</span></>} · Total:{' '}
                             <span className="font-semibold">{formatMoney(math.lineTotal)}</span>
                           </div>
                         </div>

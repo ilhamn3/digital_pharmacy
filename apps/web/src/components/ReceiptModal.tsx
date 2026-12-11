@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { formatMoney } from '../utils/cartMath.js';
+import Decimal from 'decimal.js';
+import { formatMoney, quantityLabel } from '../utils/cartMath.js';
 import { api } from '../utils/api.js';
 import { Printer, RefreshCw, X } from 'lucide-react';
 
@@ -43,10 +44,15 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ receipt: initialRece
   const changeAmount = sale.changeAmount ?? receipt.changeAmount ?? 0;
   const balanceDue = sale.balanceDue ?? receipt.balanceDue ?? 0;
 
-  const shopName = header.pharmacyName || header.name || 'CITY HEALTH PHARMACY';
-  const shopAddress = header.address || 'No. 124, Galle Road, Colombo 03';
-  const shopPhone = header.phone || '+94 11 257 8900';
-  const shopReg = header.vatReg || header.registrationNo || '104582910-7000';
+  // Step 8c: the header comes only from the owner's settings (shop_details). Blank fields are not printed.
+  const shopName = header.pharmacyName || header.name || '';
+  const shopAddress = header.address || '';
+  const shopPhone = header.phone || '';
+  const shopVatReg = header.vatReg || '';
+  const footer: string = (isWrapper ? receipt.receiptData.footer : null) || receipt.receiptSettings?.footer || '';
+  const taxRate = Number(sale.taxRate ?? receipt.taxRate ?? 0);
+  const taxInclusive = Boolean(sale.taxInclusive ?? receipt.taxInclusive ?? false);
+  const netBeforeTax = new Decimal(subtotal || 0).minus(discountAmount || 0);
 
   const handlePrint = () => {
     window.print();
@@ -130,17 +136,19 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ receipt: initialRece
 
             {/* Header */}
             <div className="text-center mb-3">
-              <h1 className="text-sm font-extrabold uppercase tracking-wide">
-                {shopName}
-              </h1>
+              {shopName && (
+                <h1 className="text-sm font-extrabold uppercase tracking-wide">
+                  {shopName}
+                </h1>
+              )}
               {shopAddress && (
                 <p className="text-[10px] text-slate-700 mt-0.5">{shopAddress}</p>
               )}
               {shopPhone && (
                 <p className="text-[10px] text-slate-700">Tel: {shopPhone}</p>
               )}
-              {shopReg && (
-                <p className="text-[9px] text-slate-600">Reg: {shopReg}</p>
+              {shopVatReg && (
+                <p className="text-[9px] text-slate-600">VAT Reg No: {shopVatReg}</p>
               )}
             </div>
 
@@ -203,8 +211,18 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ receipt: initialRece
                         </div>
                       )}
                     </td>
-                    <td className="py-1 text-center font-bold">{it.quantity}</td>
-                    <td className="py-1 text-right">{formatMoney(it.unitPrice)}</td>
+                    <td className="py-1 text-center font-bold">
+                      {it.sellMode ? quantityLabel(it.sellMode, it.packSize, it.quantity) : it.quantity}
+                    </td>
+                    <td className="py-1 text-right">
+                      {formatMoney(
+                        it.unitPrice ??
+                          it.enteredUnitPrice ??
+                          (it.sellMode === 'pack' && Number(it.packSize) > 1
+                            ? new Decimal(it.unitSellingPrice || 0).times(it.packSize)
+                            : it.unitSellingPrice)
+                      )}
+                    </td>
                     <td className="py-1 text-right font-bold">{formatMoney(it.lineTotal)}</td>
                   </tr>
                 ))}
@@ -227,8 +245,17 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ receipt: initialRece
               )}
               {Number(taxAmount) > 0 && (
                 <div className="flex justify-between">
-                  <span>Tax:</span>
+                  <span>
+                    VAT{taxRate > 0 ? ` ${taxRate}%` : ''}
+                    {taxInclusive ? ' (incl.)' : ''}:
+                  </span>
                   <span>{formatMoney(taxAmount)}</span>
+                </div>
+              )}
+              {Number(taxAmount) > 0 && taxInclusive && (
+                <div className="flex justify-between text-slate-600">
+                  <span>Total before VAT:</span>
+                  <span>{formatMoney(netBeforeTax.minus(taxAmount || 0))}</span>
                 </div>
               )}
               <div className="flex justify-between font-extrabold text-xs pt-1 border-t border-slate-300">
@@ -267,7 +294,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ receipt: initialRece
 
             {/* Footer */}
             <div className="text-center text-[9px] text-slate-600 space-y-1">
-              <p>{receipt.receiptSettings?.footer || 'Thank you for your visit. Get well soon!'}</p>
+              {footer && <p className="whitespace-pre-line">{footer}</p>}
               <p>Keep medicines out of reach of children.</p>
               <p className="text-[8px] text-slate-400 mt-2">Software by Lanka Health POS Phase 1</p>
             </div>

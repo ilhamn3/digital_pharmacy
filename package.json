@@ -16,6 +16,7 @@
     "db:seed:sales-history": "npm --workspace=db run seed:sales-history --",
     "bootstrap:owner": "npm --workspace=db run bootstrap:owner --",
     "test:db:reset": "tsx db/scripts/test-db-reset.ts",
+    "test:grants": "tsx db/scripts/run-grants-test.ts",
     "dev:api": "npm --workspace=apps/api run dev",
     "dev:web": "npm --workspace=apps/web run dev",
     "build:api": "npm --workspace=apps/api run build",

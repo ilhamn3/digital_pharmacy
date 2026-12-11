@@ -9,6 +9,16 @@ import { AuthenticatedRequest } from '../types/auth.js';
 import { requireRoles } from '../middleware/rbac.js';
 import { logAudit, logAuditWithClient } from '../services/audit.service.js';
 import { getColomboDateStr, getColomboDateFormatted, getColomboTimestamp } from '../utils/date.js';
+import { loadBusinessSettings } from '../services/business-settings.service.js';
+import {
+  allocateBillDiscount,
+  compareIds,
+  lineTax,
+  enteredUnitPrice,
+  exactSliceAmount,
+  proportionalRefund,
+  toBaseQuantity
+} from '../services/pricing.service.js';
 
 export const saleRouter = Router();
 
@@ -24,12 +34,15 @@ function getClientIp(req: AuthenticatedRequest): string {
  */
 export function computeSalePayloadHash(payload: any): string {
   const canonical = {
-    customerId: payload.customerId || null,
+    // sellMode is only part of the hash when sent, so pre-8c payloads (no sellMode) keep their hash.
     items: (payload.items || []).map((i: any) => ({
       productId: i.productId,
       quantity: new Decimal(i.quantity).toFixed(2),
-      discountAmount: new Decimal(i.discountAmount || 0).toFixed(2)
-    })).sort((a: any, b: any) => a.productId.localeCompare(b.productId)),
+      discountAmount: new Decimal(i.discountAmount || 0).toFixed(2),
+      ...(i.sellMode === 'loose' || i.sellMode === 'pack' ? { sellMode: i.sellMode } : {})
+    })).sort((a: any, b: any) =>
+      a.productId.localeCompare(b.productId) || String(a.sellMode || '').localeCompare(String(b.sellMode || ''))
+    ),
     billDiscount: new Decimal(payload.billDiscount || 0).toFixed(2),
     payments: (payload.payments || []).map((p: any) => ({
       type: p.type,
@@ -49,9 +62,20 @@ export function computeSalePayloadHash(payload: any): string {
 
 const checkoutItemSchema = z.object({
   productId: z.string().uuid(),
+  /**
+   * In the entered unit: packs for sellMode 'pack', base units (tablets) for 'loose'.
+   * When sellMode is omitted (API clients written before Step 8c) the quantity is in base units at
+   * MRP per base unit, exactly as before; the line is stored as a pack of 1. The POS always sends it.
+   */
   quantity: z.number().positive('Quantity must be strictly greater than zero'),
-  discountAmount: z.number().min(0, 'Discount amount cannot be negative').default(0)
+  discountAmount: z.number().min(0, 'Discount amount cannot be negative').default(0),
+  sellMode: z.enum(['pack', 'loose']).optional()
 });
+
+/** Pack size used for a checkout line: 1 for legacy lines (no sellMode), else the product's. */
+function linePackSize(sellMode: 'pack' | 'loose' | undefined, productPackSize: number): number {
+  return sellMode === undefined ? 1 : productPackSize;
+}
 
 const checkoutPaymentSchema = z.object({
   type: z.enum(['cash', 'card', 'bank_transfer', 'cheque']),
@@ -90,6 +114,8 @@ interface SaleRow {
   discount_amount: string;
   discount_percent: string;
   tax_amount: string;
+  tax_rate?: string;
+  tax_inclusive?: boolean;
   total_amount: string;
   paid_amount: string;
   tendered_amount: string;
@@ -125,6 +151,15 @@ interface SaleItemRow {
   unit_selling_price: string;
   discount_amount: string;
   line_total: string;
+  sell_mode?: string;
+  pack_size_snapshot?: number;
+  entered_quantity?: string | null;
+  line_no?: number | null;
+  tax_amount?: string;
+  is_taxable?: boolean;
+  gross_amount?: string | null;
+  entered_unit_price?: string | null;
+  unit?: string;
 }
 
 interface PaymentRow {
@@ -155,7 +190,31 @@ function formatSaleDto(
       quantity: new Decimal(item.quantity).toNumber(),
       unitSellingPrice: new Decimal(item.unit_selling_price).toNumber(),
       discountAmount: new Decimal(item.discount_amount).toNumber(),
-      lineTotal: new Decimal(item.line_total).toNumber()
+      lineTotal: new Decimal(item.line_total).toNumber(),
+      // Step 8c: how the line was sold. quantity above is always in base units.
+      sellMode: item.sell_mode || 'pack',
+      packSize: item.pack_size_snapshot || 1,
+      enteredQuantity:
+        item.entered_quantity !== null && item.entered_quantity !== undefined
+          ? new Decimal(item.entered_quantity).toNumber()
+          : new Decimal(item.quantity).dividedBy(item.pack_size_snapshot || 1).toNumber(),
+      lineNo: item.line_no ?? null,
+      unit: item.unit || null,
+      taxAmount: new Decimal(item.tax_amount || 0).toNumber(),
+      isTaxable: item.is_taxable !== false,
+      // Step 8c: the price per entered unit (pack price or loose price) and the exact gross.
+      // Lines sold before pack prices: the per-unit price x pack size, the gross from qty x price.
+      enteredUnitPrice:
+        item.entered_unit_price !== null && item.entered_unit_price !== undefined
+          ? new Decimal(item.entered_unit_price).toNumber()
+          : new Decimal(item.unit_selling_price)
+              .times(item.sell_mode === 'pack' ? item.pack_size_snapshot || 1 : 1)
+              .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+              .toNumber(),
+      grossAmount:
+        item.gross_amount !== null && item.gross_amount !== undefined
+          ? new Decimal(item.gross_amount).toNumber()
+          : new Decimal(item.quantity).times(item.unit_selling_price).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber()
     };
 
     // Strict cashier data isolation: Never expose cost prices to cashiers
@@ -197,6 +256,8 @@ function formatSaleDto(
     discountAmount: totalDiscount.toNumber(),
     discountPercent,
     taxAmount: new Decimal(sale.tax_amount).toNumber(),
+    taxRate: new Decimal(sale.tax_rate ?? 0).toNumber(),
+    taxInclusive: sale.tax_inclusive === true,
     totalAmount: new Decimal(sale.total_amount).toNumber(),
     paidAmount: new Decimal(sale.paid_amount).toNumber(),
     tenderedAmount: new Decimal(sale.tendered_amount).toNumber(),
@@ -264,13 +325,14 @@ async function fetchSaleDto(
        si.*,
        p.name as product_name,
        p.generic_name,
+       p.unit,
        b.batch_no,
        b.expiry_date
      FROM sale_items si
      JOIN products p ON si.product_id = p.id
      JOIN batches b ON si.batch_id = b.id
      WHERE si.sale_id = $1
-     ORDER BY si.created_at ASC, si.id ASC`,
+     ORDER BY si.line_no ASC NULLS LAST, si.created_at ASC, si.id ASC`,
     [sale.id]
   );
 
@@ -284,6 +346,447 @@ async function fetchSaleDto(
 
   return formatSaleDto(sale, itemsRes.rows, paymentsRes.rows, userRole);
 }
+
+const trimQty = (d: Decimal) => (d.isInteger() ? d.toFixed(0) : d.toDecimalPlaces(4).toString());
+
+/**
+ * Receipt line label for one cart line: "3 loose", "1 pack", "2 packs", or the plain quantity for
+ * products without packs (pack size 1) and for lines sold before Step 8c.
+ */
+export function receiptQuantityLabel(sellMode: string, packSize: number, baseQuantity: Decimal): string {
+  if (sellMode === 'loose') return `${trimQty(baseQuantity)} loose`;
+  if (packSize > 1) {
+    const packs = baseQuantity.dividedBy(packSize);
+    if (packs.isInteger()) return `${trimQty(packs)} ${packs.equals(1) ? 'pack' : 'packs'}`;
+    return `${trimQty(baseQuantity)} units`;
+  }
+  return trimQty(baseQuantity);
+}
+
+/** Groups the FEFO slices of each cart line (line_no) for printing. */
+function groupReceiptLines(items: any[]) {
+  const groups: { key: string; productName: string; items: any[]; label: string }[] = [];
+  const byKey = new Map<string, (typeof groups)[number]>();
+  for (const item of items) {
+    const key = item.lineNo ? `line-${item.lineNo}` : `item-${item.id}`;
+    let group = byKey.get(key);
+    if (!group) {
+      group = { key, productName: item.productName, items: [], label: '' };
+      byKey.set(key, group);
+      groups.push(group);
+    }
+    group.items.push(item);
+  }
+  for (const g of groups) {
+    const base = g.items.reduce((sum: Decimal, i: any) => sum.plus(new Decimal(i.quantity)), new Decimal(0));
+    g.label = receiptQuantityLabel(g.items[0].sellMode, g.items[0].packSize, base);
+  }
+  return groups;
+}
+
+function wrapText(text: string, width: number): string[] {
+  const out: string[] = [];
+  for (const paragraph of text.split(/\r?\n/)) {
+    let line = '';
+    for (const word of paragraph.split(/\s+/).filter(Boolean)) {
+      if ((line + ' ' + word).trim().length > width) {
+        if (line) out.push(line);
+        line = word.substring(0, width);
+      } else {
+        line = (line + ' ' + word).trim();
+      }
+    }
+    if (line) out.push(line);
+  }
+  return out;
+}
+
+// ============================================================================
+// Checkout computation (shared by POST /sales and POST /sales/quote)
+// ============================================================================
+
+type CheckoutItemInput = z.infer<typeof checkoutItemSchema>;
+
+interface SliceAllocation {
+  /** Pre-generated sale_items.id: the bill-discount and VAT allocation follow this id order. */
+  id: string;
+  lineNo: number;
+  productId: string;
+  productName: string;
+  unit: string;
+  batchId: string;
+  batchNo: string;
+  expiryDate: string;
+  unitCostPrice: string;
+  /** Per base unit, 4 dp, informational (= grossAmount / quantity). */
+  unitSellingPrice: Decimal;
+  /** Price per entered unit: the pack price or the loose unit price. */
+  enteredUnitPrice: Decimal;
+  /** Exact gross of this slice (line gross rounded once, shared over the slices). */
+  grossAmount: Decimal;
+  /** Base units. */
+  quantity: Decimal;
+  enteredQuantity: Decimal;
+  sellMode: 'pack' | 'loose';
+  packSize: number;
+  isTaxable: boolean;
+  discountAmount: Decimal;
+  lineTotal: Decimal;
+  billDiscountShare: Decimal;
+  taxAmount: Decimal;
+}
+
+interface CheckoutComputation {
+  slices: SliceAllocation[];
+  hasRxItems: boolean;
+  grossSubtotal: Decimal;
+  totalItemDiscounts: Decimal;
+  lineTotalsSum: Decimal;
+  billDiscount: Decimal;
+  discountPercent: Decimal;
+  taxRate: Decimal;
+  taxInclusive: boolean;
+  taxAmount: Decimal;
+  grandTotal: Decimal;
+}
+
+type CheckoutResult = { ok: true; value: CheckoutComputation } | { ok: false; status: number; body: Record<string, unknown> };
+
+const fail = (status: number, body: Record<string, unknown>): CheckoutResult => ({ ok: false, status, body });
+
+/**
+ * Prices, FEFO allocation, discounts and VAT for a cart. With `lock` the products are locked
+ * FOR SHARE and the batches FOR UPDATE (checkout); without it nothing is locked (quote).
+ * Stock is allocated FEFO in base units: pack lines take quantity x pack_size base units.
+ */
+async function computeCheckout(
+  client: PoolClient,
+  input: { items: CheckoutItemInput[]; billDiscount: number; doctorName?: string | null; patientName?: string | null },
+  userRole: string,
+  lock: boolean
+): Promise<CheckoutResult> {
+  const { items, billDiscount, doctorName, patientName } = input;
+
+  const settingsRes = await client.query(
+    `SELECT key, value FROM settings WHERE key IN ('role_discount_limits', 'rx_settings', 'inventory_settings')`
+  );
+  const settingsMap = new Map<string, any>(settingsRes.rows.map((r) => [r.key, r.value]));
+  const roleLimits = settingsMap.get('role_discount_limits') || { cashier: 5.0, pharmacist: 15.0, owner: 100.0 };
+  const rxSettings = settingsMap.get('rx_settings') || { rx_requires_pharmacist: true };
+  const invSettings = settingsMap.get('inventory_settings') || { min_sellable_shelf_life_days: 0 };
+  const minShelfLife = Math.max(0, invSettings.min_sellable_shelf_life_days || 0);
+  const business = await loadBusinessSettings(client);
+
+  // Deterministic product order (UUID) for locking, to avoid cross-transaction deadlocks
+  const uniqueProductIds = Array.from(new Set(items.map((i) => i.productId))).sort();
+  const prodRes = await client.query(
+    `SELECT id, name, unit, pack_size, loose_price::text, is_taxable, is_rx_required, allow_fractional_qty, is_active
+     FROM products
+     WHERE id = ANY($1)
+     ${lock ? 'FOR SHARE' : ''}`,
+    [uniqueProductIds]
+  );
+  const productMap = new Map<string, any>(prodRes.rows.map((p) => [p.id, p]));
+
+  let hasRxItems = false;
+  for (const item of items) {
+    const prod = productMap.get(item.productId);
+    if (!prod) {
+      return fail(400, { error: 'PRODUCT_NOT_FOUND', message: `Product with ID '${item.productId}' does not exist.` });
+    }
+    if (!prod.is_active) {
+      return fail(400, { error: 'PRODUCT_INACTIVE', message: `Product '${prod.name}' is deactivated and cannot be sold.` });
+    }
+    const packSize = Number(prod.pack_size) || 1;
+    if (item.sellMode === 'loose' && packSize <= 1) {
+      return fail(400, {
+        error: 'LOOSE_NOT_AVAILABLE',
+        message: `Product '${prod.name}' has a pack size of 1 and cannot be sold loose.`
+      });
+    }
+    if (!prod.allow_fractional_qty && !Number.isInteger(item.quantity)) {
+      return fail(400, {
+        error: 'FRACTIONAL_QUANTITY_NOT_ALLOWED',
+        message: `Product '${prod.name}' does not allow fractional quantities. Integer quantity required.`
+      });
+    }
+    if (item.sellMode === 'pack' && packSize > 1 && !Number.isInteger(item.quantity)) {
+      // Only an explicit 'pack' line counts whole packs; legacy lines are in base units.
+      return fail(400, {
+        error: 'FRACTIONAL_PACK_NOT_ALLOWED',
+        message: `Sell whole packs of '${prod.name}', or switch the line to loose units.`
+      });
+    }
+    if (prod.is_rx_required) hasRxItems = true;
+  }
+
+  if (hasRxItems) {
+    if (!doctorName || doctorName.trim() === '' || !patientName || patientName.trim() === '') {
+      return fail(400, { error: 'RX_DETAILS_REQUIRED', message: 'Prescription items require valid doctorName and patientName.' });
+    }
+    const rxRequiresPharmacist = rxSettings.rx_requires_pharmacist !== false;
+    if (rxRequiresPharmacist && userRole === 'cashier') {
+      return fail(403, {
+        error: 'RX_DISPENSING_RESTRICTED',
+        message:
+          'Cashiers are not permitted to dispense prescription-only medications. Pharmacist or owner approval required.'
+      });
+    }
+  }
+
+  const slices: SliceAllocation[] = [];
+  let grossSubtotal = new Decimal(0);
+  let totalItemDiscounts = new Decimal(0);
+
+  for (const productId of uniqueProductIds) {
+    const prod = productMap.get(productId);
+    const packSize = Number(prod.pack_size) || 1;
+    const lines = items
+      .map((item, index) => ({ item, lineNo: index + 1 }))
+      .filter((l) => l.item.productId === productId);
+    const totalBaseQty = lines.reduce(
+      (sum, l) =>
+        sum.plus(toBaseQuantity(l.item.quantity, l.item.sellMode ?? 'pack', linePackSize(l.item.sellMode, packSize))),
+      new Decimal(0)
+    );
+
+    const batchRes = await client.query(
+      `SELECT id, batch_no, expiry_date::text, cost_price::text, mrp::text, pack_price::text, pack_size,
+              current_quantity::text
+       FROM batches
+       WHERE product_id = $1
+         AND is_active = true
+         AND current_quantity > 0
+         AND expiry_date >= CURRENT_DATE + make_interval(days => $2::int)
+       ORDER BY expiry_date ASC, id ASC
+       ${lock ? 'FOR UPDATE' : ''}`,
+      [productId, minShelfLife]
+    );
+    const available = batchRes.rows.reduce((sum, b) => sum.plus(new Decimal(b.current_quantity)), new Decimal(0));
+    if (available.lt(totalBaseQty)) {
+      return fail(400, {
+        error: 'INSUFFICIENT_STOCK',
+        message: `Insufficient sellable stock for '${prod.name}'. Requested ${totalBaseQty.toFixed(2)}, but only ${available.toFixed(2)} available across active non-expired batches.`,
+        productId,
+        productName: prod.name,
+        requestedQuantity: totalBaseQty.toNumber(),
+        availableQuantity: available.toNumber()
+      });
+    }
+
+    // Remaining stock per batch, shared by all lines of this product (FEFO, base units)
+    const remaining = batchRes.rows.map((b) => ({ batch: b, left: new Decimal(b.current_quantity) }));
+
+    for (const { item, lineNo } of lines) {
+      const mode: 'pack' | 'loose' = item.sellMode ?? 'pack';
+      const lps = linePackSize(item.sellMode, packSize);
+      const lineBaseQty = toBaseQuantity(item.quantity, mode, lps);
+      const lineDiscount = new Decimal(item.discountAmount);
+      let toAllocate = lineBaseQty;
+      let lineGross = new Decimal(0);
+
+      // 1. FEFO slices of this line, each priced per ENTERED unit from its batch. A pack is priced
+      //    from batches.pack_price (the price entered for the pack), never from the 2-dp MRP per unit.
+      const pieces: { slot: (typeof remaining)[number]; sliceQty: Decimal; unitPrice: Decimal; exact: Decimal }[] = [];
+      for (const slot of remaining) {
+        if (toAllocate.lte(0)) break;
+        if (slot.left.lte(0)) continue;
+        const sliceQty = Decimal.min(toAllocate, slot.left);
+        const unitPrice = enteredUnitPrice({
+          sellMode: mode,
+          batch: { mrp: slot.batch.mrp, packPrice: slot.batch.pack_price, packSize: slot.batch.pack_size },
+          packSize: lps,
+          step: business.looseStep,
+          looseOverride: prod.loose_price
+        });
+        pieces.push({ slot, sliceQty, unitPrice, exact: exactSliceAmount(sliceQty, mode, unitPrice, lps) });
+        slot.left = slot.left.minus(sliceQty);
+        toAllocate = toAllocate.minus(sliceQty);
+      }
+
+      // 2. The line's gross is rounded ONCE (2 packs of 25.00 = 50.00, 3 loose at 2.50 = 7.50), then
+      //    shared over the slices: each slice rounded, the last slice takes the remainder.
+      const exactLineGross = pieces.reduce((sum, p) => sum.plus(p.exact), new Decimal(0));
+      const roundedLineGross = exactLineGross.toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      let grossAssigned = new Decimal(0);
+
+      for (let pi = 0; pi < pieces.length; pi++) {
+        const { slot, sliceQty, unitPrice } = pieces[pi];
+        const isLastPiece = pi === pieces.length - 1;
+        const sliceGross = isLastPiece
+          ? roundedLineGross.minus(grossAssigned)
+          : pieces[pi].exact.toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        grossAssigned = grossAssigned.plus(sliceGross);
+        // Proportional line discount per FEFO slice (same rule as before 8c)
+        const sliceDiscount = lineBaseQty.gt(0)
+          ? lineDiscount.times(sliceQty.dividedBy(lineBaseQty)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+          : new Decimal(0);
+        const sliceTotal = sliceGross.minus(sliceDiscount).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        if (sliceGross.lt(0)) {
+          return fail(400, { error: 'INVALID_ITEM', message: `Could not price '${prod.name}'.` });
+        }
+        if (sliceTotal.lt(0)) {
+          return fail(400, {
+            error: 'ITEM_DISCOUNT_EXCEEDS_LINE',
+            message: `Discount on '${prod.name}' is larger than the line amount.`
+          });
+        }
+
+        slices.push({
+          id: crypto.randomUUID(),
+          lineNo,
+          productId,
+          productName: prod.name,
+          unit: prod.unit,
+          batchId: slot.batch.id,
+          batchNo: slot.batch.batch_no,
+          expiryDate: slot.batch.expiry_date,
+          unitCostPrice: slot.batch.cost_price,
+          // Informational price per base unit (4 dp); the exact amounts are gross/enteredUnitPrice.
+          unitSellingPrice: sliceGross.dividedBy(sliceQty).toDecimalPlaces(4, Decimal.ROUND_HALF_UP),
+          enteredUnitPrice: unitPrice,
+          grossAmount: sliceGross,
+          quantity: sliceQty,
+          enteredQuantity: mode === 'pack' ? sliceQty.dividedBy(lps).toDecimalPlaces(4, Decimal.ROUND_HALF_UP) : sliceQty,
+          sellMode: mode,
+          packSize: lps,
+          isTaxable: prod.is_taxable !== false,
+          discountAmount: sliceDiscount,
+          lineTotal: sliceTotal,
+          billDiscountShare: new Decimal(0),
+          taxAmount: new Decimal(0)
+        });
+
+        lineGross = lineGross.plus(sliceGross);
+        totalItemDiscounts = totalItemDiscounts.plus(sliceDiscount);
+      }
+      grossSubtotal = grossSubtotal.plus(lineGross);
+    }
+  }
+
+  const billDiscountDec = new Decimal(billDiscount);
+  const totalDiscount = totalItemDiscounts.plus(billDiscountDec).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  const discountPercent = grossSubtotal.gt(0)
+    ? totalDiscount.times(100).dividedBy(grossSubtotal).toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+    : new Decimal(0);
+  const allowedRoleLimit = new Decimal(typeof roleLimits[userRole] === 'number' ? roleLimits[userRole] : 0.0);
+  if (discountPercent.gt(allowedRoleLimit)) {
+    return fail(403, {
+      error: 'DISCOUNT_LIMIT_EXCEEDED',
+      message: `Combined discount of ${discountPercent.toFixed(2)}% exceeds the maximum allowed limit of ${allowedRoleLimit.toFixed(2)}% for role '${userRole}'. Owner override required.`,
+      requestedDiscountPercent: discountPercent.toNumber(),
+      allowedLimit: allowedRoleLimit.toNumber()
+    });
+  }
+
+  const lineTotalsSum = slices.reduce((sum, s) => sum.plus(s.lineTotal), new Decimal(0)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  if (billDiscountDec.gt(lineTotalsSum)) {
+    return fail(400, {
+      error: 'BILL_DISCOUNT_EXCEEDS_SUBTOTAL',
+      message: `Bill discount (Rs. ${billDiscountDec.toFixed(2)}) cannot exceed the bill subtotal (Rs. ${lineTotalsSum.toFixed(2)}).`
+    });
+  }
+
+  // VAT per line on (line_total - bill-discount share), same allocation rule as returns and reports
+  const shares = allocateBillDiscount(slices, lineTotalsSum, billDiscountDec);
+  let taxAmount = new Decimal(0);
+  for (const s of slices) {
+    s.billDiscountShare = shares.get(s.id) ?? new Decimal(0);
+    s.taxAmount = lineTax(s.lineTotal.minus(s.billDiscountShare), business.taxRate, business.pricesIncludeTax, s.isTaxable);
+    taxAmount = taxAmount.plus(s.taxAmount);
+  }
+  const grandTotal = lineTotalsSum
+    .minus(billDiscountDec)
+    .plus(business.pricesIncludeTax ? 0 : taxAmount)
+    .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+
+  return {
+    ok: true,
+    value: {
+      slices,
+      hasRxItems,
+      grossSubtotal,
+      totalItemDiscounts,
+      lineTotalsSum,
+      billDiscount: billDiscountDec,
+      discountPercent,
+      taxRate: business.taxRate,
+      taxInclusive: business.pricesIncludeTax,
+      taxAmount,
+      grandTotal
+    }
+  };
+}
+
+// ============================================================================
+// POST /api/v1/sales/quote: authoritative totals for the cart (no writes, no locks)
+// ============================================================================
+
+const quoteSchema = z.object({
+  items: z.array(checkoutItemSchema).min(1, 'Sale must contain at least one item'),
+  billDiscount: z.number().min(0, 'Bill discount cannot be negative').default(0),
+  doctorName: z.string().max(100).optional().nullable(),
+  patientName: z.string().max(100).optional().nullable()
+});
+
+saleRouter.post('/quote', async (req: AuthenticatedRequest, res: Response) => {
+  const parsed = quoteSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'VALIDATION_ERROR', details: parsed.error.format() });
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN READ ONLY');
+    const result = await computeCheckout(client, parsed.data, req.user!.role, false);
+    await client.query('ROLLBACK');
+    if (!result.ok) return res.status(result.status).json(result.body);
+    const q = result.value;
+    const lines = new Map<number, any>();
+    for (const s of q.slices) {
+      const line = lines.get(s.lineNo) ?? {
+        lineNo: s.lineNo,
+        productId: s.productId,
+        sellMode: s.sellMode,
+        packSize: s.packSize,
+        quantity: parsed.data.items[s.lineNo - 1].quantity,
+        baseQuantity: new Decimal(0),
+        lineTotal: new Decimal(0),
+        taxAmount: new Decimal(0)
+      };
+      line.baseQuantity = line.baseQuantity.plus(s.quantity);
+      line.lineTotal = line.lineTotal.plus(s.lineTotal);
+      line.taxAmount = line.taxAmount.plus(s.taxAmount);
+      lines.set(s.lineNo, line);
+    }
+    return res.json({
+      quote: {
+        grossSubtotal: q.grossSubtotal.toFixed(2),
+        itemDiscounts: q.totalItemDiscounts.toFixed(2),
+        subtotal: q.lineTotalsSum.toFixed(2),
+        billDiscount: q.billDiscount.toFixed(2),
+        discountPercent: q.discountPercent.toFixed(2),
+        taxRate: q.taxRate.toFixed(2),
+        taxInclusive: q.taxInclusive,
+        taxAmount: q.taxAmount.toFixed(2),
+        totalAmount: q.grandTotal.toFixed(2),
+        lines: [...lines.values()]
+          .sort((a, b) => a.lineNo - b.lineNo)
+          .map((l) => ({
+            ...l,
+            baseQuantity: l.baseQuantity.toFixed(2),
+            lineTotal: l.lineTotal.toFixed(2),
+            taxAmount: l.taxAmount.toFixed(2)
+          }))
+      }
+    });
+  } catch (error: any) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    console.error('Sale quote error:', error);
+    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to price the cart' });
+  } finally {
+    client.release();
+  }
+});
 
 // ============================================================================
 // POST /api/v1/sales: Sales Checkout Engine
@@ -375,222 +878,22 @@ saleRouter.post('/', async (req: AuthenticatedRequest, res: Response) => {
         });
       }
 
-      // Load settings
-      const settingsRes = await client.query(
-        `SELECT key, value FROM settings WHERE key IN ('tax_rate', 'role_discount_limits', 'rx_settings', 'inventory_settings')`
-      );
-      const settingsMap = new Map<string, any>();
-      for (const row of settingsRes.rows) {
-        settingsMap.set(row.key, row.value);
-      }
-
-      const taxSettings = settingsMap.get('tax_rate') || { rate: 0.00 };
-      const roleLimits = settingsMap.get('role_discount_limits') || { cashier: 5.00, pharmacist: 15.00, owner: 100.00 };
-      const rxSettings = settingsMap.get('rx_settings') || { rx_requires_pharmacist: true };
-      const invSettings = settingsMap.get('inventory_settings') || { min_sellable_shelf_life_days: 0 };
-
-      const minShelfLife = Math.max(0, invSettings.min_sellable_shelf_life_days || 0);
-
-      // Deterministic product sorting by UUID to eliminate cross-transaction deadlocks
-      const uniqueProductIds = Array.from(new Set(items.map((i) => i.productId))).sort();
-
-      // Lock products with FOR SHARE
-      const prodRes = await client.query(
-        `SELECT id, name, is_rx_required, allow_fractional_qty, is_active
-         FROM products
-         WHERE id = ANY($1)
-         FOR SHARE`,
-        [uniqueProductIds]
-      );
-
-      const productMap = new Map<string, any>();
-      for (const p of prodRes.rows) {
-        productMap.set(p.id, p);
-      }
-
-      let hasRxItems = false;
-
-      // Validate products exist, are active, and enforce fractional quantity rule
-      for (const item of items) {
-        const prod = productMap.get(item.productId);
-        if (!prod) {
-          await client.query('ROLLBACK');
-          return res.status(400).json({
-            error: 'PRODUCT_NOT_FOUND',
-            message: `Product with ID '${item.productId}' does not exist.`
-          });
-        }
-
-        if (!prod.is_active) {
-          await client.query('ROLLBACK');
-          return res.status(400).json({
-            error: 'PRODUCT_INACTIVE',
-            message: `Product '${prod.name}' is deactivated and cannot be sold.`
-          });
-        }
-
-        if (!prod.allow_fractional_qty && !Number.isInteger(item.quantity)) {
-          await client.query('ROLLBACK');
-          return res.status(400).json({
-            error: 'FRACTIONAL_QUANTITY_NOT_ALLOWED',
-            message: `Product '${prod.name}' does not allow fractional quantities. Integer quantity required.`
-          });
-        }
-
-        if (prod.is_rx_required) {
-          hasRxItems = true;
-        }
-      }
-
-      // Rx security validation
-      if (hasRxItems) {
-        if (!doctorName || doctorName.trim() === '' || !patientName || patientName.trim() === '') {
-          await client.query('ROLLBACK');
-          return res.status(400).json({
-            error: 'RX_DETAILS_REQUIRED',
-            message: 'Prescription items require valid doctorName and patientName.'
-          });
-        }
-
-        // rx_requires_pharmacist toggle enforcement
-        const rxRequiresPharmacist = rxSettings.rx_requires_pharmacist !== false;
-        if (rxRequiresPharmacist && userRole === 'cashier') {
-          await client.query('ROLLBACK');
-          return res.status(403).json({
-            error: 'RX_DISPENSING_RESTRICTED',
-            message: 'Cashiers are not permitted to dispense prescription-only medications. Pharmacist or owner approval required.'
-          });
-        }
-      }
-
-      // FEFO Allocation per product using Decimal
-      interface SliceAllocation {
-        productId: string;
-        productName: string;
-        batchId: string;
-        batchNo: string;
-        expiryDate: string;
-        unitCostPrice: string;
-        unitSellingPrice: string;
-        quantity: Decimal;
-        discountAmount: Decimal;
-        lineTotal: Decimal;
-      }
-
-      const allocatedSlices: SliceAllocation[] = [];
-      let calculatedGrossSubtotal = new Decimal(0);
-      let totalItemDiscounts = new Decimal(0);
-
-      for (const productId of uniqueProductIds) {
-        const prod = productMap.get(productId);
-        const productItems = items.filter((i) => i.productId === productId);
-        const totalRequestedQty = productItems.reduce(
-          (sum, i) => sum.plus(new Decimal(i.quantity)),
-          new Decimal(0)
-        );
-        const totalRequestedItemDiscount = productItems.reduce(
-          (sum, i) => sum.plus(new Decimal(i.discountAmount)),
-          new Decimal(0)
-        );
-
-        // Lock batches FOR UPDATE in FEFO order (expiry_date ASC, id ASC)
-        // Uses make_interval(days => $2::int)
-        const batchRes = await client.query(
-          `SELECT id, batch_no, expiry_date::text, cost_price::text, mrp::text, current_quantity::text
-           FROM batches
-           WHERE product_id = $1 
-             AND is_active = true 
-             AND current_quantity > 0
-             AND expiry_date >= CURRENT_DATE + make_interval(days => $2::int)
-           ORDER BY expiry_date ASC, id ASC
-           FOR UPDATE`,
-          [productId, minShelfLife]
-        );
-
-        let availableQty = new Decimal(0);
-        for (const b of batchRes.rows) {
-          availableQty = availableQty.plus(new Decimal(b.current_quantity));
-        }
-
-        if (availableQty.lt(totalRequestedQty)) {
-          await client.query('ROLLBACK');
-          return res.status(400).json({
-            error: 'INSUFFICIENT_STOCK',
-            message: `Insufficient sellable stock for '${prod.name}'. Requested ${totalRequestedQty.toFixed(2)}, but only ${availableQty.toFixed(2)} available across active non-expired batches.`,
-            productId,
-            productName: prod.name,
-            requestedQuantity: totalRequestedQty.toNumber(),
-            availableQuantity: availableQty.toNumber()
-          });
-        }
-
-        // Allocate FEFO
-        let remainingToAllocate = new Decimal(totalRequestedQty);
-        for (const batch of batchRes.rows) {
-          if (remainingToAllocate.lte(0)) break;
-
-          const batchStock = new Decimal(batch.current_quantity);
-          const sliceQty = Decimal.min(remainingToAllocate, batchStock);
-          const unitSellingPrice = new Decimal(batch.mrp);
-          const unitCostPrice = new Decimal(batch.cost_price);
-
-          // Proportional item discount allocation
-          const sliceDiscount = totalRequestedQty.gt(0)
-            ? totalRequestedItemDiscount.times(sliceQty.dividedBy(totalRequestedQty)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
-            : new Decimal(0);
-
-          const sliceGross = sliceQty.times(unitSellingPrice).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-          const sliceTotal = sliceGross.minus(sliceDiscount).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-
-          allocatedSlices.push({
-            productId,
-            productName: prod.name,
-            batchId: batch.id,
-            batchNo: batch.batch_no,
-            expiryDate: batch.expiry_date,
-            unitCostPrice: batch.cost_price,
-            unitSellingPrice: batch.mrp,
-            quantity: sliceQty,
-            discountAmount: sliceDiscount,
-            lineTotal: sliceTotal
-          });
-
-          calculatedGrossSubtotal = calculatedGrossSubtotal.plus(sliceGross);
-          totalItemDiscounts = totalItemDiscounts.plus(sliceDiscount);
-          remainingToAllocate = remainingToAllocate.minus(sliceQty);
-        }
-      }
-
-      // Combined Discount Limit Check (Item discounts + Bill discount)
-      const billDiscountDec = new Decimal(billDiscount);
-      const totalDiscount = totalItemDiscounts.plus(billDiscountDec).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-
-      const discountPercent = calculatedGrossSubtotal.gt(0)
-        ? totalDiscount.times(100).dividedBy(calculatedGrossSubtotal).toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
-        : new Decimal(0);
-
-      const allowedRoleLimit = new Decimal(typeof roleLimits[userRole] === 'number' ? roleLimits[userRole] : 0.00);
-      if (discountPercent.gt(allowedRoleLimit)) {
+      const computed = await computeCheckout(client, { items, billDiscount, doctorName, patientName }, userRole, true);
+      if (!computed.ok) {
         await client.query('ROLLBACK');
-        return res.status(403).json({
-          error: 'DISCOUNT_LIMIT_EXCEEDED',
-          message: `Combined discount of ${discountPercent.toFixed(2)}% exceeds the maximum allowed limit of ${allowedRoleLimit.toFixed(2)}% for role '${userRole}'. Owner override required.`,
-          requestedDiscountPercent: discountPercent.toNumber(),
-          allowedLimit: allowedRoleLimit.toNumber()
-        });
+        return res.status(computed.status).json(computed.body);
       }
-
-      // Line totals sum (net of item discounts, matches sales.subtotal in DB)
-      const lineTotalsSum = allocatedSlices.reduce(
-        (sum, s) => sum.plus(s.lineTotal),
-        new Decimal(0)
-      ).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-
-      // Tax calculations
-      const taxRateDec = new Decimal(typeof taxSettings.rate === 'number' ? taxSettings.rate : 0.00);
-      const taxableBase = Decimal.max(0, lineTotalsSum.minus(billDiscountDec));
-      const taxAmount = taxableBase.times(taxRateDec.dividedBy(100)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-      const grandTotal = lineTotalsSum.minus(billDiscountDec).plus(taxAmount).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      const {
+        slices: allocatedSlices,
+        hasRxItems,
+        lineTotalsSum,
+        billDiscount: billDiscountDec,
+        discountPercent,
+        taxRate: saleTaxRate,
+        taxInclusive,
+        taxAmount,
+        grandTotal
+      } = computed.value;
 
       // Payment and change reconciliation using Decimal
       const totalPaidApplied = payments.reduce(
@@ -720,10 +1023,10 @@ saleRouter.post('/', async (req: AuthenticatedRequest, res: Response) => {
            subtotal, discount_amount, discount_percent, tax_amount,
            total_amount, paid_amount, tendered_amount, change_amount,
            balance_due, payment_status, status, doctor_name, patient_name,
-           notes, cashier_id
+           notes, cashier_id, tax_rate, tax_inclusive
          ) VALUES (
            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-           $15, 'completed', $16, $17, $18, $19
+           $15, 'completed', $16, $17, $18, $19, $20, $21
          ) RETURNING *`,
         [
           idempotencyKey,
@@ -744,7 +1047,9 @@ saleRouter.post('/', async (req: AuthenticatedRequest, res: Response) => {
           doctorName || null,
           patientName || null,
           notes || null,
-          userId
+          userId,
+          saleTaxRate.toFixed(2),
+          taxInclusive
         ]
       );
       const sale = saleRes.rows[0];
@@ -764,26 +1069,38 @@ saleRouter.post('/', async (req: AuthenticatedRequest, res: Response) => {
       for (const slice of allocatedSlices) {
         const itemRes = await client.query(
           `INSERT INTO sale_items (
-             sale_id, product_id, batch_id, quantity,
-             unit_cost_price, unit_selling_price, discount_amount, line_total
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             id, sale_id, product_id, batch_id, quantity,
+             unit_cost_price, unit_selling_price, discount_amount, line_total,
+             sell_mode, pack_size_snapshot, entered_quantity, line_no, tax_amount, is_taxable,
+             gross_amount, entered_unit_price
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
            RETURNING *`,
           [
+            slice.id,
             sale.id,
             slice.productId,
             slice.batchId,
             slice.quantity.toFixed(2),
             slice.unitCostPrice,
-            slice.unitSellingPrice,
+            slice.unitSellingPrice.toFixed(4),
             slice.discountAmount.toFixed(2),
-            slice.lineTotal.toFixed(2)
+            slice.lineTotal.toFixed(2),
+            slice.sellMode,
+            slice.packSize,
+            slice.enteredQuantity.toFixed(4),
+            slice.lineNo,
+            slice.taxAmount.toFixed(2),
+            slice.isTaxable,
+            slice.grossAmount.toFixed(2),
+            slice.enteredUnitPrice.toFixed(2)
           ]
         );
         createdItems.push({
           ...itemRes.rows[0],
           product_name: slice.productName,
           batch_no: slice.batchNo,
-          expiry_date: slice.expiryDate
+          expiry_date: slice.expiryDate,
+          unit: slice.unit
         });
       }
 
@@ -1126,6 +1443,8 @@ saleRouter.get('/:id/receipt', async (req: AuthenticatedRequest, res: Response) 
     }
 
     const lines: string[] = [];
+    const business = await loadBusinessSettings(pool);
+    const shop = business.shop;
 
     lines.push(doubleDivider);
     if (isDuplicate) {
@@ -1133,11 +1452,12 @@ saleRouter.get('/:id/receipt', async (req: AuthenticatedRequest, res: Response) 
       lines.push(doubleDivider);
     }
 
-    lines.push(padCenter('CITY HEALTH PHARMACY'));
-    lines.push(padCenter('No. 124, Galle Road, Colombo 03'));
-    lines.push(padCenter('Tel: +94 11 257 8900 / +94 77 123 4567'));
-    lines.push(padCenter('Reg/VAT: 104582910-7000'));
-    lines.push(doubleDivider);
+    // Header from settings (shop_details); blank fields are not printed
+    if (shop.name) lines.push(padCenter(shop.name.toUpperCase().substring(0, 42)));
+    if (shop.address) lines.push(padCenter(shop.address.substring(0, 42)));
+    if (shop.phone) lines.push(padCenter(`Tel: ${shop.phone}`.substring(0, 42)));
+    if (shop.vatRegistrationNo) lines.push(padCenter(`VAT Reg No: ${shop.vatRegistrationNo}`.substring(0, 42)));
+    if (shop.name || shop.address || shop.phone || shop.vatRegistrationNo) lines.push(doubleDivider);
 
     lines.push(row2('Bill No:', saleDto.billNo));
     lines.push(row2('Date:', getColomboTimestamp(new Date(saleDto.createdAt))));
@@ -1153,22 +1473,27 @@ saleRouter.get('/:id/receipt', async (req: AuthenticatedRequest, res: Response) 
     lines.push('Item Description          Qty   Price     Total');
     lines.push(lineDivider);
 
-    for (const item of saleDto.items) {
-      lines.push(item.productName.substring(0, 42));
-      const batchPart = `(B:${item.batchNo})`;
-      const qtyStr = new Decimal(item.quantity).toFixed(2);
-      const priceStr = new Decimal(item.unitSellingPrice).toFixed(2);
-      const totalStr = new Decimal(item.lineTotal).toFixed(2);
-      lines.push(`  ${batchPart.padEnd(16)} ${qtyStr.padStart(5)} ${priceStr.padStart(8)} ${totalStr.padStart(9)}`);
+    // One heading per cart line ("x 3 loose" / "x 1 pack"), then its FEFO batch slices
+    for (const group of groupReceiptLines(saleDto.items)) {
+      lines.push(`${group.productName} x ${group.label}`.substring(0, 42));
+      for (const item of group.items) {
+        const batchPart = `(B:${item.batchNo})`;
+        // Quantity and price in the entered unit: packs at the pack price, or loose units.
+        const qtyStr = new Decimal(item.enteredQuantity ?? item.quantity).toDecimalPlaces(2).toString();
+        const priceStr = new Decimal(item.enteredUnitPrice ?? item.unitSellingPrice).toFixed(2);
+        const totalStr = new Decimal(item.lineTotal).toFixed(2);
+        lines.push(`  ${batchPart.padEnd(16)} ${qtyStr.padStart(5)} ${priceStr.padStart(8)} ${totalStr.padStart(9)}`);
+      }
     }
 
     lines.push(lineDivider);
-    lines.push(row2('Gross Subtotal:', `Rs. ${new Decimal(saleDto.subtotal).toFixed(2)}`));
+    lines.push(row2('Subtotal:', `Rs. ${new Decimal(saleDto.subtotal).toFixed(2)}`));
     if (saleDto.discountAmount > 0) {
       lines.push(row2(`Discount (${new Decimal(saleDto.discountPercent).toFixed(1)}%):`, `-Rs. ${new Decimal(saleDto.discountAmount).toFixed(2)}`));
     }
-    if (saleDto.taxAmount > 0) {
-      lines.push(row2('VAT / Tax:', `Rs. ${new Decimal(saleDto.taxAmount).toFixed(2)}`));
+    if (saleDto.taxAmount > 0 || new Decimal(saleDto.taxRate || 0).gt(0)) {
+      const vatLabel = `VAT ${new Decimal(saleDto.taxRate || 0).toFixed(2)}%${saleDto.taxInclusive ? ' (incl.)' : ''}:`;
+      lines.push(row2(vatLabel, `Rs. ${new Decimal(saleDto.taxAmount).toFixed(2)}`));
     }
     lines.push(doubleDivider);
     lines.push(row2('TOTAL AMOUNT:', `Rs. ${new Decimal(saleDto.totalAmount).toFixed(2)}`));
@@ -1185,10 +1510,10 @@ saleRouter.get('/:id/receipt', async (req: AuthenticatedRequest, res: Response) 
       lines.push(row2('BALANCE DUE (CREDIT):', `Rs. ${new Decimal(saleDto.balanceDue).toFixed(2)}`));
     }
 
-    lines.push(doubleDivider);
-    lines.push(padCenter('Thank you for choosing City Health!'));
-    lines.push(padCenter('Medicines are non-returnable once taken.'));
-    lines.push(padCenter('For queries: info@cityhealthpharmacy.lk'));
+    if (business.receiptFooter) {
+      lines.push(doubleDivider);
+      for (const chunk of wrapText(business.receiptFooter, 42)) lines.push(padCenter(chunk));
+    }
     lines.push(doubleDivider);
 
     const receiptText = lines.join('\n');
@@ -1200,11 +1525,13 @@ saleRouter.get('/:id/receipt', async (req: AuthenticatedRequest, res: Response) 
       receiptText,
       receiptData: {
         header: {
-          pharmacyName: 'CITY HEALTH PHARMACY',
-          address: 'No. 124, Galle Road, Colombo 03',
-          phone: '+94 11 257 8900',
-          vatReg: '104582910-7000'
+          pharmacyName: shop.name || null,
+          address: shop.address || null,
+          phone: shop.phone || null,
+          vatReg: shop.vatRegistrationNo || null
         },
+        footer: business.receiptFooter || null,
+        lineGroups: groupReceiptLines(saleDto.items).map((g) => ({ productName: g.productName, label: g.label })),
         sale: saleDto,
         printedAt: getColomboTimestamp()
       }
@@ -1412,8 +1739,22 @@ const createReturnSchema = z.object({
   refundMethod: z.enum(['cash', 'card', 'credit']),
   reason: z.string().min(1, 'Reason for return is required'),
   items: z.array(returnItemInputSchema).min(1, 'At least one item must be returned'),
+  /** Why a return after the window is accepted (required for late returns). */
+  lateReturnReason: z.string().optional().nullable(),
+  /** Pre-8c name of lateReturnReason, still accepted. */
   ownerOverrideReason: z.string().optional().nullable()
 });
+
+/** Whole Colombo calendar days from the bill's business date to `today` (YYYY-MM-DD). */
+export function daysSinceBill(saleCreatedAt: Date | string, todayColombo: string): number {
+  const saleDate = getColomboDateFormatted(new Date(saleCreatedAt));
+  return Math.round((Date.parse(`${todayColombo}T00:00:00Z`) - Date.parse(`${saleDate}T00:00:00Z`)) / 86_400_000);
+}
+
+/** Inside the window when (return business date - sale business date) <= window days; day 7 of 7 is inside. */
+export function isInsideReturnWindow(days: number, windowDays: number): boolean {
+  return days <= windowDays;
+}
 
 export function computeReturnPayloadHash(payload: any): string {
   const canonical = {
@@ -1443,6 +1784,9 @@ function formatReturnDto(salesReturn: any, items: any[], userRole: string) {
     refundPaymentType: salesReturn.refund_payment_type,
     reason: salesReturn.reason,
     ownerOverrideReason: salesReturn.owner_override_reason || null,
+    lateReturnReason: salesReturn.is_late_return ? salesReturn.owner_override_reason || null : null,
+    isLateReturn: salesReturn.is_late_return === true,
+    daysSinceSale: salesReturn.days_since_sale ?? null,
     processedBy: salesReturn.processed_by,
     businessDate: typeof salesReturn.business_date === 'string' ? salesReturn.business_date : salesReturn.business_date?.toISOString?.()?.split('T')[0],
     createdAt: salesReturn.created_at,
@@ -1457,8 +1801,10 @@ function formatReturnDto(salesReturn: any, items: any[], userRole: string) {
         quantity: new Decimal(it.quantity).toFixed(2),
         refundUnitPrice: new Decimal(it.refund_unit_price).toFixed(2),
         lineTotal: new Decimal(it.line_total).toFixed(2),
+        taxAmount: new Decimal(it.tax_amount || 0).toFixed(2),
         isDamaged: it.is_damaged,
-        isRestocked: it.is_restocked
+        isRestocked: it.is_restocked,
+        disposition: it.disposition || (it.is_restocked ? 'restocked' : 'damaged')
       };
       if (!isCashier && it.unit_cost_price !== undefined) {
         base.unitCostPrice = new Decimal(it.unit_cost_price).toFixed(4);
@@ -1592,7 +1938,8 @@ saleRouter.post('/:id/returns', async (req: AuthenticatedRequest, res: Response)
       `SELECT value FROM settings WHERE key = 'sales_settings'`
     );
     const salesSettings = settingsRes.rows[0]?.value || {};
-    const maxWindowDays = Number(salesSettings.return_window_days ?? 7);
+    const business = await loadBusinessSettings(client);
+    const maxWindowDays = business.returnWindowDays;
     const cashierCanReturn = Boolean(salesSettings.cashier_can_return ?? false);
     const cashierReturnMaxAmount = new Decimal(salesSettings.cashier_return_max_amount ?? 0);
 
@@ -1604,56 +1951,51 @@ saleRouter.post('/:id/returns', async (req: AuthenticatedRequest, res: Response)
       });
     }
 
-    const saleColomboDate = getColomboDateFormatted(new Date(sale.created_at));
-    const saleDateObj = new Date(saleColomboDate);
-    const todayDateObj = new Date(todayColombo);
-    const diffMs = todayDateObj.getTime() - saleDateObj.getTime();
-    const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
-
-    let isOwnerWindowOverride = false;
-    let ownerOverrideReason: string | null = null;
-    if (diffDays > maxWindowDays) {
-      if (userRole !== 'owner') {
+    // Step 8c: inside the window => restock as before. Outside (late) => full refund, but the item
+    // is held for the supplier, never restocked; only a pharmacist or owner may accept it, with a reason.
+    const diffDays = daysSinceBill(sale.created_at, todayColombo);
+    const isLateReturn = !isInsideReturnWindow(diffDays, maxWindowDays);
+    let lateReturnReason: string | null = null;
+    if (isLateReturn) {
+      if (userRole === 'cashier') {
         await client.query('ROLLBACK');
         return res.status(403).json({
-          error: 'RETURN_WINDOW_EXPIRED',
-          message: `The standard return window of ${maxWindowDays} days has elapsed (sale was ${diffDays} days ago). Owner authorization required.`
+          error: 'LATE_RETURN_REQUIRES_PHARMACIST',
+          message: `This bill is ${diffDays} days old (return window ${maxWindowDays} days). Only a pharmacist or owner can accept a late return.`,
+          daysSinceSale: diffDays,
+          windowDays: maxWindowDays
         });
       }
-      if (!payload.ownerOverrideReason || !payload.ownerOverrideReason.trim()) {
+      const reason = (payload.lateReturnReason ?? payload.ownerOverrideReason ?? '').trim();
+      if (!reason) {
         await client.query('ROLLBACK');
         return res.status(400).json({
-          error: 'OWNER_OVERRIDE_REASON_REQUIRED',
-          message: 'ownerOverrideReason is required when overriding the return window.'
+          error: 'LATE_RETURN_REASON_REQUIRED',
+          message: `This bill is ${diffDays} days old (return window ${maxWindowDays} days). Give the reason the late return is accepted.`,
+          daysSinceSale: diffDays,
+          windowDays: maxWindowDays
         });
       }
-      isOwnerWindowOverride = true;
-      ownerOverrideReason = payload.ownerOverrideReason.trim();
+      lateReturnReason = reason;
     }
 
-    // 3b. Compute exact bill discount share per sale_item (remainder on last line so sum(lineNetTotal) == sale.total_amount)
+    // 3b. Bill-discount share per sale_item (id order, remainder on the last line) and the VAT of each line
     const allSaleItemsRes = await client.query(
-      `SELECT id, line_total FROM sale_items WHERE sale_id = $1 ORDER BY id ASC`,
+      `SELECT id, line_total, tax_amount FROM sale_items WHERE sale_id = $1 ORDER BY id ASC`,
       [saleId]
     );
-    const saleSubtotal = new Decimal(sale.subtotal);
-    const saleBillDiscount = new Decimal(sale.discount_amount || 0);
-    const lineNetTotalMap = new Map<string, Decimal>();
-    let allocatedDiscSum = new Decimal(0);
-
-    for (let idx = 0; idx < allSaleItemsRes.rows.length; idx++) {
-      const row = allSaleItemsRes.rows[idx];
-      const lt = new Decimal(row.line_total);
-      let lineBillDiscShare = new Decimal(0);
-      if (saleSubtotal.gt(0) && saleBillDiscount.gt(0)) {
-        if (idx === allSaleItemsRes.rows.length - 1) {
-          lineBillDiscShare = saleBillDiscount.minus(allocatedDiscSum);
-        } else {
-          lineBillDiscShare = lt.dividedBy(saleSubtotal).times(saleBillDiscount).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-          allocatedDiscSum = allocatedDiscSum.plus(lineBillDiscShare);
-        }
-      }
-      lineNetTotalMap.set(row.id, lt.minus(lineBillDiscShare));
+    const shares = allocateBillDiscount(
+      allSaleItemsRes.rows.map((r) => ({ id: r.id, lineTotal: r.line_total })),
+      sale.subtotal,
+      sale.discount_amount || 0
+    );
+    const taxInclusive = sale.tax_inclusive === true;
+    /** What the customer paid for each line, excluding VAT, and the VAT of the line. */
+    const lineValueMap = new Map<string, { excl: Decimal; tax: Decimal }>();
+    for (const row of allSaleItemsRes.rows) {
+      const net = new Decimal(row.line_total).minus(shares.get(row.id) ?? 0);
+      const tax = new Decimal(row.tax_amount || 0);
+      lineValueMap.set(row.id, { excl: taxInclusive ? net.minus(tax) : net, tax });
     }
 
     // 4. Validate items, check Rx permissions, check over-return limits, and compute refund amounts
@@ -1694,7 +2036,8 @@ saleRouter.post('/:id/returns', async (req: AuthenticatedRequest, res: Response)
       // Check cumulative returns (DB + in-request running qty) against originally sold
       const prevReturnRes = await client.query(
         `SELECT COALESCE(SUM(quantity), 0) as total_returned,
-                COALESCE(SUM(line_total), 0) as total_refunded
+                COALESCE(SUM(line_total), 0) as total_refunded,
+                COALESCE(SUM(tax_amount), 0) as tax_refunded
          FROM sales_return_items
          WHERE sale_item_id = $1`,
         [saleItem.id]
@@ -1703,6 +2046,7 @@ saleRouter.post('/:id/returns', async (req: AuthenticatedRequest, res: Response)
       const origQty = new Decimal(saleItem.quantity);
       const dbReturned = new Decimal(prevReturnRes.rows[0].total_returned);
       const dbRefunded = new Decimal(prevReturnRes.rows[0].total_refunded);
+      const dbTaxRefunded = new Decimal(prevReturnRes.rows[0].tax_refunded);
       const inReqReturned = runningReturnedByItem.get(saleItem.id) || new Decimal(0);
       const prevReturned = dbReturned.plus(inReqReturned);
       const maxReturnable = origQty.minus(prevReturned);
@@ -1718,22 +2062,19 @@ saleRouter.post('/:id/returns', async (req: AuthenticatedRequest, res: Response)
 
       runningReturnedByItem.set(saleItem.id, inReqReturned.plus(requestedQty));
 
-      // Exact remainder rounding: if returning all remaining qty of this line, refund = lineNetTotal - dbRefunded
-      const lineNetTotal = lineNetTotalMap.get(saleItem.id) ?? new Decimal(saleItem.line_total);
-      const remainingLineNet = Decimal.max(0, lineNetTotal.minus(dbRefunded));
-      let itemRefundTotal: Decimal;
-      if (prevReturned.plus(requestedQty).equals(origQty)) {
-        itemRefundTotal = remainingLineNet;
-      } else {
-        const unitNet = lineNetTotal.dividedBy(origQty);
-        itemRefundTotal = Decimal.min(
-          remainingLineNet,
-          unitNet.times(requestedQty).toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
-        );
-      }
+      // Refund = tax-exclusive value + matching VAT, each proportional to the quantity (exact
+      // remainder when the return completes the line). Identical for on-time and late returns.
+      const lineValue = lineValueMap.get(saleItem.id) ?? { excl: new Decimal(saleItem.line_total), tax: new Decimal(0) };
+      const refundArgs = { sold: origQty, previouslyReturned: prevReturned, requested: requestedQty };
+      const exclRefund = proportionalRefund({ ...refundArgs, total: lineValue.excl, alreadyRefunded: dbRefunded });
+      const taxRefund = proportionalRefund({ ...refundArgs, total: lineValue.tax, alreadyRefunded: dbTaxRefunded });
+      const itemRefundTotal = exclRefund.plus(taxRefund);
 
       const refundUnitPrice = itemRefundTotal.dividedBy(requestedQty).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
       totalReturnValueDec = totalReturnValueDec.plus(itemRefundTotal);
+
+      // Disposition: late => held for the supplier; on time => restocked unless damaged
+      const disposition = isLateReturn ? 'pending_supplier_return' : itemInput.isDamaged ? 'damaged' : 'restocked';
 
       processedReturnItems.push({
         saleItemId: saleItem.id,
@@ -1742,10 +2083,12 @@ saleRouter.post('/:id/returns', async (req: AuthenticatedRequest, res: Response)
         batchId: saleItem.batch_id,
         quantity: requestedQty,
         refundUnitPrice,
-        lineTotal: itemRefundTotal,
+        lineTotal: exclRefund,
+        taxAmount: taxRefund,
         unitCostPrice: new Decimal(saleItem.unit_cost_price || 0),
         isDamaged: Boolean(itemInput.isDamaged),
-        isRestocked: !itemInput.isDamaged
+        isRestocked: disposition === 'restocked',
+        disposition
       });
     }
 
@@ -1876,8 +2219,9 @@ saleRouter.post('/:id/returns', async (req: AuthenticatedRequest, res: Response)
     const insertReturnRes = await client.query(
       `INSERT INTO sales_returns (
          original_sale_id, return_no, refund_amount, balance_due_reduction, refund_payment_type,
-         reason, owner_override_reason, processed_by, idempotency_key, idempotency_hash, business_date
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         reason, owner_override_reason, processed_by, idempotency_key, idempotency_hash, business_date,
+         is_late_return, days_since_sale
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
        RETURNING *`,
       [
         saleId,
@@ -1886,11 +2230,13 @@ saleRouter.post('/:id/returns', async (req: AuthenticatedRequest, res: Response)
         balanceDueReduction.toFixed(2),
         payload.refundMethod,
         payload.reason.trim(),
-        ownerOverrideReason,
+        lateReturnReason,
         userId,
         payload.idempotencyKey,
         idempotencyHash,
-        todayColombo
+        todayColombo,
+        isLateReturn,
+        Math.max(0, diffDays)
       ]
     );
 
@@ -1902,8 +2248,8 @@ saleRouter.post('/:id/returns', async (req: AuthenticatedRequest, res: Response)
       const itemRes = await client.query(
         `INSERT INTO sales_return_items (
            sales_return_id, sale_item_id, batch_id, quantity,
-           refund_unit_price, line_total, unit_cost_price, is_damaged, is_restocked
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+           refund_unit_price, line_total, unit_cost_price, is_damaged, is_restocked, disposition, tax_amount
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
          RETURNING *`,
         [
           createdReturn.id,
@@ -1914,9 +2260,23 @@ saleRouter.post('/:id/returns', async (req: AuthenticatedRequest, res: Response)
           item.lineTotal.toFixed(2),
           item.unitCostPrice.toFixed(4),
           item.isDamaged,
-          item.isRestocked
+          item.isRestocked,
+          item.disposition,
+          item.taxAmount.toFixed(2)
         ]
       );
+
+      // Late return: hold the units for the supplier (append-only queue). No stock movement, so
+      // nothing becomes visible to FEFO, the POS or stock reports.
+      if (item.disposition === 'pending_supplier_return') {
+        await client.query(
+          `INSERT INTO pending_supplier_returns (
+             sales_return_item_id, product_id, batch_id, supplier_id, quantity, unit_cost, created_by
+           )
+           SELECT $1, $2, b.id, b.supplier_id, $3, $4, $5 FROM batches b WHERE b.id = $6`,
+          [itemRes.rows[0].id, item.productId, item.quantity.toFixed(2), item.unitCostPrice.toFixed(4), userId, item.batchId]
+        );
+      }
 
       // Stock goes back to ORIGINAL batch via stock_movements (sales_return) unless marked damaged
       if (item.isRestocked) {
@@ -1971,7 +2331,17 @@ saleRouter.post('/:id/returns', async (req: AuthenticatedRequest, res: Response)
         refundMethod: payload.refundMethod,
         itemsCount: createdReturnItems.length,
         restockedCount: createdReturnItems.filter((i) => i.is_restocked).length,
-        ...(isOwnerWindowOverride ? { ownerOverride: true, ownerOverrideReason } : {})
+        taxRefunded: processedReturnItems.reduce((s, i) => s.plus(i.taxAmount), new Decimal(0)).toFixed(2),
+        daysSinceSale: diffDays,
+        windowDays: maxWindowDays,
+        ...(isLateReturn
+          ? {
+              lateReturn: true,
+              lateReturnReason,
+              ownerOverrideReason: lateReturnReason,
+              pendingSupplierReturnCount: createdReturnItems.filter((i) => i.disposition === 'pending_supplier_return').length
+            }
+          : {})
       },
       ipAddress
     });
@@ -2011,6 +2381,37 @@ saleRouter.post('/:id/returns', async (req: AuthenticatedRequest, res: Response)
     });
   } finally {
     client.release();
+  }
+});
+
+/**
+ * GET /api/v1/sales/:id/return-eligibility
+ * Server-computed return window status for the return dialog (days since the bill, late or not).
+ */
+saleRouter.get('/:id/return-eligibility', async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const saleRes = await pool.query(`SELECT id, created_at, status FROM sales WHERE id = $1`, [String(req.params.id)]);
+    if (saleRes.rows.length === 0) {
+      return res.status(404).json({ error: 'NOT_FOUND', message: 'Sale not found' });
+    }
+    const business = await loadBusinessSettings(pool);
+    const todayColombo = getColomboDateFormatted(new Date());
+    const days = daysSinceBill(saleRes.rows[0].created_at, todayColombo);
+    const isLate = !isInsideReturnWindow(days, business.returnWindowDays);
+    const role = req.user!.role;
+    return res.json({
+      saleId: saleRes.rows[0].id,
+      saleBusinessDate: getColomboDateFormatted(new Date(saleRes.rows[0].created_at)),
+      todayBusinessDate: todayColombo,
+      daysSinceSale: days,
+      windowDays: business.returnWindowDays,
+      isLateReturn: isLate,
+      /** Late returns: full refund, item is not restocked but queued for the supplier. */
+      lateReturnAllowedForRole: role === 'owner' || role === 'pharmacist'
+    });
+  } catch (error: any) {
+    console.error('Return eligibility error:', error);
+    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to check return eligibility' });
   }
 });
 
