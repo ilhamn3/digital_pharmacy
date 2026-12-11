@@ -49,6 +49,11 @@ class Settings(BaseSettings):
     def llm_configured(self) -> bool:
         return self.LLM_ENABLED and bool(self.ANTHROPIC_API_KEY and self.ANTHROPIC_MODEL)
 
+    @property
+    def node_api_configured(self) -> bool:
+        """Node /api/internal/reports/* requires a token of at least 32 characters."""
+        return bool(self.NODE_API_INTERNAL_URL) and len(self.AGENT_SERVICE_TOKEN.strip()) >= 32
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

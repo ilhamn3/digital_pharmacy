@@ -18,9 +18,9 @@ PercentDecimal = Annotated[Decimal, BeforeValidator(_reject_float_decimal)]
 
 
 class StrictReportModel(BaseModel):
-    """Base schema mirroring the Phase 2/3 camelCase JSON contract.
+    """Base schema mirroring GET /api/internal/reports/monthly (camelCase JSON).
 
-    - Accepts both camelCase (wire JSON from Node /internal/reports/*) and snake_case (Python).
+    - Accepts both camelCase (wire JSON from Node) and snake_case (Python).
     - Forbids all unknown fields (including any unexpected PII fields).
     """
 
@@ -40,9 +40,83 @@ class ReportPeriod(StrictReportModel):
 
 
 class SalesSummary(StrictReportModel):
-    """Headline sales and profitability metrics from GET /internal/reports/summary."""
+    """Headline sales and profitability metrics for a period."""
 
     period: ReportPeriod
+    gross_sales: MoneyDecimal = Field(ge=Decimal("0"))
+    returns: MoneyDecimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
+    net_sales: MoneyDecimal
+    cogs: MoneyDecimal
+    cogs_before_returns: MoneyDecimal = Field(default=Decimal("0.00"))
+    returned_cogs: MoneyDecimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
+    gross_profit: MoneyDecimal
+    margin_percent: PercentDecimal | None = None
+    bill_count: int = Field(ge=0)
+    average_bill: MoneyDecimal | None = None
+    tax_collected: MoneyDecimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
+    tax_refunded: MoneyDecimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
+    net_tax_collected: MoneyDecimal = Field(default=Decimal("0.00"))
+
+
+class MoneyChange(StrictReportModel):
+    """Month-over-month delta for a monetary metric."""
+
+    current: MoneyDecimal | None = None
+    previous: MoneyDecimal | None = None
+    change: MoneyDecimal | None = None
+    change_percent: PercentDecimal | None = None
+
+
+class CountChange(StrictReportModel):
+    """Month-over-month delta for an integer count metric."""
+
+    current: int = Field(ge=0)
+    previous: int = Field(ge=0)
+    change: int
+    change_percent: PercentDecimal | None = None
+
+
+class MarginChange(StrictReportModel):
+    """Month-over-month delta for margin percentage (percentage-point diff)."""
+
+    current: PercentDecimal | None = None
+    previous: PercentDecimal | None = None
+    change: PercentDecimal | None = None
+    change_percent: PercentDecimal | None = None
+
+
+class SalesChangeSet(StrictReportModel):
+    """Month-over-month deltas returned under sales.change."""
+
+    gross_sales: MoneyChange
+    returns: MoneyChange
+    net_sales: MoneyChange
+    cogs: MoneyChange
+    gross_profit: MoneyChange
+    tax_collected: MoneyChange
+    bill_count: CountChange
+    average_bill: MoneyChange
+    margin_percent: MarginChange
+
+
+class MonthlySalesSection(StrictReportModel):
+    """Current month, previous month, and month-over-month changes."""
+
+    current: SalesSummary
+    previous: SalesSummary
+    change: SalesChangeSet
+
+
+class TopProductItem(StrictReportModel):
+    """Aggregated product sales row (no customer/patient/doctor data)."""
+
+    product_id: str
+    name: str
+    generic_name: str | None = None
+    category: str
+    quantity_sold: QuantityDecimal = Field(ge=Decimal("0"))
+    quantity_returned: QuantityDecimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
+    net_quantity: QuantityDecimal
     gross_sales: MoneyDecimal = Field(ge=Decimal("0"))
     returns: MoneyDecimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
     net_sales: MoneyDecimal
@@ -50,180 +124,169 @@ class SalesSummary(StrictReportModel):
     gross_profit: MoneyDecimal
     margin_percent: PercentDecimal | None = None
     bill_count: int = Field(ge=0)
-    average_bill: MoneyDecimal = Field(ge=Decimal("0"))
-    tax_collected: MoneyDecimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
 
 
-class TopProductItem(StrictReportModel):
-    """Aggregated product sales row (no customer/patient/doctor data)."""
+class TopProductsSection(StrictReportModel):
+    """Top products ranked by quantity and by gross profit."""
 
-    product_id: str
-    product_name: str
-    category: str
-    quantity_sold: QuantityDecimal = Field(ge=Decimal("0"))
-    revenue: MoneyDecimal = Field(ge=Decimal("0"))
-    cogs: MoneyDecimal = Field(ge=Decimal("0"))
-    gross_profit: MoneyDecimal
-    margin_percent: PercentDecimal | None = None
-
-
-class TopProductsReport(StrictReportModel):
-    """Response from GET /internal/reports/top-products."""
-
-    period: ReportPeriod
-    by: Literal["quantity", "profit"]
     limit: int = Field(ge=1, le=50)
-    items: list[TopProductItem] = Field(default_factory=list)
-
-
-class SlowMoverItem(StrictReportModel):
-    """Slow-moving or dead stock item valued at cost."""
-
-    product_id: str
-    product_name: str
-    category: str
-    current_quantity: QuantityDecimal = Field(ge=Decimal("0"))
-    value_at_cost: MoneyDecimal = Field(ge=Decimal("0"))
-    last_sale_date: date | None = None
-    days_since_last_sale: int | None = Field(default=None, ge=0)
-
-
-class SlowMoversSummary(StrictReportModel):
-    """Response from GET /internal/reports/slow-movers."""
-
-    as_of_date: date
-    days_threshold: int = Field(ge=1, le=365)
-    total_value_at_cost: MoneyDecimal = Field(ge=Decimal("0"))
-    item_count: int = Field(ge=0)
-    items: list[SlowMoverItem] = Field(default_factory=list)
-
-
-class ExpiryBucket(StrictReportModel):
-    """Value at cost and batch count for a single expiry risk window."""
-
-    value_at_cost: MoneyDecimal = Field(ge=Decimal("0"))
-    batch_count: int = Field(ge=0)
-
-
-class ExpiryRiskSummary(StrictReportModel):
-    """Response from GET /internal/reports/inventory-risk."""
-
-    as_of_date: date
-    expiring_in_30_days: ExpiryBucket
-    expiring_in_60_days: ExpiryBucket
-    expiring_in_90_days: ExpiryBucket
-    expired_stock: ExpiryBucket
-    low_stock_value: MoneyDecimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
-    low_stock_product_count: int = Field(default=0, ge=0)
+    by_quantity: list[TopProductItem] = Field(default_factory=list)
+    by_profit: list[TopProductItem] = Field(default_factory=list)
 
 
 class CategoryBreakdownItem(StrictReportModel):
     """Aggregated revenue and profit metrics by product category."""
 
     category: str
-    revenue: MoneyDecimal = Field(ge=Decimal("0"))
-    cogs: MoneyDecimal = Field(ge=Decimal("0"))
+    product_count: int = Field(ge=0)
+    gross_sales: MoneyDecimal = Field(ge=Decimal("0"))
+    returns: MoneyDecimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
+    net_sales: MoneyDecimal
+    cogs: MoneyDecimal
     gross_profit: MoneyDecimal
     margin_percent: PercentDecimal | None = None
-    share_percent: PercentDecimal | None = Field(default=None, ge=Decimal("0"))
-    bill_count: int = Field(ge=0)
+    share_percent: PercentDecimal | None = None
 
 
-class CategoryBreakdownReport(StrictReportModel):
-    """Response from GET /internal/reports/categories."""
+class CategoryTotals(StrictReportModel):
+    """Category breakdown totals (reconciles to sales.current)."""
 
-    period: ReportPeriod
-    items: list[CategoryBreakdownItem] = Field(default_factory=list)
+    gross_sales: MoneyDecimal = Field(ge=Decimal("0"))
+    returns: MoneyDecimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
+    net_sales: MoneyDecimal
+    cogs: MoneyDecimal
+    gross_profit: MoneyDecimal
+    margin_percent: PercentDecimal | None = None
 
 
-class CreditAgeingBucket(StrictReportModel):
-    """Non-overlapping aggregated customer credit ageing bucket (zero PII)."""
+class CategoryBreakdownSection(StrictReportModel):
+    """Category breakdown and reconciling totals."""
 
-    bucket: Literal["0-30", "31-60", "61-90", "90+"]
-    amount: MoneyDecimal = Field(ge=Decimal("0"))
-    customer_count: int = Field(ge=0)
+    categories: list[CategoryBreakdownItem] = Field(default_factory=list)
+    totals: CategoryTotals
+
+
+class ExpiryBucket(StrictReportModel):
+    """Batch count, quantity, and cost value for a single expiry band."""
+
+    batch_count: int = Field(ge=0)
+    quantity: QuantityDecimal = Field(ge=Decimal("0"))
+    value_at_cost: MoneyDecimal = Field(ge=Decimal("0"))
+
+
+class ExpiringBands(StrictReportModel):
+    """Disjoint expiry bands (0-30, 31-60, 61-90 days)."""
+
+    days_0_to_30: ExpiryBucket = Field(alias="days0to30")
+    days_31_to_60: ExpiryBucket = Field(alias="days31to60")
+    days_61_to_90: ExpiryBucket = Field(alias="days61to90")
+
+
+class CumulativeExpiryBands(StrictReportModel):
+    """Cumulative expiry bands (within 30, 60, 90 days)."""
+
+    within_30: ExpiryBucket = Field(alias="within30")
+    within_60: ExpiryBucket = Field(alias="within60")
+    within_90: ExpiryBucket = Field(alias="within90")
+
+
+class LowStockSummary(StrictReportModel):
+    """Aggregated low-stock and out-of-stock metrics."""
+
+    product_count: int = Field(ge=0)
+    out_of_stock_count: int = Field(ge=0)
+    value_at_cost: MoneyDecimal = Field(ge=Decimal("0"))
+
+
+class InventoryRiskSummary(StrictReportModel):
+    """Current inventory risk as of `as_of` Colombo date."""
+
+    as_of: date
+    expiring: ExpiringBands
+    cumulative: CumulativeExpiryBands
+    expired: ExpiryBucket
+    low_stock: LowStockSummary
+
+
+class SlowMoversSummary(StrictReportModel):
+    """Aggregated slow-moving and dead stock totals as of `as_of` (no product rows)."""
+
+    as_of: date
+    days: int = Field(ge=1, le=365)
+    slow_cover_days: int = Field(ge=1)
+    dead_count: int = Field(ge=0)
+    slow_count: int = Field(ge=0)
+    dead_value_at_cost: MoneyDecimal = Field(ge=Decimal("0"))
+    slow_value_at_cost: MoneyDecimal = Field(ge=Decimal("0"))
+
+    @property
+    def total_item_count(self) -> int:
+        return self.dead_count + self.slow_count
+
+    @property
+    def total_value_at_cost(self) -> Decimal:
+        return self.dead_value_at_cost + self.slow_value_at_cost
+
+
+class AgeingBuckets(StrictReportModel):
+    """Non-overlapping ageing buckets returned by creditOutstanding and supplierDues."""
+
+    days_0_30: MoneyDecimal = Field(alias="0_30", ge=Decimal("0"))
+    days_31_60: MoneyDecimal = Field(alias="31_60", ge=Decimal("0"))
+    days_61_90: MoneyDecimal = Field(alias="61_90", ge=Decimal("0"))
+    over_90: MoneyDecimal = Field(alias="over_90", ge=Decimal("0"))
 
 
 class CreditOutstandingSummary(StrictReportModel):
-    """Response from GET /internal/reports/credit-outstanding (strictly aggregated, zero PII)."""
+    """Strictly aggregated customer credit totals as of `as_of` (zero PII)."""
 
-    as_of_date: date
-    total_outstanding: MoneyDecimal = Field(ge=Decimal("0"))
+    as_of: date
     customer_count: int = Field(ge=0)
-    ageing_buckets: list[CreditAgeingBucket] = Field(default_factory=list)
-
-
-class SupplierDueItem(StrictReportModel):
-    """Outstanding payable balance for an active supplier."""
-
-    supplier_id: str
-    supplier_name: str
-    outstanding_balance: MoneyDecimal = Field(ge=Decimal("0"))
-    last_payment_date: date | None = None
+    over_limit_count: int = Field(ge=0)
+    balance: MoneyDecimal = Field(ge=Decimal("0"))
+    ageing: AgeingBuckets
+    unapplied_credit: MoneyDecimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
 
 
 class SupplierDuesSummary(StrictReportModel):
-    """Response from GET /internal/reports/supplier-dues."""
+    """Strictly aggregated supplier payable totals as of `as_of` (no supplier rows)."""
 
-    as_of_date: date
-    total_outstanding: MoneyDecimal = Field(ge=Decimal("0"))
+    as_of: date
     supplier_count: int = Field(ge=0)
-    suppliers: list[SupplierDueItem] = Field(default_factory=list)
+    outstanding_balance: MoneyDecimal = Field(ge=Decimal("0"))
+    overdue_amount: MoneyDecimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
+    due_in_7_days_amount: MoneyDecimal = Field(
+        default=Decimal("0.00"),
+        alias="dueIn7DaysAmount",
+        ge=Decimal("0"),
+    )
+    ageing: AgeingBuckets
+    unapplied_credit: MoneyDecimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
 
 
-class MoneyMetricDelta(StrictReportModel):
-    """Month-over-month delta for a monetary metric."""
+class MonthlyReportPayload(StrictReportModel):
+    """Exact wire response from GET /api/internal/reports/monthly."""
 
-    current: MoneyDecimal
-    previous: MoneyDecimal
-    change_absolute: MoneyDecimal
-    change_percent: PercentDecimal | None = None
-
-
-class CountMetricDelta(StrictReportModel):
-    """Month-over-month delta for an integer count metric."""
-
-    current: int = Field(ge=0)
-    previous: int = Field(ge=0)
-    change_absolute: int
-    change_percent: PercentDecimal | None = None
-
-
-class MarginMetricDelta(StrictReportModel):
-    """Month-over-month delta for margin percentage (in percentage points)."""
-
-    current: PercentDecimal | None = None
-    previous: PercentDecimal | None = None
-    change_points: PercentDecimal | None = None
-
-
-class MonthComparison(StrictReportModel):
-    """Response from GET /internal/reports/compare."""
-
-    current_month: str
+    month: str
     previous_month: str
-    net_sales: MoneyMetricDelta
-    gross_profit: MoneyMetricDelta
-    margin_percent: MarginMetricDelta
-    bill_count: CountMetricDelta
-    average_bill: MoneyMetricDelta
+    period: ReportPeriod
+    previous_period: ReportPeriod
+    is_current_month: bool
+    currency: Literal["LKR"] = "LKR"
+    timezone: str = "Asia/Colombo"
+    sales: MonthlySalesSection
+    top_products: TopProductsSection
+    categories: CategoryBreakdownSection
+    inventory_risk: InventoryRiskSummary
+    slow_movers: SlowMoversSummary
+    credit_outstanding: CreditOutstandingSummary
+    supplier_dues: SupplierDuesSummary
 
 
 class MonthlyReportData(StrictReportModel):
-    """Complete structured monthly report assembled from the 8 Phase 2 report endpoints."""
+    """Monthly report payload enriched with agent-side metadata for PDF/email/LLM."""
 
-    period_month: str
-    period: ReportPeriod
     generated_at: datetime
     shop_name: str
-    currency: Literal["LKR"] = "LKR"
     is_synthetic: bool = False
-    sales_summary: SalesSummary
-    month_comparison: MonthComparison
-    top_by_quantity: TopProductsReport
-    top_by_profit: TopProductsReport
-    slow_movers: SlowMoversSummary
-    expiry_risk: ExpiryRiskSummary
-    category_breakdown: CategoryBreakdownReport
-    credit_outstanding: CreditOutstandingSummary
-    supplier_dues: SupplierDuesSummary
+    report: MonthlyReportPayload

@@ -36,11 +36,7 @@ async def readiness_check(request: Request) -> JSONResponse:
 
     checks = {
         "app": "ready" if is_initialized else "not_ready",
-        "node_api": (
-            "configured"
-            if (settings.NODE_API_INTERNAL_URL and settings.AGENT_SERVICE_TOKEN)
-            else "not_configured"
-        ),
+        "node_api": "configured" if settings.node_api_configured else "not_configured",
         "llm": llm_check,
         "database": "configured" if settings.AGENT_DATABASE_URL else "not_configured",
         "email": "configured" if (settings.EMAIL_PROVIDER_KEY and settings.EMAIL_FROM) else "not_configured",

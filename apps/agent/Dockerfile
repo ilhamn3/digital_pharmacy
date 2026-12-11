@@ -6,10 +6,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+RUN addgroup --system appuser && adduser --system --ingroup appuser --no-create-home appuser
+
 COPY apps/agent/requirements.txt ./requirements.txt
 RUN pip install --upgrade pip && pip install -r requirements.txt
 
-COPY apps/agent/app ./app
+COPY --chown=appuser:appuser apps/agent/app ./app
+
+USER appuser
 
 EXPOSE 8000
 
