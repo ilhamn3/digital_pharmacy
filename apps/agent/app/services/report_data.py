@@ -10,17 +10,24 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.schemas.report import (
     CategoryBreakdownItem,
+    CategoryBreakdownReport,
+    CountMetricDelta,
     CreditAgeingBucket,
     CreditOutstandingSummary,
+    ExpiryBucket,
     ExpiryRiskSummary,
+    MarginMetricDelta,
+    MoneyMetricDelta,
     MonthComparison,
     MonthlyReportData,
+    ReportPeriod,
     SalesSummary,
     SlowMoverItem,
     SlowMoversSummary,
     SupplierDueItem,
     SupplierDuesSummary,
     TopProductItem,
+    TopProductsReport,
 )
 
 PERIOD_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
@@ -66,7 +73,7 @@ def validate_limit(limit: int, max_limit: int = 50) -> int:
     return limit
 
 
-def validate_days(days: int, max_days: int = 3650) -> int:
+def validate_days(days: int, max_days: int = 365) -> int:
     """Validate lookback days parameter."""
     if days < 1 or days > max_days:
         raise ValueError(f"days must be between 1 and {max_days}")
@@ -77,7 +84,7 @@ class ReportDataSource(ABC):
     """Abstract data contract for Phase 2 report services.
 
     In production, this will be implemented by an HTTP client calling Node.js
-    apps/api Phase 2 report endpoints. Python must not query financial SQL directly.
+    apps/api /internal/reports/* endpoints. Python must not query financial SQL directly.
     """
 
     @abstractmethod
@@ -91,7 +98,7 @@ class ReportDataSource(ABC):
         period_end: date,
         by: Literal["quantity", "profit"],
         limit: int = 10,
-    ) -> list[TopProductItem]:
+    ) -> TopProductsReport:
         """Fetch top-selling products ranked by quantity or profit."""
 
     @abstractmethod
@@ -100,14 +107,14 @@ class ReportDataSource(ABC):
 
     @abstractmethod
     def get_expiry_risk(self, as_of_date: date) -> ExpiryRiskSummary:
-        """Fetch stock value expiring in 30/60/90 days and already-expired stock."""
+        """Fetch stock value expiring in 30/60/90 days, already-expired stock, and low stock."""
 
     @abstractmethod
     def get_category_breakdown(
         self,
         period_start: date,
         period_end: date,
-    ) -> list[CategoryBreakdownItem]:
+    ) -> CategoryBreakdownReport:
         """Fetch revenue and profit breakdown by category."""
 
     @abstractmethod
@@ -115,7 +122,7 @@ class ReportDataSource(ABC):
         """Fetch strictly aggregated customer credit and ageing buckets (zero PII)."""
 
     @abstractmethod
-    def get_supplier_dues(self) -> SupplierDuesSummary:
+    def get_supplier_dues(self, as_of_date: date) -> SupplierDuesSummary:
         """Fetch outstanding supplier payable balances."""
 
     @abstractmethod
@@ -135,7 +142,7 @@ class MockReportDataSource(ReportDataSource):
     """SYNTHETIC TEST DATA ONLY — for local development and automated tests.
 
     Never present MockReportDataSource outputs as real pharmacy financial data.
-    Replace with NodeApiReportDataSource once Phase 2 endpoints are available.
+    Replace with HttpReportDataSource once Phase 2 endpoints are available.
     """
 
     def __init__(self, today_colombo: date | None = None) -> None:
@@ -144,19 +151,16 @@ class MockReportDataSource(ReportDataSource):
     def get_sales_summary(self, period_start: date, period_end: date) -> SalesSummary:
         validate_date_range(period_start, period_end)
         return SalesSummary(
-            period_start=period_start,
-            period_end=period_end,
+            period=ReportPeriod(from_date=period_start, to_date=period_end),
+            gross_sales=Decimal("455000.00"),
+            returns=Decimal("5000.00"),
             net_sales=Decimal("450000.00"),
-            tax_amount=Decimal("0.00"),
-            gross_revenue=Decimal("450000.00"),
             cogs=Decimal("315000.00"),
             gross_profit=Decimal("135000.00"),
-            gross_margin_pct=Decimal("30.00"),
-            total_discount=Decimal("12500.00"),
+            margin_percent=Decimal("30.00"),
             bill_count=320,
-            voided_bill_count=4,
             average_bill=Decimal("1406.25"),
-            sales_returns_total=Decimal("0.00"),
+            tax_collected=Decimal("0.00"),
         )
 
     def get_top_products(
@@ -165,7 +169,7 @@ class MockReportDataSource(ReportDataSource):
         period_end: date,
         by: Literal["quantity", "profit"],
         limit: int = 10,
-    ) -> list[TopProductItem]:
+    ) -> TopProductsReport:
         validate_date_range(period_start, period_end)
         validate_limit(limit)
         if by not in ("quantity", "profit"):
@@ -180,7 +184,7 @@ class MockReportDataSource(ReportDataSource):
                 revenue=Decimal("6000.00"),
                 cogs=Decimal("3600.00"),
                 gross_profit=Decimal("2400.00"),
-                margin_pct=Decimal("40.00"),
+                margin_percent=Decimal("40.00"),
             ),
             TopProductItem(
                 product_id="mock-prod-002",
@@ -190,7 +194,7 @@ class MockReportDataSource(ReportDataSource):
                 revenue=Decimal("22500.00"),
                 cogs=Decimal("15750.00"),
                 gross_profit=Decimal("6750.00"),
-                margin_pct=Decimal("30.00"),
+                margin_percent=Decimal("30.00"),
             ),
             TopProductItem(
                 product_id="mock-prod-003",
@@ -200,14 +204,19 @@ class MockReportDataSource(ReportDataSource):
                 revenue=Decimal("9000.00"),
                 cogs=Decimal("5400.00"),
                 gross_profit=Decimal("3600.00"),
-                margin_pct=Decimal("40.00"),
+                margin_percent=Decimal("40.00"),
             ),
         ]
         if by == "quantity":
             ranked = sorted(items, key=lambda x: x.quantity_sold, reverse=True)
         else:
             ranked = sorted(items, key=lambda x: x.gross_profit, reverse=True)
-        return ranked[:limit]
+        return TopProductsReport(
+            period=ReportPeriod(from_date=period_start, to_date=period_end),
+            by=by,
+            limit=limit,
+            items=ranked[:limit],
+        )
 
     def get_slow_movers(self, as_of_date: date, days: int = 90) -> SlowMoversSummary:
         validate_days(days)
@@ -223,6 +232,7 @@ class MockReportDataSource(ReportDataSource):
             )
         ]
         return SlowMoversSummary(
+            as_of_date=as_of_date,
             days_threshold=days,
             total_value_at_cost=Decimal("18000.00"),
             item_count=len(items),
@@ -231,71 +241,85 @@ class MockReportDataSource(ReportDataSource):
 
     def get_expiry_risk(self, as_of_date: date) -> ExpiryRiskSummary:
         return ExpiryRiskSummary(
-            expiring_30_days_value=Decimal("12500.00"),
-            expiring_30_days_batches=2,
-            expiring_60_days_value=Decimal("24000.00"),
-            expiring_60_days_batches=4,
-            expiring_90_days_value=Decimal("31000.00"),
-            expiring_90_days_batches=5,
-            expired_value=Decimal("3200.00"),
-            expired_batches=1,
+            as_of_date=as_of_date,
+            expiring_in_30_days=ExpiryBucket(value_at_cost=Decimal("12500.00"), batch_count=2),
+            expiring_in_60_days=ExpiryBucket(value_at_cost=Decimal("24000.00"), batch_count=4),
+            expiring_in_90_days=ExpiryBucket(value_at_cost=Decimal("31000.00"), batch_count=5),
+            expired_stock=ExpiryBucket(value_at_cost=Decimal("3200.00"), batch_count=1),
+            low_stock_value=Decimal("9500.00"),
+            low_stock_product_count=3,
         )
 
     def get_category_breakdown(
         self,
         period_start: date,
         period_end: date,
-    ) -> list[CategoryBreakdownItem]:
+    ) -> CategoryBreakdownReport:
         validate_date_range(period_start, period_end)
-        return [
-            CategoryBreakdownItem(
-                category="Antibiotics",
-                revenue=Decimal("225000.00"),
-                cogs=Decimal("157500.00"),
-                gross_profit=Decimal("67500.00"),
-                margin_pct=Decimal("30.00"),
-                pct_of_revenue=Decimal("50.00"),
-                bill_count=160,
-            ),
-            CategoryBreakdownItem(
-                category="Analgesics",
-                revenue=Decimal("135000.00"),
-                cogs=Decimal("94500.00"),
-                gross_profit=Decimal("40500.00"),
-                margin_pct=Decimal("30.00"),
-                pct_of_revenue=Decimal("30.00"),
-                bill_count=110,
-            ),
-            CategoryBreakdownItem(
-                category="Vitamins",
-                revenue=Decimal("90000.00"),
-                cogs=Decimal("63000.00"),
-                gross_profit=Decimal("27000.00"),
-                margin_pct=Decimal("30.00"),
-                pct_of_revenue=Decimal("20.00"),
-                bill_count=50,
-            ),
-        ]
-
-    def get_credit_outstanding(self, as_of_date: date) -> CreditOutstandingSummary:
-        return CreditOutstandingSummary(
-            total_outstanding=Decimal("42000.00"),
-            customer_count=6,
-            ageing_buckets=[
-                CreditAgeingBucket(bucket="0_30_days", amount=Decimal("25000.00"), customer_count=4),
-                CreditAgeingBucket(bucket="31_60_days", amount=Decimal("12000.00"), customer_count=1),
-                CreditAgeingBucket(bucket="61_90_days", amount=Decimal("5000.00"), customer_count=1),
-                CreditAgeingBucket(bucket="over_90_days", amount=Decimal("0.00"), customer_count=0),
+        return CategoryBreakdownReport(
+            period=ReportPeriod(from_date=period_start, to_date=period_end),
+            items=[
+                CategoryBreakdownItem(
+                    category="Antibiotics",
+                    revenue=Decimal("225000.00"),
+                    cogs=Decimal("157500.00"),
+                    gross_profit=Decimal("67500.00"),
+                    margin_percent=Decimal("30.00"),
+                    share_percent=Decimal("50.00"),
+                    bill_count=160,
+                ),
+                CategoryBreakdownItem(
+                    category="Analgesics",
+                    revenue=Decimal("135000.00"),
+                    cogs=Decimal("94500.00"),
+                    gross_profit=Decimal("40500.00"),
+                    margin_percent=Decimal("30.00"),
+                    share_percent=Decimal("30.00"),
+                    bill_count=110,
+                ),
+                CategoryBreakdownItem(
+                    category="Vitamins",
+                    revenue=Decimal("90000.00"),
+                    cogs=Decimal("63000.00"),
+                    gross_profit=Decimal("27000.00"),
+                    margin_percent=Decimal("30.00"),
+                    share_percent=Decimal("20.00"),
+                    bill_count=50,
+                ),
             ],
         )
 
-    def get_supplier_dues(self) -> SupplierDuesSummary:
+    def get_credit_outstanding(self, as_of_date: date) -> CreditOutstandingSummary:
+        return CreditOutstandingSummary(
+            as_of_date=as_of_date,
+            total_outstanding=Decimal("42000.00"),
+            customer_count=6,
+            ageing_buckets=[
+                CreditAgeingBucket(bucket="0-30", amount=Decimal("25000.00"), customer_count=4),
+                CreditAgeingBucket(bucket="31-60", amount=Decimal("12000.00"), customer_count=1),
+                CreditAgeingBucket(bucket="61-90", amount=Decimal("5000.00"), customer_count=1),
+                CreditAgeingBucket(bucket="90+", amount=Decimal("0.00"), customer_count=0),
+            ],
+        )
+
+    def get_supplier_dues(self, as_of_date: date) -> SupplierDuesSummary:
         return SupplierDuesSummary(
+            as_of_date=as_of_date,
             total_outstanding=Decimal("85000.00"),
             supplier_count=2,
             suppliers=[
-                SupplierDueItem(supplier_name="Synthetic Pharma Distributors", outstanding_balance=Decimal("55000.00")),
-                SupplierDueItem(supplier_name="Mock Med Supplies", outstanding_balance=Decimal("30000.00")),
+                SupplierDueItem(
+                    supplier_id="mock-sup-001",
+                    supplier_name="Synthetic Pharma Distributors",
+                    outstanding_balance=Decimal("55000.00"),
+                    last_payment_date=as_of_date - timedelta(days=12),
+                ),
+                SupplierDueItem(
+                    supplier_id="mock-sup-002",
+                    supplier_name="Mock Med Supplies",
+                    outstanding_balance=Decimal("30000.00"),
+                    last_payment_date=None,
+                ),
             ],
         )
 
@@ -304,15 +328,35 @@ class MockReportDataSource(ReportDataSource):
         return MonthComparison(
             current_month=period_month,
             previous_month=prev_month,
-            previous_net_sales=Decimal("400000.00"),
-            net_sales_change_abs=Decimal("50000.00"),
-            net_sales_change_pct=Decimal("12.50"),
-            previous_gross_profit=Decimal("120000.00"),
-            gross_profit_change_abs=Decimal("15000.00"),
-            gross_profit_change_pct=Decimal("12.50"),
-            previous_bill_count=290,
-            bill_count_change_abs=30,
-            bill_count_change_pct=Decimal("10.34"),
+            net_sales=MoneyMetricDelta(
+                current=Decimal("450000.00"),
+                previous=Decimal("400000.00"),
+                change_absolute=Decimal("50000.00"),
+                change_percent=Decimal("12.50"),
+            ),
+            gross_profit=MoneyMetricDelta(
+                current=Decimal("135000.00"),
+                previous=Decimal("120000.00"),
+                change_absolute=Decimal("15000.00"),
+                change_percent=Decimal("12.50"),
+            ),
+            margin_percent=MarginMetricDelta(
+                current=Decimal("30.00"),
+                previous=Decimal("30.00"),
+                change_points=Decimal("0.00"),
+            ),
+            bill_count=CountMetricDelta(
+                current=320,
+                previous=290,
+                change_absolute=30,
+                change_percent=Decimal("10.34"),
+            ),
+            average_bill=MoneyMetricDelta(
+                current=Decimal("1406.25"),
+                previous=Decimal("1379.31"),
+                change_absolute=Decimal("26.94"),
+                change_percent=Decimal("1.95"),
+            ),
         )
 
     def get_monthly_report(
@@ -328,8 +372,7 @@ class MockReportDataSource(ReportDataSource):
 
         return MonthlyReportData(
             period_month=period_month,
-            period_start=period_start,
-            period_end=period_end,
+            period=ReportPeriod(from_date=period_start, to_date=period_end),
             generated_at=datetime.now(get_colombo_tz()),
             shop_name="Lanka Health Pharmacy (SYNTHETIC MOCK DATA)",
             currency="LKR",
@@ -342,5 +385,5 @@ class MockReportDataSource(ReportDataSource):
             expiry_risk=self.get_expiry_risk(period_end),
             category_breakdown=self.get_category_breakdown(period_start, period_end),
             credit_outstanding=self.get_credit_outstanding(period_end),
-            supplier_dues=self.get_supplier_dues(),
+            supplier_dues=self.get_supplier_dues(period_end),
         )
