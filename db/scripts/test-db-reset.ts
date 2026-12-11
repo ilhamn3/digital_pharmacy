@@ -20,7 +20,9 @@ parsedUrl.pathname = `/${TEST_DB_NAME}`;
 const testMigrationDbUrl = parsedUrl.toString();
 
 const appPassword = process.env.APP_DB_PASSWORD || 'pharmacy_app_pass';
+const agentPassword = process.env.AGENT_DB_PASSWORD || 'pharmacy_agent_pass';
 const testAppDbUrl = `postgres://pharmacy_app:${appPassword}@${parsedUrl.host}/${TEST_DB_NAME}`;
+const testAgentDbUrl = `postgres://pharmacy_agent:${agentPassword}@${parsedUrl.host}/${TEST_DB_NAME}`;
 
 /**
  * Grants mode.
@@ -73,20 +75,25 @@ export async function resetTestDatabase(grantsMode: GrantsMode = grantsModeFromA
   });
   console.log(`✅ Migrations applied cleanly.`);
 
-  // 4. Configure pharmacy_app permissions on pharmacy_test
+  // 4. Configure pharmacy_app and pharmacy_agent permissions on pharmacy_test
   const configClient = new Client({ connectionString: testMigrationDbUrl });
   await configClient.connect();
   try {
+    const escapedAppPassword = appPassword.replace(/'/g, "''");
+    const escapedAgentPassword = agentPassword.replace(/'/g, "''");
     await configClient.query(`
       DO $$
       BEGIN
         IF EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'pharmacy_app') THEN
-          EXECUTE format('ALTER ROLE pharmacy_app WITH LOGIN PASSWORD %L', '${appPassword}');
+          EXECUTE format('ALTER ROLE pharmacy_app WITH LOGIN PASSWORD %L', '${escapedAppPassword}');
+        END IF;
+        IF EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'pharmacy_agent') THEN
+          EXECUTE format('ALTER ROLE pharmacy_agent WITH LOGIN PASSWORD %L', '${escapedAgentPassword}');
         END IF;
       END $$;
     `);
     if (grantsMode === 'migrations-only') {
-      console.log(`✅ pharmacy_app keeps only the privileges granted by the migrations (no broad test grants).`);
+      console.log(`✅ pharmacy_app and pharmacy_agent keep only the privileges granted by the migrations (no broad test grants).`);
     } else {
       await configClient.query(`
       GRANT USAGE ON SCHEMA public TO pharmacy_app;
@@ -99,6 +106,20 @@ export async function resetTestDatabase(grantsMode: GrantsMode = grantsModeFromA
     `);
       console.log(`✅ Privileges granted to pharmacy_app on '${TEST_DB_NAME}'.`);
     }
+    // Always enforce minimal least-privilege grants for pharmacy_agent (never broad grants)
+    await configClient.query(`
+      DO $$
+      BEGIN
+        IF EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'pharmacy_agent') THEN
+          EXECUTE format('GRANT CONNECT ON DATABASE %I TO pharmacy_agent', current_database());
+          GRANT USAGE ON SCHEMA public TO pharmacy_agent;
+          REVOKE ALL ON ALL TABLES IN SCHEMA public FROM pharmacy_agent;
+          REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM pharmacy_agent;
+          GRANT SELECT ON settings TO pharmacy_agent;
+          GRANT SELECT, INSERT, UPDATE ON report_logs TO pharmacy_agent;
+        END IF;
+      END $$;
+    `);
   } finally {
     await configClient.end();
   }
@@ -125,6 +146,7 @@ export async function resetTestDatabase(grantsMode: GrantsMode = grantsModeFromA
   return {
     testDbName: TEST_DB_NAME,
     testAppDbUrl,
+    testAgentDbUrl,
     testMigrationDbUrl
   };
 }
