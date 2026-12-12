@@ -2,10 +2,16 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import calendar
+from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from decimal import Decimal
+import logging
 import re
+import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import httpx
+from pydantic import ValidationError
 
 from app.schemas.report import (
     AgeingBuckets,
@@ -33,7 +39,28 @@ from app.schemas.report import (
     TopProductsSection,
 )
 
+logger = logging.getLogger("pharmacy_agent.report_data")
+
 PERIOD_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+MIN_SERVICE_TOKEN_LEN = 32
+MAX_MONTHS_BACK = 24
+MAX_RETRY_AFTER_S = 10.0
+
+
+class ReportDataError(Exception):
+    """Base error raised when fetching or validating monthly report data."""
+
+
+class ReportConfigError(ReportDataError):
+    """Non-retryable configuration/auth/network error (401, 403, 503, missing or short token)."""
+
+
+class ReportValidationError(ReportDataError):
+    """Non-retryable validation or contract violation (400 or schema/PII rejection)."""
+
+
+class ReportUpstreamError(ReportDataError):
+    """Retryable upstream failure after exhausting retries (429, 5xx, timeouts, network errors)."""
 
 
 def get_colombo_tz() -> tzinfo:
@@ -44,26 +71,49 @@ def get_colombo_tz() -> tzinfo:
         return timezone(timedelta(hours=5, minutes=30), name="Asia/Colombo")
 
 
+def previous_completed_colombo_month(today_colombo: date | None = None) -> str:
+    """Return the previous completed Colombo calendar month as YYYY-MM."""
+    ref_today = today_colombo or datetime.now(get_colombo_tz()).date()
+    if ref_today.month == 1:
+        return f"{ref_today.year - 1}-12"
+    return f"{ref_today.year}-{ref_today.month - 1:02d}"
+
+
+def month_bounds(period_month: str) -> tuple[date, date]:
+    """Return inclusive (first_day, last_day) for a valid YYYY-MM string."""
+    if not PERIOD_MONTH_RE.match(period_month):
+        raise ValueError(f"Invalid period_month '{period_month}'. Expected YYYY-MM.")
+    year, month = map(int, period_month.split("-"))
+    last_day = calendar.monthrange(year, month)[1]
+    return date(year, month, 1), date(year, month, last_day)
+
+
 def validate_date_range(period_start: date, period_end: date) -> None:
     """Validate that period_end is on or after period_start."""
     if period_end < period_start:
         raise ValueError("period_end must be greater than or equal to period_start")
 
 
-def validate_period_month(period_month: str, today_colombo: date | None = None) -> tuple[date, date, str]:
-    """Validate YYYY-MM and return (period_start, period_end, previous_month_str)."""
+def validate_period_month(
+    period_month: str,
+    today_colombo: date | None = None,
+    max_months_back: int = MAX_MONTHS_BACK,
+) -> tuple[date, date, str]:
+    """Validate YYYY-MM (not in future, at most 24 months back) and return (start, end, prev_month)."""
     if not PERIOD_MONTH_RE.match(period_month):
         raise ValueError(f"Invalid period_month '{period_month}'. Expected YYYY-MM.")
 
     year, month = map(int, period_month.split("-"))
-    period_start = date(year, month, 1)
-    last_day = calendar.monthrange(year, month)[1]
-    period_end = date(year, month, last_day)
+    period_start, period_end = month_bounds(period_month)
 
     ref_today = today_colombo or datetime.now(get_colombo_tz()).date()
-    current_month_start = date(ref_today.year, ref_today.month, 1)
-    if period_start > current_month_start:
+    months_diff = (ref_today.year - year) * 12 + (ref_today.month - month)
+    if months_diff < 0:
         raise ValueError(f"period_month '{period_month}' cannot be in the future.")
+    if months_diff > max_months_back:
+        raise ValueError(
+            f"period_month '{period_month}' is older than the {max_months_back}-month limit."
+        )
 
     prev_month = f"{year - 1}-12" if month == 1 else f"{year}-{month - 1:02d}"
     return period_start, period_end, prev_month
@@ -86,13 +136,165 @@ def validate_days(days: int, max_days: int = 365) -> int:
 class ReportDataSource(ABC):
     """Abstract data contract for Phase 2's GET /api/internal/reports/monthly endpoint.
 
-    In production, this is implemented by an HTTP client calling Node.js
+    In production, this is implemented by HttpReportDataSource calling Node.js
     apps/api /api/internal/reports/monthly. Python must not query financial SQL directly.
     """
 
     @abstractmethod
     def get_monthly_report(self, period_month: str) -> MonthlyReportData:
         """Fetch the complete structured monthly report payload for YYYY-MM."""
+
+
+class HttpReportDataSource(ReportDataSource):
+    """HTTP client for Node API's GET /api/internal/reports/monthly endpoint.
+
+    - Authenticates with Authorization: Bearer <AGENT_SERVICE_TOKEN> (never logged).
+    - Always passes ?month=YYYY-MM explicitly.
+    - Retries 429, 5xx (except 503), and transient network/timeout errors with backoff.
+    - Fails fast without retries on 400, 401, 403, and 503 (INTERNAL_API_DISABLED).
+    - Enforces strict Pydantic validation (extra='forbid', no floats, no PII).
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        service_token: str,
+        *,
+        shop_name: str = "Digital Pharmacy",
+        timeout_s: float = 30.0,
+        max_retries: int = 3,
+        backoff_base_s: float = 0.5,
+        today_colombo: date | None = None,
+        transport: httpx.BaseTransport | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._base_url = base_url.rstrip("/")
+        self._service_token = service_token.strip()
+        self._shop_name = shop_name
+        self._timeout_s = timeout_s
+        self._max_retries = max(1, max_retries)
+        self._backoff_base_s = backoff_base_s
+        self._today_colombo = today_colombo
+        self._transport = transport
+        self._sleep = sleep_fn
+
+    def _check_config(self) -> None:
+        if not self._base_url:
+            raise ReportConfigError("NODE_API_INTERNAL_URL is not configured.")
+        if len(self._service_token) < MIN_SERVICE_TOKEN_LEN:
+            raise ReportConfigError(
+                f"AGENT_SERVICE_TOKEN must be at least {MIN_SERVICE_TOKEN_LEN} characters."
+            )
+
+    def _retry_delay(self, attempt: int, response: httpx.Response | None = None) -> float:
+        if response is not None:
+            retry_after = response.headers.get("Retry-After")
+            if retry_after is not None:
+                try:
+                    return min(max(float(retry_after), 0.0), MAX_RETRY_AFTER_S)
+                except ValueError:
+                    pass
+        return self._backoff_base_s * (2 ** attempt)
+
+    def get_monthly_report(self, period_month: str) -> MonthlyReportData:
+        self._check_config()
+        validate_period_month(period_month, today_colombo=self._today_colombo)
+
+        url = f"{self._base_url}/api/internal/reports/monthly"
+        headers = {
+            "Authorization": f"Bearer {self._service_token}",
+            "Accept": "application/json",
+        }
+        timeout = httpx.Timeout(timeout=self._timeout_s, connect=min(5.0, self._timeout_s))
+
+        last_error: Exception | None = None
+        start_time = time.monotonic()
+
+        with httpx.Client(timeout=timeout, transport=self._transport) as client:
+            for attempt in range(self._max_retries):
+                try:
+                    response = client.get(url, params={"month": period_month}, headers=headers)
+                except (httpx.TimeoutException, httpx.RequestError) as exc:
+                    last_error = exc
+                    logger.warning(
+                        "Internal report request failed (attempt %d/%d, month=%s, error=%s)",
+                        attempt + 1,
+                        self._max_retries,
+                        period_month,
+                        type(exc).__name__,
+                    )
+                    if attempt + 1 < self._max_retries:
+                        self._sleep(self._retry_delay(attempt))
+                        continue
+                    raise ReportUpstreamError(
+                        f"Internal report API unreachable after {self._max_retries} attempts: {type(exc).__name__}"
+                    ) from exc
+
+                status_code = response.status_code
+
+                if status_code == 200:
+                    try:
+                        raw_data = response.json()
+                    except ValueError as exc:
+                        raise ReportValidationError("Internal report API returned invalid JSON.") from exc
+
+                    try:
+                        payload = MonthlyReportPayload.model_validate(raw_data)
+                    except ValidationError as exc:
+                        raise ReportValidationError(
+                            f"Internal report API response failed contract validation: {exc.error_count()} error(s)"
+                        ) from exc
+
+                    if payload.month != period_month:
+                        raise ReportValidationError(
+                            f"Requested month '{period_month}' but API returned '{payload.month}'."
+                        )
+
+                    duration_ms = round((time.monotonic() - start_time) * 1000, 1)
+                    logger.info(
+                        "Fetched internal monthly report (month=%s, duration_ms=%.1f)",
+                        period_month,
+                        duration_ms,
+                    )
+                    return MonthlyReportData(
+                        generated_at=datetime.now(get_colombo_tz()),
+                        shop_name=self._shop_name,
+                        is_synthetic=False,
+                        report=payload,
+                    )
+
+                # Non-retryable configuration / validation errors
+                if status_code == 400:
+                    raise ReportValidationError(f"Internal report API rejected month '{period_month}' (400).")
+                if status_code == 401:
+                    raise ReportConfigError("Internal report API rejected AGENT_SERVICE_TOKEN (401).")
+                if status_code == 403:
+                    raise ReportConfigError("Internal report API denied caller network (403).")
+                if status_code == 503:
+                    raise ReportConfigError(
+                        "Internal report API is disabled (503); verify AGENT_SERVICE_TOKEN on the API."
+                    )
+
+                # Retryable status codes: 429 and other 5xx
+                if status_code == 429 or status_code >= 500:
+                    logger.warning(
+                        "Internal report API returned %d (attempt %d/%d, month=%s)",
+                        status_code,
+                        attempt + 1,
+                        self._max_retries,
+                        period_month,
+                    )
+                    if attempt + 1 < self._max_retries:
+                        self._sleep(self._retry_delay(attempt, response=response))
+                        continue
+                    raise ReportUpstreamError(
+                        f"Internal report API returned HTTP {status_code} after {self._max_retries} attempts."
+                    )
+
+                # Any other unexpected 4xx
+                raise ReportUpstreamError(f"Internal report API returned unexpected HTTP {status_code}.")
+
+        raise ReportUpstreamError(f"Internal report API failed: {last_error}")
 
 
 class MockReportDataSource(ReportDataSource):
@@ -109,10 +311,7 @@ class MockReportDataSource(ReportDataSource):
             period_month,
             today_colombo=self._today_colombo,
         )
-        prev_start, prev_end, _ = validate_period_month(
-            prev_month,
-            today_colombo=self._today_colombo,
-        )
+        prev_start, prev_end = month_bounds(prev_month)
         ref_today = self._today_colombo or datetime.now(get_colombo_tz()).date()
         is_current = (period_start.year, period_start.month) == (ref_today.year, ref_today.month)
 
