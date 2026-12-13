@@ -24,6 +24,11 @@ jobs:
       LLM_ENABLED: "false"
     steps:
       - uses: actions/checkout@v4
+      - name: Install WeasyPrint system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz0b libfontconfig1 libgdk-pixbuf-2.0-0 shared-mime-info
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

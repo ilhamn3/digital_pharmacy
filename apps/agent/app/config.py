@@ -41,9 +41,10 @@ class Settings(BaseSettings):
     # Agent DB role: SELECT on settings, read/write on report_logs only.
     AGENT_DATABASE_URL: str = ""
 
-    # Email delivery (Resend).
+    # Email delivery (Resend) & PDF storage.
     EMAIL_PROVIDER_KEY: str = ""
     EMAIL_FROM: str = ""
+    REPORTS_DIR: str = "/data/reports"
 
     @property
     def llm_configured(self) -> bool:
