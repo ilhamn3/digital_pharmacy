@@ -9,6 +9,7 @@ from app.schemas.report import (
     MonthlyReportPayload,
     ReportPeriod,
     SalesSummary,
+    SupplierDuesSummary,
     TopProductItem,
 )
 from app.services.report_data import (
@@ -344,3 +345,49 @@ def test_mock_report_data_source_returns_synthetic_non_pii_report() -> None:
         "patientName",
     ):
         assert pii_key not in serialized
+
+
+def test_net_balances_accept_negative_totals_from_store_credit_and_advances() -> None:
+    # The API nets unapplied credit against what is owed, so store credit
+    # (customers) or advances paid (suppliers) can push the total below zero.
+    credit = CreditOutstandingSummary.model_validate(
+        {
+            "asOf": "2026-12-09",
+            "customerCount": 2,
+            "overLimitCount": 0,
+            "balance": "-1250.00",
+            "ageing": {"0_30": "250.00", "31_60": "0.00", "61_90": "0.00", "over_90": "0.00"},
+            "unappliedCredit": "1500.00",
+        }
+    )
+    assert credit.balance == Decimal("-1250.00")
+
+    dues = SupplierDuesSummary.model_validate(
+        {
+            "asOf": "2026-12-09",
+            "supplierCount": 1,
+            "outstandingBalance": "-5000.00",
+            "overdueAmount": "0.00",
+            "dueIn7DaysAmount": "0.00",
+            "ageing": {"0_30": "0.00", "31_60": "0.00", "61_90": "0.00", "over_90": "0.00"},
+            "unappliedCredit": "5000.00",
+        }
+    )
+    assert dues.outstanding_balance == Decimal("-5000.00")
+
+
+def test_ageing_buckets_and_unapplied_credit_still_reject_negatives() -> None:
+    base = {
+        "asOf": "2026-12-09",
+        "customerCount": 1,
+        "overLimitCount": 0,
+        "balance": "100.00",
+        "ageing": {"0_30": "100.00", "31_60": "0.00", "61_90": "0.00", "over_90": "0.00"},
+        "unappliedCredit": "0.00",
+    }
+    with pytest.raises(ValidationError):
+        CreditOutstandingSummary.model_validate(
+            {**base, "ageing": {**base["ageing"], "0_30": "-1.00"}}
+        )
+    with pytest.raises(ValidationError):
+        CreditOutstandingSummary.model_validate({**base, "unappliedCredit": "-1.00"})
