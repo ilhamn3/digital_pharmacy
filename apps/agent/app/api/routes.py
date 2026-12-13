@@ -22,7 +22,7 @@ async def health_check() -> HealthResponse:
 async def readiness_check(request: Request) -> JSONResponse:
     """Readiness probe verifying internal application initialization.
 
-    External dependencies (Node API, Claude, database, Resend) are only marked
+    External dependencies (Node API, Gemini, database, Resend) are only marked
     configured/not_configured/disabled and are never falsely reported as healthy
     without an actual check.
     """

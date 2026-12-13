@@ -3,13 +3,12 @@ import logging
 from types import SimpleNamespace
 from typing import Any
 
-import anthropic
+from google.genai import errors as genai_errors
 import httpx
 import pytest
 
 from app.agent.llm_client import (
-    AnthropicLLMClient,
-    INSIGHTS_TOOL_NAME,
+    GeminiLLMClient,
     LLMClient,
     LLMConfigError,
     LLMRateLimitError,
@@ -128,7 +127,7 @@ def test_insight_generator_accepts_valid_draft_on_first_attempt() -> None:
         [
             LLMResponse(
                 draft=_valid_draft_for_mock(),
-                model="claude-opus-5-5",
+                model="gemini-2.5-flash",
                 input_tokens=1500,
                 output_tokens=320,
             )
@@ -142,7 +141,7 @@ def test_insight_generator_accepts_valid_draft_on_first_attempt() -> None:
     assert result.fallback_note is None
     assert len(result.insights) == 2
     assert result.attempts == 1
-    assert result.llm_model == "claude-opus-5-5"
+    assert result.llm_model == "gemini-2.5-flash"
     assert result.token_usage.input_tokens == 1500
     assert result.token_usage.output_tokens == 320
     assert result.token_usage.total_tokens == 1820
@@ -153,8 +152,8 @@ def test_insight_generator_retries_with_feedback_and_succeeds() -> None:
     data = _mock_report()
     client = SequenceLLMClient(
         [
-            LLMResponse(draft=_corrupted_draft_for_mock(), model="claude-opus-5-5", input_tokens=1500, output_tokens=200),
-            LLMResponse(draft=_valid_draft_for_mock(), model="claude-opus-5-5", input_tokens=1700, output_tokens=310),
+            LLMResponse(draft=_corrupted_draft_for_mock(), model="gemini-2.5-flash", input_tokens=1500, output_tokens=200),
+            LLMResponse(draft=_valid_draft_for_mock(), model="gemini-2.5-flash", input_tokens=1700, output_tokens=310),
         ]
     )
     gen = InsightGenerator(client, llm_enabled=True, max_validation_retries=2)
@@ -174,9 +173,9 @@ def test_corrupted_llm_output_exhausts_retries_and_uses_fallback() -> None:
     data = _mock_report()
     client = SequenceLLMClient(
         [
-            LLMResponse(draft=_corrupted_draft_for_mock(), model="claude-opus-5-5", input_tokens=1400, output_tokens=180),
-            LLMResponse(draft=_corrupted_draft_for_mock(), model="claude-opus-5-5", input_tokens=1600, output_tokens=180),
-            LLMResponse(draft=_corrupted_draft_for_mock(), model="claude-opus-5-5", input_tokens=1600, output_tokens=180),
+            LLMResponse(draft=_corrupted_draft_for_mock(), model="gemini-2.5-flash", input_tokens=1400, output_tokens=180),
+            LLMResponse(draft=_corrupted_draft_for_mock(), model="gemini-2.5-flash", input_tokens=1600, output_tokens=180),
+            LLMResponse(draft=_corrupted_draft_for_mock(), model="gemini-2.5-flash", input_tokens=1600, output_tokens=180),
         ]
     )
     gen = InsightGenerator(client, llm_enabled=True, max_validation_retries=2)
@@ -229,37 +228,36 @@ def test_llm_timeout_and_rate_limit_trigger_safe_fallback() -> None:
     assert any("LLMRateLimitError" in r for r in rl_res.rejection_reasons)
 
 
-def test_anthropic_client_retries_429_and_timeout_logs_tokens_and_hides_key(
+def test_gemini_client_retries_429_and_timeout_logs_tokens_and_hides_key(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    secret_key = "sk-ant-super-secret-never-log-this-key"
-    req = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
-    resp_429 = httpx.Response(429, request=req)
-    valid_payload = _valid_draft_for_mock().model_dump(by_alias=True)
+    secret_key = "AIzaSy-super-secret-never-log-this-key"
+    valid_json = _valid_draft_for_mock().model_dump_json(by_alias=True)
 
-    fake_message = SimpleNamespace(
-        model="claude-opus-5-5",
-        usage=SimpleNamespace(input_tokens=1234, output_tokens=345),
-        content=[SimpleNamespace(type="tool_use", name=INSIGHTS_TOOL_NAME, input=valid_payload)],
+    fake_response = SimpleNamespace(
+        model_version="gemini-2.5-flash",
+        usage_metadata=SimpleNamespace(prompt_token_count=1234, candidates_token_count=345),
+        parsed=None,
+        text=valid_json,
     )
 
     attempts = 0
     sleeps: list[float] = []
 
-    class FakeMessages:
-        def create(self, **_kwargs: Any) -> Any:
+    class FakeModels:
+        def generate_content(self, **_kwargs: Any) -> Any:
             nonlocal attempts
             attempts += 1
             if attempts == 1:
-                raise anthropic.RateLimitError("rate limited", response=resp_429, body=None)
+                raise genai_errors.ClientError(429, {"error": {"message": "Quota exceeded"}})
             if attempts == 2:
-                raise anthropic.APITimeoutError(request=req)
-            return fake_message
+                raise httpx.ReadTimeout("request timed out")
+            return fake_response
 
-    fake_sdk_client = SimpleNamespace(messages=FakeMessages())
-    llm = AnthropicLLMClient(
+    fake_sdk_client = SimpleNamespace(models=FakeModels())
+    llm = GeminiLLMClient(
         api_key=secret_key,
-        model="claude-opus-5-5",
+        model="gemini-2.5-flash",
         timeout_s=30.0,
         max_tokens=4096,
         max_retries=3,
@@ -273,35 +271,59 @@ def test_anthropic_client_retries_429_and_timeout_logs_tokens_and_hides_key(
 
     assert attempts == 3
     assert sleeps == [0.5, 1.0]
-    assert res.model == "claude-opus-5-5"
+    assert res.model == "gemini-2.5-flash"
     assert res.input_tokens == 1234
     assert res.output_tokens == 345
     assert len(res.draft.insights) == 2
-    assert "model=claude-opus-5-5" in caplog.text
+    assert "model=gemini-2.5-flash" in caplog.text
     assert "input_tokens=1234" in caplog.text
     assert "output_tokens=345" in caplog.text
     assert secret_key not in caplog.text
 
 
-def test_anthropic_client_fails_fast_on_auth_error_without_retries() -> None:
-    req = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
-    resp_401 = httpx.Response(401, request=req)
-    attempts = 0
+def test_gemini_client_retries_5xx_and_fails_fast_on_401() -> None:
+    attempts_5xx = 0
+    valid_draft = _valid_draft_for_mock()
 
-    class FakeMessages:
-        def create(self, **_kwargs: Any) -> Any:
-            nonlocal attempts
-            attempts += 1
-            raise anthropic.AuthenticationError("invalid api key", response=resp_401, body=None)
+    class FakeModels5xx:
+        def generate_content(self, **_kwargs: Any) -> Any:
+            nonlocal attempts_5xx
+            attempts_5xx += 1
+            if attempts_5xx == 1:
+                raise genai_errors.ServerError(503, {"error": {"message": "Service unavailable"}})
+            return SimpleNamespace(
+                model_version="gemini-2.5-flash",
+                usage_metadata=SimpleNamespace(prompt_token_count=900, candidates_token_count=200),
+                parsed=valid_draft,
+                text="",
+            )
 
-    llm = AnthropicLLMClient(
-        api_key="sk-ant-bad-key",
-        model="claude-opus-5-5",
+    llm_5xx = GeminiLLMClient(
+        api_key="AIzaSy-test-key",
+        model="gemini-2.5-flash",
         max_retries=3,
-        client=SimpleNamespace(messages=FakeMessages()),
+        client=SimpleNamespace(models=FakeModels5xx()),
         sleep_fn=lambda _: None,
     )
+    res = llm_5xx.generate_insights(SYSTEM_PROMPT, "<report_data>{}</report_data>")
+    assert attempts_5xx == 2
+    assert len(res.draft.insights) == 2
 
+    attempts_401 = 0
+
+    class FakeModels401:
+        def generate_content(self, **_kwargs: Any) -> Any:
+            nonlocal attempts_401
+            attempts_401 += 1
+            raise genai_errors.ClientError(401, {"error": {"message": "Invalid API key"}})
+
+    llm_401 = GeminiLLMClient(
+        api_key="AIzaSy-bad-key",
+        model="gemini-2.5-flash",
+        max_retries=3,
+        client=SimpleNamespace(models=FakeModels401()),
+        sleep_fn=lambda _: None,
+    )
     with pytest.raises(LLMConfigError):
-        llm.generate_insights(SYSTEM_PROMPT, "<report_data>{}</report_data>")
-    assert attempts == 1
+        llm_401.generate_insights(SYSTEM_PROMPT, "<report_data>{}</report_data>")
+    assert attempts_401 == 1

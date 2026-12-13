@@ -52,7 +52,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         settings.APP_ENV,
         settings.SHOP_TZ,
         settings.LLM_ENABLED,
-        settings.ANTHROPIC_MODEL,
+        settings.GEMINI_MODEL,
     )
     try:
         yield

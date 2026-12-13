@@ -8,50 +8,15 @@ import logging
 import time
 from typing import Any
 
-import anthropic
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types as genai_types
+import httpx
 from pydantic import ValidationError
 
 from app.schemas.insights import InsightsDraft
 
 logger = logging.getLogger("pharmacy_agent.llm")
-
-INSIGHTS_TOOL_NAME = "submit_monthly_insights"
-
-INSIGHTS_TOOL_SCHEMA: dict[str, Any] = {
-    "name": INSIGHTS_TOOL_NAME,
-    "description": (
-        "Submit 3 to 5 structured business insights for the monthly pharmacy report. "
-        "Every number mentioned must come from <report_data>, and every referencedMetrics "
-        "entry must be an exact dot-path present in <report_data>."
-    ),
-    "input_schema": {
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["insights"],
-        "properties": {
-            "insights": {
-                "type": "array",
-                "minItems": 1,
-                "maxItems": 8,
-                "items": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "required": ["title", "text", "referencedMetrics"],
-                    "properties": {
-                        "title": {"type": "string", "minLength": 3, "maxLength": 160},
-                        "text": {"type": "string", "minLength": 10, "maxLength": 1200},
-                        "referencedMetrics": {
-                            "type": "array",
-                            "minItems": 1,
-                            "maxItems": 12,
-                            "items": {"type": "string"},
-                        },
-                    },
-                },
-            }
-        },
-    },
-}
 
 
 class LLMClientError(Exception):
@@ -96,35 +61,38 @@ class LLMClient(ABC):
         """Invoke the LLM and return a schema-validated InsightsDraft with token usage."""
 
 
-def _extract_draft_payload(message: Any) -> dict[str, Any]:
-    """Extract the structured insights dict from a tool_use block (or JSON text fallback)."""
-    content_blocks = getattr(message, "content", None) or []
+def _extract_draft(response: Any) -> InsightsDraft:
+    """Extract and strictly validate InsightsDraft from a google-genai response."""
+    parsed = getattr(response, "parsed", None)
+    if isinstance(parsed, InsightsDraft):
+        return parsed
+    if isinstance(parsed, dict):
+        try:
+            return InsightsDraft.model_validate(parsed)
+        except ValidationError as exc:
+            raise LLMOutputFormatError(
+                f"Gemini parsed output failed schema validation: {exc.error_count()} error(s)"
+            ) from exc
 
-    for block in content_blocks:
-        if getattr(block, "type", None) == "tool_use" and getattr(block, "name", None) == INSIGHTS_TOOL_NAME:
-            payload = getattr(block, "input", None)
-            if isinstance(payload, dict):
-                return payload
+    raw_text = (getattr(response, "text", None) or "").strip()
+    if not raw_text:
+        raise LLMOutputFormatError("Gemini response contained no JSON text or parsed payload.")
 
-    # Fallback: if a mock or model returned raw JSON in a text block
-    for block in content_blocks:
-        if getattr(block, "type", None) == "text":
-            raw_text = (getattr(block, "text", None) or "").strip()
-            if raw_text.startswith("{"):
-                try:
-                    parsed = json.loads(raw_text)
-                    if isinstance(parsed, dict):
-                        return parsed
-                except json.JSONDecodeError:
-                    pass
+    try:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise LLMOutputFormatError("Gemini response was not valid JSON.") from exc
 
-    raise LLMOutputFormatError(
-        f"Claude response did not contain a valid '{INSIGHTS_TOOL_NAME}' tool_use block."
-    )
+    try:
+        return InsightsDraft.model_validate(payload)
+    except ValidationError as exc:
+        raise LLMOutputFormatError(
+            f"Gemini JSON output failed schema validation: {exc.error_count()} error(s)"
+        ) from exc
 
 
-class AnthropicLLMClient(LLMClient):
-    """Anthropic Messages API client with tool use, timeout, max_tokens, and retry backoff."""
+class GeminiLLMClient(LLMClient):
+    """Google Gemini API client (google-genai SDK) with structured JSON output and retry backoff."""
 
     def __init__(
         self,
@@ -133,6 +101,7 @@ class AnthropicLLMClient(LLMClient):
         *,
         timeout_s: float = 60.0,
         max_tokens: int = 4096,
+        temperature: float = 0.1,
         max_retries: int = 3,
         backoff_base_s: float = 1.0,
         client: Any | None = None,
@@ -142,6 +111,7 @@ class AnthropicLLMClient(LLMClient):
         self._model = model.strip()
         self._timeout_s = timeout_s
         self._max_tokens = max_tokens
+        self._temperature = temperature
         self._max_retries = max(1, max_retries)
         self._backoff_base_s = backoff_base_s
         self._client = client
@@ -151,74 +121,61 @@ class AnthropicLLMClient(LLMClient):
         if self._client is not None:
             return self._client
         if not self._api_key:
-            raise LLMConfigError("ANTHROPIC_API_KEY is not configured.")
+            raise LLMConfigError("GEMINI_API_KEY is not configured.")
         if not self._model:
-            raise LLMConfigError("ANTHROPIC_MODEL is not configured.")
-        self._client = anthropic.Anthropic(
+            raise LLMConfigError("GEMINI_MODEL is not configured.")
+        self._client = genai.Client(
             api_key=self._api_key,
-            timeout=self._timeout_s,
-            max_retries=0,  # retries are handled explicitly below for observability & testability
+            http_options=genai_types.HttpOptions(
+                timeout=int(self._timeout_s * 1000),
+            ),
         )
         return self._client
 
-    def _is_retryable_status(self, exc: anthropic.APIStatusError) -> bool:
-        status = getattr(exc, "status_code", 0) or 0
-        return status == 429 or status >= 500
-
     def generate_insights(self, system_prompt: str, user_prompt: str) -> LLMResponse:
         if not self._model:
-            raise LLMConfigError("ANTHROPIC_MODEL is not configured.")
+            raise LLMConfigError("GEMINI_MODEL is not configured.")
         client = self._get_client()
+
+        config = genai_types.GenerateContentConfig(
+            system_instruction=system_prompt,
+            response_mime_type="application/json",
+            response_schema=InsightsDraft,
+            max_output_tokens=self._max_tokens,
+            temperature=self._temperature,
+        )
 
         for attempt in range(self._max_retries):
             started = time.monotonic()
             try:
-                message = client.messages.create(
+                response = client.models.generate_content(
                     model=self._model,
-                    max_tokens=self._max_tokens,
-                    system=system_prompt,
-                    messages=[{"role": "user", "content": user_prompt}],
-                    tools=[INSIGHTS_TOOL_SCHEMA],
-                    tool_choice={"type": "tool", "name": INSIGHTS_TOOL_NAME},
+                    contents=user_prompt,
+                    config=config,
                 )
-            except (anthropic.AuthenticationError, anthropic.PermissionDeniedError) as exc:
+            except genai_errors.ClientError as exc:
+                status_code = getattr(exc, "code", 0) or 0
+                if status_code == 429:
+                    logger.warning(
+                        "Gemini rate limited (attempt %d/%d, model=%s)",
+                        attempt + 1,
+                        self._max_retries,
+                        self._model,
+                    )
+                    if attempt + 1 < self._max_retries:
+                        self._sleep(self._backoff_base_s * (2 ** attempt))
+                        continue
+                    raise LLMRateLimitError(
+                        f"Gemini rate limit exceeded after {self._max_retries} attempts."
+                    ) from exc
                 raise LLMConfigError(
-                    f"Anthropic authentication/permission failed: {type(exc).__name__}"
+                    f"Gemini returned non-retryable HTTP {status_code}."
                 ) from exc
-            except anthropic.BadRequestError as exc:
-                raise LLMConfigError(
-                    f"Anthropic rejected request parameters: {type(exc).__name__}"
-                ) from exc
-            except anthropic.RateLimitError as exc:
+            except genai_errors.ServerError as exc:
+                status_code = getattr(exc, "code", 500) or 500
                 logger.warning(
-                    "Anthropic rate limited (attempt %d/%d, model=%s)",
-                    attempt + 1,
-                    self._max_retries,
-                    self._model,
-                )
-                if attempt + 1 < self._max_retries:
-                    self._sleep(self._backoff_base_s * (2 ** attempt))
-                    continue
-                raise LLMRateLimitError(
-                    f"Anthropic rate limit exceeded after {self._max_retries} attempts."
-                ) from exc
-            except (anthropic.APITimeoutError, TimeoutError) as exc:
-                logger.warning(
-                    "Anthropic request timed out (attempt %d/%d, model=%s, timeout_s=%.1f)",
-                    attempt + 1,
-                    self._max_retries,
-                    self._model,
-                    self._timeout_s,
-                )
-                if attempt + 1 < self._max_retries:
-                    self._sleep(self._backoff_base_s * (2 ** attempt))
-                    continue
-                raise LLMTimeoutError(
-                    f"Anthropic request timed out after {self._max_retries} attempts."
-                ) from exc
-            except anthropic.APIConnectionError as exc:
-                logger.warning(
-                    "Anthropic connection error (attempt %d/%d, model=%s)",
+                    "Gemini upstream HTTP %d (attempt %d/%d, model=%s)",
+                    status_code,
                     attempt + 1,
                     self._max_retries,
                     self._model,
@@ -227,13 +184,13 @@ class AnthropicLLMClient(LLMClient):
                     self._sleep(self._backoff_base_s * (2 ** attempt))
                     continue
                 raise LLMUpstreamError(
-                    f"Anthropic connection failed after {self._max_retries} attempts."
+                    f"Gemini returned HTTP {status_code} after {self._max_retries} attempts."
                 ) from exc
-            except anthropic.APIStatusError as exc:
-                status_code = getattr(exc, "status_code", 0) or 0
-                if self._is_retryable_status(exc):
+            except genai_errors.APIError as exc:
+                status_code = getattr(exc, "code", 0) or 0
+                if status_code == 429 or status_code >= 500:
                     logger.warning(
-                        "Anthropic upstream HTTP %d (attempt %d/%d, model=%s)",
+                        "Gemini API error HTTP %d (attempt %d/%d, model=%s)",
                         status_code,
                         attempt + 1,
                         self._max_retries,
@@ -244,20 +201,48 @@ class AnthropicLLMClient(LLMClient):
                         continue
                     if status_code == 429:
                         raise LLMRateLimitError(
-                            f"Anthropic rate limit exceeded after {self._max_retries} attempts."
+                            f"Gemini rate limit exceeded after {self._max_retries} attempts."
                         ) from exc
                     raise LLMUpstreamError(
-                        f"Anthropic returned HTTP {status_code} after {self._max_retries} attempts."
+                        f"Gemini returned HTTP {status_code} after {self._max_retries} attempts."
                     ) from exc
                 raise LLMConfigError(
-                    f"Anthropic returned non-retryable HTTP {status_code}."
+                    f"Gemini API error HTTP {status_code}."
+                ) from exc
+            except (httpx.TimeoutException, TimeoutError) as exc:
+                logger.warning(
+                    "Gemini request timed out (attempt %d/%d, model=%s, timeout_s=%.1f)",
+                    attempt + 1,
+                    self._max_retries,
+                    self._model,
+                    self._timeout_s,
+                )
+                if attempt + 1 < self._max_retries:
+                    self._sleep(self._backoff_base_s * (2 ** attempt))
+                    continue
+                raise LLMTimeoutError(
+                    f"Gemini request timed out after {self._max_retries} attempts."
+                ) from exc
+            except (httpx.RequestError, ConnectionError, OSError) as exc:
+                logger.warning(
+                    "Gemini connection error (attempt %d/%d, model=%s, error=%s)",
+                    attempt + 1,
+                    self._max_retries,
+                    self._model,
+                    type(exc).__name__,
+                )
+                if attempt + 1 < self._max_retries:
+                    self._sleep(self._backoff_base_s * (2 ** attempt))
+                    continue
+                raise LLMUpstreamError(
+                    f"Gemini connection failed after {self._max_retries} attempts."
                 ) from exc
 
             duration_ms = round((time.monotonic() - started) * 1000, 1)
-            usage = getattr(message, "usage", None)
-            input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
-            output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
-            used_model = str(getattr(message, "model", None) or self._model)
+            usage = getattr(response, "usage_metadata", None)
+            input_tokens = int(getattr(usage, "prompt_token_count", 0) or 0)
+            output_tokens = int(getattr(usage, "candidates_token_count", 0) or 0)
+            used_model = str(getattr(response, "model_version", None) or self._model)
 
             logger.info(
                 "llm_call model=%s input_tokens=%d output_tokens=%d duration_ms=%.1f",
@@ -267,14 +252,7 @@ class AnthropicLLMClient(LLMClient):
                 duration_ms,
             )
 
-            raw_payload = _extract_draft_payload(message)
-            try:
-                draft = InsightsDraft.model_validate(raw_payload)
-            except ValidationError as exc:
-                raise LLMOutputFormatError(
-                    f"Claude tool output failed schema validation: {exc.error_count()} error(s)"
-                ) from exc
-
+            draft = _extract_draft(response)
             return LLMResponse(
                 draft=draft,
                 model=used_model,
@@ -282,4 +260,4 @@ class AnthropicLLMClient(LLMClient):
                 output_tokens=output_tokens,
             )
 
-        raise LLMUpstreamError("Anthropic request failed unexpectedly.")
+        raise LLMUpstreamError("Gemini request failed unexpectedly.")
