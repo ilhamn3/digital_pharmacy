@@ -44,7 +44,11 @@ class Settings(BaseSettings):
     # Email delivery (Resend) & PDF storage.
     EMAIL_PROVIDER_KEY: str = ""
     EMAIL_FROM: str = ""
+    EMAIL_SEND_MODE: Literal["individual", "to_cc"] = "individual"
     REPORTS_DIR: str = "/data/reports"
+
+    # Monthly scheduler (1st of month at 06:00 Asia/Colombo).
+    SCHEDULER_ENABLED: bool = True
 
     @property
     def llm_configured(self) -> bool:
