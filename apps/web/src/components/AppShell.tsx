@@ -24,7 +24,8 @@ import {
   Loader2,
   LayoutDashboard,
   Undo2,
-  Upload
+  Upload,
+  Mail
 } from 'lucide-react';
 import { api } from '../utils/api.js';
 
@@ -64,6 +65,8 @@ function getRouteIcon(path: string) {
       return Undo2;
     case '/opening-balances':
       return Upload;
+    case '/monthly-reports':
+      return Mail;
     default:
       return FileText;
   }
