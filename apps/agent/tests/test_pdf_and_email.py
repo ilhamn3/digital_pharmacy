@@ -313,9 +313,11 @@ def test_email_html_contains_inline_css_headline_numbers_insights_and_escapes_ht
     assert "3,817" in email_html
     assert "Rs. 527.63" in email_html
 
-    # Insights and attachment notice present with inline CSS
+    # Insights, official POS source citations, and attachment notice present with inline CSS
     assert "style=" in email_html
     assert "Supplier overdue dues stand at Rs. 548,638.40" in email_html
+    assert "POS source:" in email_html
+    assert "Supplier Dues Overdue:" in email_html
     assert "Full report attached" in email_html
     assert "Figures computed from POS data" in email_html
 

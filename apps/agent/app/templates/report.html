@@ -219,6 +219,12 @@
       margin: 0;
     }
 
+    .insight-citations {
+      font-size: 9pt;
+      color: #475569;
+      margin: 5pt 0 0 0;
+    }
+
     .fallback-box {
       border: 1pt solid #f59e0b;
       border-left: 3.5pt solid #d97706;
@@ -374,11 +380,17 @@
   </table>
 
   <h2>2. Insights &amp; Recommendations</h2>
-  {% if insights_result and (not insights_result.fallback_used) and insights_result.insights %}
-    {% for item in insights_result.insights %}
+  {% if rendered_insights %}
+    {% for item in rendered_insights %}
       <div class="insight-box">
         <p class="insight-title">{{ item.title }}</p>
         <p class="insight-text">{{ item.text }}</p>
+        {% if item.citations %}
+          <p class="insight-citations">
+            POS source:
+            {% for c in item.citations %}<strong>{{ c.label }}:</strong> {{ c.value }}{% if not loop.last %} &nbsp;&bull;&nbsp; {% endif %}{% endfor %}
+          </p>
+        {% endif %}
       </div>
     {% endfor %}
   {% else %}

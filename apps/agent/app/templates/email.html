@@ -68,6 +68,11 @@
                   <div style="background-color:#f0f9ff;border:1px solid #bae6fd;border-left:4px solid #0284c7;border-radius:4px;padding:10px 12px;margin-bottom:10px;">
                     <div style="font-size:14px;font-weight:700;color:#0c4a6e;margin-bottom:4px;">{{ item.title }}</div>
                     <div style="font-size:14px;line-height:1.45;color:#1e293b;">{{ item.text }}</div>
+                    {% if item.citations %}
+                      <div style="font-size:12px;color:#475569;margin-top:6px;">
+                        POS source: {% for c in item.citations %}<strong>{{ c.label }}:</strong> {{ c.value }}{% if not loop.last %} &bull; {% endif %}{% endfor %}
+                      </div>
+                    {% endif %}
                   </div>
                 {% endfor %}
               {% else %}

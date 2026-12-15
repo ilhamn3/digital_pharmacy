@@ -14,6 +14,7 @@ from app.schemas.insights import InsightGenerationResult
 from app.schemas.report import MonthlyReportData
 from app.services.insight_generator import FALLBACK_NOTE
 from app.services.report_data import PERIOD_MONTH_RE
+from app.services.validator import build_metric_citations
 
 APP_DIR = Path(__file__).resolve().parents[1]
 TEMPLATES_DIR = APP_DIR / "templates"
@@ -240,11 +241,20 @@ def _build_template_context(
         bar_color="#0284c7",
     )
 
-    email_insights = (
-        list(insights_result.insights[:5])
+    raw_insights = (
+        list(insights_result.insights)
         if (insights_result and not insights_result.fallback_used and insights_result.insights)
         else []
     )
+    rendered_insights = [
+        {
+            "title": item.title,
+            "text": item.text,
+            "citations": build_metric_citations(item, data),
+        }
+        for item in raw_insights
+    ]
+    email_insights = rendered_insights[:5]
     fallback_note = (
         insights_result.fallback_note
         if (insights_result and insights_result.fallback_note)
@@ -259,6 +269,7 @@ def _build_template_context(
         "report": report,
         "sales": report.sales,
         "insights_result": insights_result,
+        "rendered_insights": rendered_insights,
         "email_insights": email_insights,
         "fallback_note": fallback_note,
         "month_label": fmt_month_label(report.month),
