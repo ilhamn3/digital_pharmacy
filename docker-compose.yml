@@ -36,6 +36,7 @@ services:
       TIMEZONE: Asia/Colombo
       CURRENCY: LKR
       AGENT_SERVICE_TOKEN: ${AGENT_SERVICE_TOKEN:-}
+      AGENT_INTERNAL_URL: http://agent:8000
     ports:
       - "4000:4000"
     healthcheck:
