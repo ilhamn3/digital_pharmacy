@@ -19,8 +19,11 @@ from app.services.report_data import PERIOD_MONTH_RE, get_colombo_tz
 logger = logging.getLogger("pharmacy_agent.email")
 
 MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024  # 5 MB limit (spec §10)
+MAX_RETRY_AFTER_S = 60.0
 RESEND_API_URL = "https://api.resend.com/emails"
 SendMode = Literal["individual", "to_cc"]
+
+_NON_RETRYABLE_429_NAMES = frozenset({"daily_quota_exceeded", "monthly_quota_exceeded"})
 
 _EMAIL_RE = re.compile(
     r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$"
@@ -60,12 +63,27 @@ class EmailConfigError(EmailServiceError):
     """Non-retryable provider configuration or authentication error (401/403/missing key)."""
 
 
+class EmailAlreadySentError(EmailServiceError):
+    """Raised when a report_log has already been marked sent before attempting delivery."""
+
+
 class EmailDeliveryError(EmailServiceError):
     """Provider delivery error (may be retryable on 429/5xx/timeouts)."""
 
-    def __init__(self, message: str, *, retryable: bool = True) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        retryable: bool = True,
+        retry_after_s: float | None = None,
+        delivered_recipients: list[str] | None = None,
+        failed_recipients: dict[str, str] | None = None,
+    ) -> None:
         super().__init__(message)
         self.retryable = retryable
+        self.retry_after_s = retry_after_s
+        self.delivered_recipients = list(delivered_recipients or [])
+        self.failed_recipients = dict(failed_recipients or {})
 
 
 @dataclass(frozen=True)
@@ -87,6 +105,18 @@ class EmailMessage:
     html_body: str
     cc: list[str] = field(default_factory=list)
     attachments: list[EmailAttachment] = field(default_factory=list)
+    idempotency_key: str | None = None
+
+
+@dataclass(frozen=True)
+class RecipientDeliveryOutcome:
+    """Per-recipient delivery result recorded for partial-failure safety and safe retries."""
+
+    recipient: str
+    status: Literal["sent", "failed", "skipped"]
+    message_id: str | None = None
+    attempts: int = 0
+    error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -99,6 +129,7 @@ class EmailDeliveryResult:
     message_ids: list[str]
     total_attempts: int
     sent_at: datetime
+    outcomes: list[RecipientDeliveryOutcome] = field(default_factory=list)
 
 
 class ReportLogStatusStore(Protocol):
@@ -114,6 +145,10 @@ class InMemoryReportLogStore:
 
     def __init__(self) -> None:
         self.records: dict[str, dict[str, Any]] = {}
+
+    def is_already_sent(self, report_log_id: str) -> bool:
+        rec = self.records.get(report_log_id)
+        return bool(rec and rec.get("status") == "sent")
 
     def mark_sent(self, report_log_id: str, *, sent_at: datetime) -> None:
         self.records[report_log_id] = {"status": "sent", "sent_at": sent_at, "error": None}
@@ -168,6 +203,23 @@ def compute_recipients_hash(recipients: Sequence[str]) -> str:
     return hashlib.sha256(",".join(normalized).encode("utf-8")).hexdigest()
 
 
+def build_idempotency_key(
+    report_log_id: str,
+    target_recipients: Sequence[str],
+    email_html: str,
+    pdf_bytes: bytes,
+) -> str:
+    """Build a deterministic Resend Idempotency-Key (<= 256 chars) bound to log ID, recipients & content.
+
+    Identical across retries of the same send (preventing duplicate emails after slow timeouts),
+    and automatically distinct if a re-run produces a different PDF or HTML body (avoiding HTTP 409).
+    """
+    payload_hash = hashlib.sha256(email_html.encode("utf-8") + b"\x00" + pdf_bytes).hexdigest()[:16]
+    recipient_key = ",".join(sorted(r.lower() for r in target_recipients))
+    digest = hashlib.sha256(f"{report_log_id}:{recipient_key}:{payload_hash}".encode("utf-8")).hexdigest()[:40]
+    return f"report-{digest}"
+
+
 def build_report_subject(period_month: str, shop_name: str) -> str:
     """Build spec §10 subject: 'Monthly Business Report, <Month YYYY>, <Shop>'."""
     if PERIOD_MONTH_RE.match(period_month):
@@ -190,6 +242,33 @@ def redact_secrets(text: str, secrets: Sequence[str] = ()) -> str:
     redacted = _GEMINI_KEY_RE.sub("[REDACTED]", redacted)
     redacted = _URL_CRED_RE.sub(r"\1[REDACTED]\2", redacted)
     return redacted[:1000]
+
+
+def _parse_resend_error(response: httpx.Response) -> tuple[str | None, str | None]:
+    """Extract Resend's error `name` and `message` from a JSON error response, if present."""
+    try:
+        body = response.json()
+    except ValueError:
+        return None, None
+    if not isinstance(body, dict):
+        return None, None
+    name = body.get("name")
+    message = body.get("message")
+    return (
+        str(name).strip() if name else None,
+        str(message).strip() if message else None,
+    )
+
+
+def _parse_retry_after(response: httpx.Response) -> float | None:
+    raw = response.headers.get("Retry-After")
+    if raw is None:
+        return None
+    try:
+        seconds = float(raw.strip())
+    except ValueError:
+        return None
+    return min(max(seconds, 0.0), MAX_RETRY_AFTER_S)
 
 
 class EmailProvider(ABC):
@@ -251,6 +330,8 @@ class ResendProvider(EmailProvider):
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
+        if message.idempotency_key:
+            headers["Idempotency-Key"] = message.idempotency_key
 
         try:
             with httpx.Client(timeout=self._timeout_s, transport=self._transport) as client:
@@ -269,14 +350,33 @@ class ResendProvider(EmailProvider):
                 body = {}
             return str(body.get("id") or "resend-ok")
 
-        if status in (401, 403):
-            raise EmailConfigError(f"Resend rejected credentials with HTTP {status}.")
-        if status in (400, 422):
-            raise EmailValidationError(f"Resend rejected email payload with HTTP {status}.")
-        if status == 429 or status >= 500:
-            raise EmailDeliveryError(f"Resend returned retryable HTTP {status}.", retryable=True)
+        err_name, err_msg = _parse_resend_error(response)
+        detail = f" ({err_name}: {err_msg})" if (err_name and err_msg) else (
+            f" ({err_name})" if err_name else (f" ({err_msg})" if err_msg else "")
+        )
 
-        raise EmailDeliveryError(f"Resend returned unexpected HTTP {status}.", retryable=False)
+        if status in (401, 403):
+            raise EmailConfigError(f"Resend rejected request with HTTP {status}{detail}.")
+        if status in (400, 422):
+            raise EmailValidationError(f"Resend rejected email payload with HTTP {status}{detail}.")
+        if status == 409:
+            is_concurrent = err_name == "concurrent_idempotent_requests"
+            raise EmailDeliveryError(
+                f"Resend idempotency conflict HTTP 409{detail}.",
+                retryable=is_concurrent,
+            )
+        if status == 429:
+            is_quota = (err_name or "").lower() in _NON_RETRYABLE_429_NAMES
+            retry_after_s = None if is_quota else _parse_retry_after(response)
+            raise EmailDeliveryError(
+                f"Resend rate/quota limit HTTP 429{detail}.",
+                retryable=not is_quota,
+                retry_after_s=retry_after_s,
+            )
+        if status >= 500:
+            raise EmailDeliveryError(f"Resend returned retryable HTTP {status}{detail}.", retryable=True)
+
+        raise EmailDeliveryError(f"Resend returned unexpected HTTP {status}{detail}.", retryable=False)
 
 
 class FakeEmailProvider(EmailProvider):
@@ -302,7 +402,7 @@ class FakeEmailProvider(EmailProvider):
 
 
 class EmailDeliveryService:
-    """Delivers monthly report emails with validation, 3x retry backoff, DB status & audit logging."""
+    """Delivers monthly report emails with validation, idempotency, 3x retry backoff, DB & audit logging."""
 
     def __init__(
         self,
@@ -340,6 +440,34 @@ class EmailDeliveryService:
         except AuditClientError as exc:
             logger.warning("Failed to post %s audit event for %s: %s", action, entity_id, exc)
 
+    def _record_failure(
+        self,
+        report_log_id: str,
+        period_month: str,
+        safe_error: str,
+        *,
+        recipient_count: int,
+        delivered_count: int = 0,
+        failed_count: int = 0,
+    ) -> None:
+        if self._log_store is not None:
+            try:
+                self._log_store.mark_failed(report_log_id, error=safe_error)
+            except Exception as store_exc:
+                logger.warning("Failed to mark report_log %s failed: %s", report_log_id, store_exc)
+        self._emit_audit_safe(
+            "REPORT_SEND_FAILED",
+            report_log_id,
+            {
+                "periodMonth": period_month,
+                "provider": self._provider.provider_name,
+                "recipientCount": recipient_count,
+                "deliveredCount": delivered_count,
+                "failedCount": failed_count,
+                "error": safe_error,
+            },
+        )
+
     def _send_with_retries(self, message: EmailMessage) -> tuple[str, int]:
         last_error: EmailServiceError | None = None
         for attempt in range(self._max_retries):
@@ -359,7 +487,12 @@ class EmailDeliveryService:
                 )
                 if not exc.retryable or attempt + 1 >= self._max_retries:
                     raise
-                self._sleep(self._backoff_base_s * (2 ** attempt))
+                delay = (
+                    exc.retry_after_s
+                    if exc.retry_after_s is not None
+                    else self._backoff_base_s * (2 ** attempt)
+                )
+                self._sleep(delay)
 
         raise last_error or EmailDeliveryError("Email send failed unexpectedly.", retryable=False)
 
@@ -372,16 +505,34 @@ class EmailDeliveryService:
         recipients: Sequence[str],
         email_html: str,
         pdf_bytes: bytes,
+        already_sent_recipients: Sequence[str] = (),
     ) -> EmailDeliveryResult:
-        """Validate, build, send (with 3x backoff), update report_logs, and emit audit events."""
-        validated_from = validate_from_address(self._from_address)
-        validated_recipients = validate_recipients(recipients)
+        """Validate, build, send (with Idempotency-Key & 3x backoff), update report_logs, and audit."""
+        # Guard against sending duplicates if report_log is already marked sent
+        is_already_sent = getattr(self._log_store, "is_already_sent", None)
+        if callable(is_already_sent) and is_already_sent(report_log_id):
+            raise EmailAlreadySentError(f"Report log '{report_log_id}' is already marked sent.")
 
-        if len(pdf_bytes) > MAX_ATTACHMENT_BYTES:
-            raise EmailValidationError(
-                f"PDF attachment size ({len(pdf_bytes)} bytes) exceeds the 5 MB limit."
+        # Validate inputs inside failure-recording block so misconfigurations are always logged & audited
+        try:
+            validated_from = validate_from_address(self._from_address)
+            validated_recipients = validate_recipients(recipients)
+            if len(pdf_bytes) > MAX_ATTACHMENT_BYTES:
+                raise EmailValidationError(
+                    f"PDF attachment size ({len(pdf_bytes)} bytes) exceeds the 5 MB limit."
+                )
+        except EmailServiceError as exc:
+            safe_error = redact_secrets(str(exc), self._secrets)
+            self._record_failure(
+                report_log_id,
+                period_month,
+                safe_error,
+                recipient_count=len(recipients),
+                failed_count=len(recipients),
             )
+            raise
 
+        already_set = {addr.strip().lower() for addr in already_sent_recipients if addr and addr.strip()}
         subject = build_report_subject(period_month, shop_name)
         attachment = EmailAttachment(
             filename=f"monthly-report-{period_month}.pdf",
@@ -389,57 +540,120 @@ class EmailDeliveryService:
             content_type="application/pdf",
         )
 
+        outcomes: list[RecipientDeliveryOutcome] = []
+        message_ids: list[str] = []
+        delivered_recipients: list[str] = []
+        failed_recipients: dict[str, str] = {}
+        total_attempts = 0
+
         if self._send_mode == "individual":
-            messages = [
-                EmailMessage(
+            # Try every recipient independently so one bad address never blocks others
+            for addr in validated_recipients:
+                if addr in already_set:
+                    outcomes.append(RecipientDeliveryOutcome(recipient=addr, status="skipped"))
+                    delivered_recipients.append(addr)
+                    continue
+                msg = EmailMessage(
                     from_address=validated_from,
                     to=[addr],
                     subject=subject,
                     html_body=email_html,
                     attachments=[attachment],
+                    idempotency_key=build_idempotency_key(report_log_id, [addr], email_html, pdf_bytes),
                 )
-                for addr in validated_recipients
-            ]
+                try:
+                    msg_id, used_attempts = self._send_with_retries(msg)
+                    message_ids.append(msg_id)
+                    total_attempts += used_attempts
+                    delivered_recipients.append(addr)
+                    outcomes.append(
+                        RecipientDeliveryOutcome(
+                            recipient=addr,
+                            status="sent",
+                            message_id=msg_id,
+                            attempts=used_attempts,
+                        )
+                    )
+                except EmailServiceError as exc:
+                    safe_err = redact_secrets(str(exc), self._secrets)
+                    failed_recipients[addr] = safe_err
+                    outcomes.append(
+                        RecipientDeliveryOutcome(
+                            recipient=addr,
+                            status="failed",
+                            error=safe_err,
+                        )
+                    )
         else:
-            messages = [
-                EmailMessage(
+            pending_recipients = [r for r in validated_recipients if r not in already_set]
+            for skipped in validated_recipients:
+                if skipped in already_set:
+                    outcomes.append(RecipientDeliveryOutcome(recipient=skipped, status="skipped"))
+                    delivered_recipients.append(skipped)
+
+            if pending_recipients:
+                msg = EmailMessage(
                     from_address=validated_from,
-                    to=[validated_recipients[0]],
-                    cc=validated_recipients[1:],
+                    to=[pending_recipients[0]],
+                    cc=pending_recipients[1:],
                     subject=subject,
                     html_body=email_html,
                     attachments=[attachment],
+                    idempotency_key=build_idempotency_key(
+                        report_log_id, pending_recipients, email_html, pdf_bytes
+                    ),
                 )
-            ]
+                try:
+                    msg_id, used_attempts = self._send_with_retries(msg)
+                    message_ids.append(msg_id)
+                    total_attempts += used_attempts
+                    for addr in pending_recipients:
+                        delivered_recipients.append(addr)
+                        outcomes.append(
+                            RecipientDeliveryOutcome(
+                                recipient=addr,
+                                status="sent",
+                                message_id=msg_id,
+                                attempts=used_attempts,
+                            )
+                        )
+                except EmailServiceError as exc:
+                    safe_err = redact_secrets(str(exc), self._secrets)
+                    for addr in pending_recipients:
+                        failed_recipients[addr] = safe_err
+                        outcomes.append(
+                            RecipientDeliveryOutcome(
+                                recipient=addr,
+                                status="failed",
+                                error=safe_err,
+                            )
+                        )
 
-        message_ids: list[str] = []
-        total_attempts = 0
-
-        try:
-            for msg in messages:
-                msg_id, used_attempts = self._send_with_retries(msg)
-                message_ids.append(msg_id)
-                total_attempts += used_attempts
-        except EmailServiceError as exc:
-            safe_error = redact_secrets(str(exc), self._secrets)
-            if self._log_store is not None:
-                self._log_store.mark_failed(report_log_id, error=safe_error)
-            self._emit_audit_safe(
-                "REPORT_SEND_FAILED",
-                report_log_id,
-                {
-                    "periodMonth": period_month,
-                    "provider": self._provider.provider_name,
-                    "recipientCount": len(validated_recipients),
-                    "error": safe_error,
-                },
+        if failed_recipients:
+            summary_parts = [f"{addr}: {err}" for addr, err in failed_recipients.items()]
+            safe_error = redact_secrets(
+                f"Failed to deliver to {len(failed_recipients)}/{len(validated_recipients)} recipient(s): "
+                + "; ".join(summary_parts),
+                self._secrets,
             )
-            raise EmailDeliveryError(safe_error, retryable=False) from exc
+            self._record_failure(
+                report_log_id,
+                period_month,
+                safe_error,
+                recipient_count=len(validated_recipients),
+                delivered_count=len(delivered_recipients),
+                failed_count=len(failed_recipients),
+            )
+            raise EmailDeliveryError(
+                safe_error,
+                retryable=False,
+                delivered_recipients=delivered_recipients,
+                failed_recipients=failed_recipients,
+            )
 
         sent_at = datetime.now(get_colombo_tz())
-        if self._log_store is not None:
-            self._log_store.mark_sent(report_log_id, sent_at=sent_at)
 
+        # Always audit REPORT_SENT once emails have actually gone out, even if mark_sent later raises
         self._emit_audit_safe(
             "REPORT_SENT",
             report_log_id,
@@ -451,6 +665,9 @@ class EmailDeliveryService:
                 "messageCount": len(message_ids),
             },
         )
+        if self._log_store is not None:
+            self._log_store.mark_sent(report_log_id, sent_at=sent_at)
+
         logger.info(
             "Sent monthly report email (log_id=%s, month=%s, mode=%s, recipients=%d, attempts=%d)",
             report_log_id,
@@ -467,4 +684,5 @@ class EmailDeliveryService:
             message_ids=message_ids,
             total_attempts=total_attempts,
             sent_at=sent_at,
+            outcomes=outcomes,
         )
