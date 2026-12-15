@@ -20,6 +20,7 @@ import { holdBillRouter } from './routes/hold-bill.routes.js';
 import { supplierReturnRouter } from './routes/supplier-return.routes.js';
 import { dayEndRouter } from './routes/day-end.routes.js';
 import { internalReportRouter } from './routes/internal-report.routes.js';
+import { internalAuditRouter } from './routes/internal-audit.routes.js';
 import { authenticate } from './middleware/auth.js';
 import { assertAppRoleSecurity, assertNoDevSeedInProduction } from './db/pool.js';
 
@@ -102,6 +103,7 @@ app.use('/api/v1/day-end', dayEndRouter);
 // Service-to-service routes for the Phase 3 agent: AGENT_SERVICE_TOKEN + internal network only,
 // never a user JWT. Kept outside /api/v1 so no user-auth middleware applies.
 app.use('/api/internal/reports', internalReportRouter);
+app.use('/api/internal/audit', internalAuditRouter);
 
 // Test endpoint for role-based data masking verification (Non-production only)
 if (env.NODE_ENV !== 'production') {

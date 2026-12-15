@@ -243,7 +243,8 @@ class CreditOutstandingSummary(StrictReportModel):
     as_of: date
     customer_count: int = Field(ge=0)
     over_limit_count: int = Field(ge=0)
-    balance: MoneyDecimal = Field(ge=Decimal("0"))
+    # Net of store credit (owed minus unapplied credit), so it can be negative.
+    balance: MoneyDecimal
     ageing: AgeingBuckets
     unapplied_credit: MoneyDecimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
 
@@ -253,7 +254,8 @@ class SupplierDuesSummary(StrictReportModel):
 
     as_of: date
     supplier_count: int = Field(ge=0)
-    outstanding_balance: MoneyDecimal = Field(ge=Decimal("0"))
+    # Net of advances paid (owed minus unapplied credit), so it can be negative.
+    outstanding_balance: MoneyDecimal
     overdue_amount: MoneyDecimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
     due_in_7_days_amount: MoneyDecimal = Field(
         default=Decimal("0.00"),
