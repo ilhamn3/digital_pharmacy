@@ -30,7 +30,7 @@ class Settings(BaseSettings):
     # LLM (Google Gemini). The model is pinned here and logged per report.
     LLM_ENABLED: bool = True
     GEMINI_API_KEY: str = ""
-    GEMINI_MODEL: str = "gemini-2.5-flash"
+    GEMINI_MODEL: str = "gemini-3.5-flash-lite"
     LLM_TIMEOUT_S: float = Field(default=60.0, gt=0, le=600)
     LLM_MAX_TOKENS: int = Field(default=4096, ge=256, le=64000)
 

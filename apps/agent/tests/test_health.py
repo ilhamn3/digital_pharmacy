@@ -65,7 +65,7 @@ def test_settings_default_model_is_pinned() -> None:
     from app.config import Settings
 
     settings = Settings(_env_file=None)
-    assert settings.GEMINI_MODEL == "gemini-2.5-flash"
+    assert settings.GEMINI_MODEL == "gemini-3.5-flash-lite"
     assert settings.SHOP_TZ == "Asia/Colombo"
     assert settings.llm_configured is False  # no key -> not configured
     assert settings.node_api_configured is False

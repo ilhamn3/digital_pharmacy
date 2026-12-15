@@ -12,16 +12,34 @@ from app.schemas.report import MonthlyReportData
 _NUMERIC_STR_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
 _PATH_SEGMENT_RE = re.compile(r"([A-Za-z0-9_]+)|\[(\d+)\]")
 
-# Match numbers in prose: optional sign, optional Rs./LKR, digits with optional commas/decimals,
+# Match numbers in prose: optional immediately-attached sign (no whitespace after sign1, so a dash
+# separator like "Net sales - Rs. 2,081,123.07" is NOT misread as a minus sign), optional Rs./LKR,
+# optional sign immediately before digits ("Rs. -83,711.34"), digits with optional commas/decimals,
 # and optional scale suffix (k/thousand, M/million/mn, B/billion/bn, %).
-# Single-letter suffixes require not being followed by a letter (so '500mg' does not match 'm').
 _NUMBER_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_])"
-    r"(?P<sign1>[+-])?\s*"
+    r"(?:(?P<sign1>[+-])(?=(?:Rs\.?|LKR)\s*\d|\d))?"
     r"(?:(?:Rs\.?|LKR)\s*)?"
     r"(?P<sign2>[+-])?"
     r"(?P<digits>\d{1,3}(?:,\d{3})+|\d+)(?P<frac>\.\d+)?"
     r"(?:\s*(?P<suffix>million|billion|thousand|mn|bn|[kKmMbB](?![A-Za-z])|%))?",
+    re.IGNORECASE,
+)
+
+# Clause splitter for local directional-sign verification on sales.change.* metrics
+_CLAUSE_SPLIT_RE = re.compile(r"[.;!?]|\b(?:while|whereas|although|but)\b", re.IGNORECASE)
+
+_UPWARD_WORD_RE = re.compile(
+    r"(?<!tie )(?<!ties )(?<!tied )(?<!follow )(?<!follow-)(?<!set )(?<!pick )(?<!build )"
+    r"\b(?:rose|risen|rise|rising|grew|grow|growing|growth|increased|increase|increasing|"
+    r"jumped|jump|surged|surge|climbed|climb|higher|gained|gain|improved|improve|"
+    r"expanded|expand|rebounded|rebound|up)\b",
+    re.IGNORECASE,
+)
+_DOWNWARD_WORD_RE = re.compile(
+    r"\b(?:fell|fallen|fall|falling|dropped|drop|dropping|declined|decline|declining|"
+    r"decreased|decrease|decreasing|dipped|dip|dipping|slipped|slip|shrank|shrink|"
+    r"lower|lost|loss|contracted|reduced|reduce|down)\b",
     re.IGNORECASE,
 )
 
@@ -64,6 +82,41 @@ _MONTH_ABBRS = [
     "Dec",
 ]
 
+_OFFICIAL_METRIC_LABELS: dict[str, tuple[str, str]] = {
+    "sales.current.grossSales": ("Gross Sales", "lkr"),
+    "sales.current.returns": ("Customer Returns", "lkr"),
+    "sales.current.netSales": ("Net Sales", "lkr"),
+    "sales.current.cogs": ("Net COGS", "lkr"),
+    "sales.current.grossProfit": ("Gross Profit", "lkr"),
+    "sales.current.marginPercent": ("Gross Margin", "pct"),
+    "sales.current.billCount": ("Completed Bills", "int"),
+    "sales.current.averageBill": ("Average Bill", "lkr"),
+    "sales.current.netTaxCollected": ("Net Tax Collected", "lkr"),
+    "sales.previous.netSales": ("Previous Month Net Sales", "lkr"),
+    "sales.previous.grossProfit": ("Previous Month Gross Profit", "lkr"),
+    "sales.change.netSales.change": ("Net Sales MoM Change", "lkr"),
+    "sales.change.netSales.changePercent": ("Net Sales MoM %", "pct"),
+    "sales.change.grossProfit.change": ("Gross Profit MoM Change", "lkr"),
+    "sales.change.grossProfit.changePercent": ("Gross Profit MoM %", "pct"),
+    "sales.change.billCount.change": ("Bill Count MoM Change", "int"),
+    "sales.change.billCount.changePercent": ("Bill Count MoM %", "pct"),
+    "sales.change.marginPercent.change": ("Margin MoM Change (pp)", "pp"),
+    "sales.change.averageBill.change": ("Average Bill MoM Change", "lkr"),
+    "sales.change.averageBill.changePercent": ("Average Bill MoM %", "pct"),
+    "inventoryRisk.cumulative.within30.valueAtCost": ("Expiring ≤30d Value", "lkr"),
+    "inventoryRisk.cumulative.within60.valueAtCost": ("Expiring ≤60d Value", "lkr"),
+    "inventoryRisk.cumulative.within90.valueAtCost": ("Expiring ≤90d Value", "lkr"),
+    "inventoryRisk.expired.valueAtCost": ("Expired Stock Value", "lkr"),
+    "inventoryRisk.lowStock.valueAtCost": ("Low Stock Value", "lkr"),
+    "slowMovers.deadValueAtCost": ("Dead Stock Value", "lkr"),
+    "slowMovers.slowValueAtCost": ("Slow Stock Value", "lkr"),
+    "creditOutstanding.balance": ("Customer Credit Net Balance", "lkr"),
+    "creditOutstanding.ageing.over_90": ("Customer Credit >90d", "lkr"),
+    "supplierDues.outstandingBalance": ("Supplier Dues Net Balance", "lkr"),
+    "supplierDues.overdueAmount": ("Supplier Dues Overdue", "lkr"),
+    "supplierDues.dueIn7DaysAmount": ("Supplier Dues Due in 7d", "lkr"),
+}
+
 
 @dataclass(frozen=True)
 class ExtractedNumber:
@@ -72,6 +125,17 @@ class ExtractedNumber:
     raw: str
     value: Decimal
     scale: str  # "unscaled" | "k" | "m" | "b"
+    explicit_sign: str = ""  # "+", "-", or ""
+    span: tuple[int, int] = (0, 0)
+
+
+@dataclass(frozen=True)
+class MetricCitation:
+    """Official POS label and formatted value for one referencedMetrics path."""
+
+    path: str
+    label: str
+    value: str
 
 
 @dataclass(frozen=True)
@@ -126,7 +190,8 @@ def build_allowed_forms_for_values(values: list[Decimal]) -> AllowedNumberForms:
     billions: set[Decimal] = set()
 
     for raw_val in values:
-        # Include abs(v) for negative deltas ("fell by Rs. 83,711.34 (3.99%)" matches -83711.34 / -3.99)
+        # Include abs(v) for negative deltas ("fell by Rs. 83,711.34 (3.99%)" matches -83711.34 / -3.99);
+        # directional sign consistency is enforced separately on sales.change.* metrics.
         candidates = [raw_val, abs(raw_val)] if raw_val < 0 else [raw_val]
         for val in candidates:
             _add_rounded_forms(unscaled, val)
@@ -181,7 +246,6 @@ def resolve_metric_path(report_dict: dict[str, Any], path: str) -> tuple[bool, A
     if not cleaned:
         return False, None
 
-    # Validate that the entire string consists solely of valid path tokens separated by dots
     tokens: list[str | int] = []
     pos = 0
     while pos < len(cleaned):
@@ -219,10 +283,43 @@ def resolve_metric_path(report_dict: dict[str, Any], path: str) -> tuple[bool, A
         else:
             return False, None
 
-    # Reject container nodes (dict/list); referencedMetrics must point to a concrete metric
     if isinstance(current, (dict, list)):
         return False, None
     return True, current
+
+
+def _format_citation_value(raw_val: Any, kind: str) -> str:
+    if raw_val is None:
+        return "—"
+    dec = _parse_numeric_scalar(raw_val)
+    if dec is None:
+        return str(raw_val)
+    if kind == "lkr":
+        return f"-Rs. {abs(dec):,.2f}" if dec < 0 else f"Rs. {dec:,.2f}"
+    if kind == "pct":
+        return f"{dec:.2f}%"
+    if kind == "pp":
+        return f"{dec:+.2f} pp"
+    if kind == "int":
+        return f"{int(dec):,}"
+    return format(dec, "f")
+
+
+def build_metric_citations(insight: InsightItem, data: MonthlyReportData) -> list[MetricCitation]:
+    """Return official POS labels & formatted values for an insight's referencedMetrics."""
+    report_dict = data.report.model_dump(by_alias=True, mode="json")
+    citations: list[MetricCitation] = []
+    for path in insight.referenced_metrics:
+        exists, val = resolve_metric_path(report_dict, path)
+        if not exists:
+            continue
+        if path in _OFFICIAL_METRIC_LABELS:
+            label, kind = _OFFICIAL_METRIC_LABELS[path]
+        else:
+            label = path
+            kind = "raw"
+        citations.append(MetricCitation(path=path, label=label, value=_format_citation_value(val, kind)))
+    return citations
 
 
 def _build_date_allow_patterns(data: MonthlyReportData) -> list[re.Pattern[str]]:
@@ -249,11 +346,9 @@ def _build_date_allow_patterns(data: MonthlyReportData) -> list[re.Pattern[str]]
 
     patterns: list[re.Pattern[str]] = []
 
-    # Exact ISO dates and YYYY-MM strings (longest first)
     for iso_str in sorted(literal_dates, key=len, reverse=True):
         patterns.append(re.compile(rf"(?<!\d){re.escape(iso_str)}(?!\d)"))
 
-    # Human-readable date expressions for dates in the report (e.g. "9 December 2026", "Dec 9, 2026")
     for d in sorted(report_dates):
         m_full = _MONTH_NAMES[d.month]
         m_abbr = _MONTH_ABBRS[d.month]
@@ -272,13 +367,11 @@ def _build_date_allow_patterns(data: MonthlyReportData) -> list[re.Pattern[str]]
             )
         )
 
-    # Month + Year expressions for months in the report (e.g. "November 2026", "Oct 2026")
     for yr, mo in sorted(months):
         m_full = _MONTH_NAMES[mo]
         m_abbr = _MONTH_ABBRS[mo]
         patterns.append(re.compile(rf"\b(?:{m_full}|{m_abbr})\.?\s+{yr}\b", re.IGNORECASE))
 
-    # Standalone report years (e.g. "in 2026")
     for yr in sorted(years):
         patterns.append(re.compile(rf"(?<!\d){yr}(?!\d)"))
 
@@ -298,7 +391,6 @@ def _build_entity_names(data: MonthlyReportData) -> list[str]:
     for c in data.report.categories.categories:
         if c.category:
             names.add(c.category)
-    # Longest first so 'Paracetamol 500mg Tablet' masks before 'Paracetamol'
     return sorted((n.strip() for n in names if n and n.strip()), key=len, reverse=True)
 
 
@@ -319,7 +411,7 @@ def mask_allowed_non_metric_tokens(text: str, data: MonthlyReportData) -> str:
 
 
 def extract_numbers(text: str) -> list[ExtractedNumber]:
-    """Extract all numeric literals and their scale (unscaled, k, m, b) from text."""
+    """Extract all numeric literals, their scale (unscaled, k, m, b), sign, and span from text."""
     results: list[ExtractedNumber] = []
     for match in _NUMBER_TOKEN_RE.finditer(text):
         sign = match.group("sign2") or match.group("sign1") or ""
@@ -342,7 +434,15 @@ def extract_numbers(text: str) -> list[ExtractedNumber]:
         else:
             scale = "unscaled"
 
-        results.append(ExtractedNumber(raw=match.group(0).strip(), value=val, scale=scale))
+        results.append(
+            ExtractedNumber(
+                raw=match.group(0).strip(),
+                value=val,
+                scale=scale,
+                explicit_sign=sign,
+                span=match.span(),
+            )
+        )
 
     return results
 
@@ -353,12 +453,73 @@ def build_report_allowed_numbers(data: MonthlyReportData) -> AllowedNumberForms:
     values: list[Decimal] = []
     _collect_numeric_values(report_dict, values)
 
-    # Derived aggregate totals exposed as properties on SlowMoversSummary
     sm = data.report.slow_movers
     values.append(Decimal(sm.total_item_count))
     values.append(sm.total_value_at_cost)
 
     return build_allowed_forms_for_values(values)
+
+
+def _clause_containing(text: str, pos: int) -> str:
+    """Return the local clause containing character offset `pos`."""
+    start = 0
+    for match in _CLAUSE_SPLIT_RE.finditer(text):
+        if match.end() <= pos:
+            start = match.end()
+        elif match.start() >= pos:
+            return text[start : match.start()]
+    return text[start:]
+
+
+def _is_change_delta_path(path: str) -> bool:
+    """True when `path` points to a month-over-month change or changePercent delta."""
+    return path.startswith("sales.change.") and (
+        path.endswith(".change") or path.endswith(".changePercent")
+    )
+
+
+def _check_change_direction(
+    index: int,
+    path: str,
+    numeric_leaf: Decimal,
+    matched_tokens: list[ExtractedNumber],
+    masked_text: str,
+) -> list[str]:
+    """Verify explicit signs and directional wording match the true sign of sales.change.* deltas."""
+    if numeric_leaf == 0:
+        return []
+
+    errors: list[str] = []
+    for tok in matched_tokens:
+        # 1. Explicit sign mismatch (e.g. "+3.99%" when actual is -3.99, or "-12.5%" when actual is +12.5)
+        if numeric_leaf < 0 and tok.explicit_sign == "+":
+            errors.append(
+                f"Insight #{index} has reversed sign '{tok.raw}' for negative metric '{path}' ({numeric_leaf})."
+            )
+            continue
+        if numeric_leaf > 0 and tok.explicit_sign == "-":
+            errors.append(
+                f"Insight #{index} has reversed sign '{tok.raw}' for positive metric '{path}' ({numeric_leaf})."
+            )
+            continue
+
+        # 2. Directional wording mismatch in the clause containing this delta
+        clause = _clause_containing(masked_text, tok.span[0])
+        has_up = bool(_UPWARD_WORD_RE.search(clause))
+        has_down = bool(_DOWNWARD_WORD_RE.search(clause))
+
+        if numeric_leaf < 0 and has_up and not has_down:
+            errors.append(
+                f"Insight #{index} describes negative metric '{path}' ({numeric_leaf}) "
+                f"with upward wording near '{tok.raw}'."
+            )
+        elif numeric_leaf > 0 and has_down and not has_up:
+            errors.append(
+                f"Insight #{index} describes positive metric '{path}' ({numeric_leaf}) "
+                f"with downward wording near '{tok.raw}'."
+            )
+
+    return errors
 
 
 def _validate_single_insight(
@@ -387,7 +548,7 @@ def _validate_single_insight(
                 f"(parsed={format(token.value, 'f')}, scale={token.scale}) not present in report_data."
             )
 
-    # 3. Every referencedMetrics path must exist, and every numeric referenced metric must appear in text
+    # 3. Every referencedMetrics path must exist, appear in text, and match direction for deltas
     for path in insight.referenced_metrics:
         exists, leaf_val = resolve_metric_path(report_dict, path)
         if not exists:
@@ -399,17 +560,20 @@ def _validate_single_insight(
         numeric_leaf = _parse_numeric_scalar(leaf_val)
         if numeric_leaf is not None and extracted:
             metric_forms = build_allowed_forms_for_values([numeric_leaf])
-            if not any(metric_forms.matches(tok) for tok in extracted):
+            matched = [tok for tok in extracted if metric_forms.matches(tok)]
+            if not matched:
                 errors.append(
                     f"Insight #{index} lists referencedMetric '{path}' (value={leaf_val}) "
                     f"but that figure is missing from the insight text."
                 )
+            elif _is_change_delta_path(path):
+                errors.extend(_check_change_direction(index, path, numeric_leaf, matched, masked))
 
     return errors
 
 
 def validate_insights(draft: InsightsDraft, data: MonthlyReportData) -> ValidationResult:
-    """Validate every number and referencedMetrics path in an LLM InsightsDraft."""
+    """Validate every number, directional sign, and referencedMetrics path in an LLM InsightsDraft."""
     report_dict = data.report.model_dump(by_alias=True, mode="json")
     allowed = build_report_allowed_numbers(data)
     errors: list[str] = []
