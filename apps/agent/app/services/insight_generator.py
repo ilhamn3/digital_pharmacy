@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 
-from app.agent.llm_client import LLMClient, LLMClientError
+from app.agent.llm_client import LLMClient, LLMClientError, LLMOutputFormatError
 from app.agent.prompts import SYSTEM_PROMPT, build_user_prompt
 from app.schemas.insights import InsightGenerationResult, TokenUsage
 from app.schemas.report import MonthlyReportData
@@ -58,6 +58,22 @@ class InsightGenerator:
 
             try:
                 response = self._llm_client.generate_insights(SYSTEM_PROMPT, user_prompt)
+            except LLMOutputFormatError as exc:
+                # Truncated or malformed JSON output is retryable within the validation retry budget
+                reason = f"Output format error on attempt {attempt}: {exc}"
+                all_reasons.append(reason)
+                retry_feedback = [
+                    "Your previous response was truncated or did not match the required JSON schema. "
+                    "Return a complete, valid JSON object with concise insights."
+                ]
+                logger.warning(
+                    "LLM output format error for month=%s (attempt %d/%d): %s",
+                    data.report.month,
+                    attempt,
+                    total_attempts,
+                    exc,
+                )
+                continue
             except LLMClientError as exc:
                 reason = f"LLM error on attempt {attempt}: {type(exc).__name__}: {exc}"
                 all_reasons.append(reason)

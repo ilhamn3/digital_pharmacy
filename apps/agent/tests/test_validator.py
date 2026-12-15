@@ -5,6 +5,7 @@ from typing import Any
 from app.schemas.insights import InsightItem, InsightsDraft
 from app.schemas.report import MonthlyReportData, MonthlyReportPayload
 from app.services.validator import (
+    build_metric_citations,
     extract_numbers,
     resolve_metric_path,
     validate_insights,
@@ -366,4 +367,108 @@ def test_extract_numbers_parses_currency_scales_and_ignores_mg_as_million() -> N
         (Decimal("1.2"), "m"),
         (Decimal("-3.99"), "unscaled"),
         (Decimal("500"), "unscaled"),
+    ]
+
+
+def test_dash_separator_is_not_misread_as_minus_sign() -> None:
+    """PR #18 review point 5: 'Net sales - Rs. 2,013,966.81' parses positively and passes."""
+    tokens = extract_numbers("Net sales - Rs. 2,013,966.81; change -Rs. 83,711.34")
+    assert [(t.value, t.explicit_sign) for t in tokens] == [
+        (Decimal("2013966.81"), ""),
+        (Decimal("-83711.34"), "-"),
+    ]
+
+    data = _real_report_data()
+    draft = InsightsDraft(
+        insights=[
+            InsightItem(
+                title="Headline - Rs. 2,013,966.81",
+                text="Net sales - Rs. 2,013,966.81 across 3,817 bills in November 2026.",
+                referenced_metrics=["sales.current.netSales", "sales.current.billCount"],
+            )
+        ]
+    )
+    res = validate_insights(draft, data)
+    assert res.passed is True, res.errors
+
+
+def test_reversed_direction_and_sign_on_sales_change_fail() -> None:
+    """PR #18 review point 1: reversed rise/fall wording or wrong explicit sign is rejected."""
+    data = _real_report_data()
+
+    # Negative change (-3.99%) described as "rose" -> REJECTED
+    draft_neg_as_up = InsightsDraft(
+        insights=[
+            InsightItem(
+                title="Sales growth",
+                text="Net sales rose by 3.99% in November 2026 to Rs. 2,013,966.81.",
+                referenced_metrics=["sales.change.netSales.changePercent", "sales.current.netSales"],
+            )
+        ]
+    )
+    res1 = validate_insights(draft_neg_as_up, data)
+    assert res1.passed is False
+    assert any("upward wording" in err for err in res1.errors)
+
+    # Positive change (+131.56%) described as "fell" -> REJECTED
+    draft_pos_as_down = InsightsDraft(
+        insights=[
+            InsightItem(
+                title="Returns update",
+                text="Customer returns fell by 131.56% to Rs. 5,376.45 in November 2026.",
+                referenced_metrics=["sales.change.returns.changePercent", "sales.current.returns"],
+            )
+        ]
+    )
+    res2 = validate_insights(draft_pos_as_down, data)
+    assert res2.passed is False
+    assert any("downward wording" in err for err in res2.errors)
+
+    # Negative change written with explicit "+" sign -> REJECTED
+    draft_wrong_sign = InsightsDraft(
+        insights=[
+            InsightItem(
+                title="Sales delta",
+                text="Net sales moved +3.99% to Rs. 2,013,966.81.",
+                referenced_metrics=["sales.change.netSales.changePercent", "sales.current.netSales"],
+            )
+        ]
+    )
+    res3 = validate_insights(draft_wrong_sign, data)
+    assert res3.passed is False
+    assert any("reversed sign" in err for err in res3.errors)
+
+    # Mixed-direction sentence with matching directions in separate clauses -> PASSES
+    draft_mixed_ok = InsightsDraft(
+        insights=[
+            InsightItem(
+                title="Sales and returns movement",
+                text=(
+                    "Net sales dipped 3.99% to Rs. 2,013,966.81 while returns rose 131.56% "
+                    "to Rs. 5,376.45 in November 2026."
+                ),
+                referenced_metrics=[
+                    "sales.change.netSales.changePercent",
+                    "sales.current.netSales",
+                    "sales.change.returns.changePercent",
+                    "sales.current.returns",
+                ],
+            )
+        ]
+    )
+    res4 = validate_insights(draft_mixed_ok, data)
+    assert res4.passed is True, res4.errors
+
+
+def test_build_metric_citations_returns_official_pos_labels() -> None:
+    data = _real_report_data()
+    item = InsightItem(
+        title="Net sales and gross profit",
+        text="Net sales were Rs. 2,013,966.81 and gross profit was Rs. 580,314.61.",
+        referenced_metrics=["sales.current.netSales", "sales.current.grossProfit"],
+    )
+    citations = build_metric_citations(item, data)
+    assert [(c.label, c.value) for c in citations] == [
+        ("Net Sales", "Rs. 2,013,966.81"),
+        ("Gross Profit", "Rs. 580,314.61"),
     ]
