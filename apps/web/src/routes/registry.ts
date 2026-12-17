@@ -53,6 +53,9 @@ const OpeningBalancesPage = lazy(() =>
 const AuditLogsPage = lazy(() =>
   import('../pages/AuditLogsPage.js').then((m) => ({ default: m.AuditLogsPage }))
 );
+const MonthlyReportsPage = lazy(() =>
+  import('../pages/MonthlyReportsPage.js').then((m) => ({ default: m.MonthlyReportsPage }))
+);
 
 export const ROUTE_REGISTRY: RouteEntry[] = [
   {
@@ -153,6 +156,13 @@ export const ROUTE_REGISTRY: RouteEntry[] = [
     roles: ['owner'],
     group: 'admin',
     element: AuditLogsPage
+  },
+  {
+    path: '/monthly-reports',
+    label: 'Monthly Reports',
+    roles: ['owner'],
+    group: 'admin',
+    element: MonthlyReportsPage
   }
 ];
 
