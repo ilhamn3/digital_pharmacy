@@ -1,0 +1,663 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Monthly Business Report — {{ month_label }} — {{ data.shop_name }}</title>
+  <style>
+    @font-face {
+      font-family: "Noto Sans";
+      src: url("{{ fonts_uri }}/NotoSans.ttf") format("truetype");
+      font-weight: 100 900;
+      font-style: normal;
+    }
+    @font-face {
+      font-family: "Noto Sans Sinhala";
+      src: url("{{ fonts_uri }}/NotoSansSinhala.ttf") format("truetype");
+      font-weight: 100 900;
+      font-style: normal;
+    }
+    @font-face {
+      font-family: "Noto Sans Tamil";
+      src: url("{{ fonts_uri }}/NotoSansTamil.ttf") format("truetype");
+      font-weight: 100 900;
+      font-style: normal;
+    }
+
+    @page {
+      size: A4 portrait;
+      margin: 14mm 12mm 18mm 12mm;
+      @bottom-left {
+        content: "Generated {{ generated_at_label }} | Figures computed from POS data";
+        font-family: "Noto Sans", "Noto Sans Sinhala", "Noto Sans Tamil", sans-serif;
+        font-size: 9pt;
+        color: #64748b;
+      }
+      @bottom-right {
+        content: "Page " counter(page) " of " counter(pages);
+        font-family: "Noto Sans", "Noto Sans Sinhala", "Noto Sans Tamil", sans-serif;
+        font-size: 9pt;
+        color: #64748b;
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      font-family: "Noto Sans", "Noto Sans Sinhala", "Noto Sans Tamil", sans-serif;
+      font-size: 11pt;
+      line-height: 1.45;
+      color: #0f172a;
+      margin: 0;
+      padding: 0;
+    }
+
+    .header {
+      border-bottom: 2.5pt solid #0f766e;
+      padding-bottom: 10pt;
+      margin-bottom: 14pt;
+    }
+
+    .shop-name {
+      font-size: 18pt;
+      font-weight: 700;
+      color: #0f172a;
+      margin: 0 0 4pt 0;
+    }
+
+    .report-subtitle {
+      font-size: 12pt;
+      font-weight: 600;
+      color: #0f766e;
+      margin: 0 0 4pt 0;
+    }
+
+    .meta-line {
+      font-size: 10pt;
+      color: #475569;
+      margin: 0;
+    }
+
+    h2 {
+      font-size: 13.5pt;
+      font-weight: 700;
+      color: #0f766e;
+      border-bottom: 1pt solid #cbd5e1;
+      padding-bottom: 3pt;
+      margin: 16pt 0 8pt 0;
+      page-break-after: avoid;
+    }
+
+    h3 {
+      font-size: 11.5pt;
+      font-weight: 700;
+      color: #1e293b;
+      margin: 12pt 0 6pt 0;
+      page-break-after: avoid;
+    }
+
+    .as-of-badge {
+      font-size: 9.5pt;
+      font-weight: 500;
+      color: #475569;
+      background: #f1f5f9;
+      border: 0.5pt solid #cbd5e1;
+      border-radius: 3pt;
+      padding: 1pt 5pt;
+      margin-left: 6pt;
+    }
+
+    .note {
+      font-size: 10pt;
+      color: #475569;
+      margin: 4pt 0 8pt 0;
+    }
+
+    .kpi-card {
+      border: 1pt solid #cbd5e1;
+      border-left: 3.5pt solid #0f766e;
+      border-radius: 4pt;
+      padding: 8pt 10pt;
+      margin-bottom: 8pt;
+      background: #f8fafc;
+      page-break-inside: avoid;
+    }
+
+    .kpi-row {
+      width: 100%;
+      border-collapse: collapse;
+    }
+
+    .kpi-row td {
+      border: none;
+      padding: 0;
+      vertical-align: baseline;
+    }
+
+    .kpi-label {
+      font-size: 10.5pt;
+      font-weight: 600;
+      color: #334155;
+    }
+
+    .kpi-value {
+      font-size: 14pt;
+      font-weight: 700;
+      color: #0f172a;
+      text-align: right;
+    }
+
+    .kpi-delta {
+      font-size: 10pt;
+      color: #475569;
+      padding-top: 2pt;
+    }
+
+    table.data-table {
+      width: 100%;
+      border-collapse: collapse;
+      table-layout: fixed;
+      margin: 6pt 0 12pt 0;
+      font-size: 10.5pt;
+    }
+
+    table.data-table th {
+      background: #0f766e;
+      color: #ffffff;
+      font-weight: 700;
+      text-align: left;
+      padding: 6pt 6pt;
+      border: 0.5pt solid #0f766e;
+      overflow-wrap: break-word;
+      word-wrap: break-word;
+    }
+
+    table.data-table td {
+      padding: 5.5pt 6pt;
+      border: 0.5pt solid #cbd5e1;
+      vertical-align: top;
+      overflow-wrap: break-word;
+      word-wrap: break-word;
+    }
+
+    table.data-table tr:nth-child(even) td {
+      background: #f8fafc;
+    }
+
+    table.data-table tr.totals-row td {
+      background: #e2e8f0;
+      font-weight: 700;
+      border-top: 1.5pt solid #64748b;
+    }
+
+    .num {
+      text-align: right;
+      white-space: nowrap;
+    }
+
+    .insight-box {
+      border: 1pt solid #cbd5e1;
+      border-left: 3.5pt solid #0284c7;
+      border-radius: 4pt;
+      background: #f0f9ff;
+      padding: 8pt 10pt;
+      margin-bottom: 8pt;
+      page-break-inside: avoid;
+    }
+
+    .insight-title {
+      font-size: 11.5pt;
+      font-weight: 700;
+      color: #0c4a6e;
+      margin: 0 0 3pt 0;
+    }
+
+    .insight-text {
+      font-size: 11pt;
+      color: #1e293b;
+      margin: 0;
+    }
+
+    .insight-citations {
+      font-size: 9pt;
+      color: #475569;
+      margin: 5pt 0 0 0;
+    }
+
+    .fallback-box {
+      border: 1pt solid #f59e0b;
+      border-left: 3.5pt solid #d97706;
+      border-radius: 4pt;
+      background: #fffbeb;
+      padding: 9pt 11pt;
+      margin: 6pt 0 12pt 0;
+      color: #92400e;
+      font-size: 11pt;
+      font-weight: 600;
+      page-break-inside: avoid;
+    }
+
+    .chart-wrap {
+      margin: 8pt 0 12pt 0;
+      page-break-inside: avoid;
+    }
+
+    .footer-block {
+      margin-top: 18pt;
+      padding-top: 8pt;
+      border-top: 1pt solid #cbd5e1;
+      font-size: 10pt;
+      color: #475569;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <p class="shop-name">{{ data.shop_name }}</p>
+    <p class="report-subtitle">Monthly Business Report — {{ month_label }}</p>
+    <p class="meta-line">
+      Period: {{ report.period.from_date.isoformat() }} to {{ report.period.to_date.isoformat() }}
+      &nbsp;|&nbsp; Compared with: {{ prev_month_label }}
+      &nbsp;|&nbsp; Currency: {{ report.currency }} ({{ report.timezone }})
+    </p>
+  </div>
+
+  <h2>1. Headline KPIs vs {{ prev_month_label }}</h2>
+
+  <div class="kpi-card">
+    <table class="kpi-row">
+      <tr>
+        <td class="kpi-label">Net Sales</td>
+        <td class="kpi-value">{{ sales.current.net_sales | fmt_lkr }}</td>
+      </tr>
+      <tr>
+        <td colspan="2" class="kpi-delta">
+          vs {{ prev_month_label }} ({{ sales.previous.net_sales | fmt_lkr }}):
+          <strong>{{ sales.change.net_sales.change | fmt_signed_lkr }}</strong>
+          ({{ sales.change.net_sales.change_percent | fmt_signed_pct }})
+        </td>
+      </tr>
+    </table>
+  </div>
+
+  <div class="kpi-card">
+    <table class="kpi-row">
+      <tr>
+        <td class="kpi-label">Gross Profit</td>
+        <td class="kpi-value">{{ sales.current.gross_profit | fmt_lkr }}</td>
+      </tr>
+      <tr>
+        <td colspan="2" class="kpi-delta">
+          vs {{ prev_month_label }} ({{ sales.previous.gross_profit | fmt_lkr }}):
+          <strong>{{ sales.change.gross_profit.change | fmt_signed_lkr }}</strong>
+          ({{ sales.change.gross_profit.change_percent | fmt_signed_pct }})
+        </td>
+      </tr>
+    </table>
+  </div>
+
+  <div class="kpi-card">
+    <table class="kpi-row">
+      <tr>
+        <td class="kpi-label">Gross Margin</td>
+        <td class="kpi-value">{{ sales.current.margin_percent | fmt_pct }}</td>
+      </tr>
+      <tr>
+        <td colspan="2" class="kpi-delta">
+          vs {{ prev_month_label }} ({{ sales.previous.margin_percent | fmt_pct }}):
+          <strong>{{ sales.change.margin_percent.change | fmt_signed_pp }}</strong>
+        </td>
+      </tr>
+    </table>
+  </div>
+
+  <div class="kpi-card">
+    <table class="kpi-row">
+      <tr>
+        <td class="kpi-label">Completed Bills</td>
+        <td class="kpi-value">{{ sales.current.bill_count | fmt_int }}</td>
+      </tr>
+      <tr>
+        <td colspan="2" class="kpi-delta">
+          vs {{ prev_month_label }} ({{ sales.previous.bill_count | fmt_int }}):
+          <strong>{{ sales.change.bill_count.change | fmt_signed_int }}</strong>
+          ({{ sales.change.bill_count.change_percent | fmt_signed_pct }})
+        </td>
+      </tr>
+    </table>
+  </div>
+
+  <div class="kpi-card">
+    <table class="kpi-row">
+      <tr>
+        <td class="kpi-label">Average Bill Value</td>
+        <td class="kpi-value">{{ sales.current.average_bill | fmt_lkr }}</td>
+      </tr>
+      <tr>
+        <td colspan="2" class="kpi-delta">
+          vs {{ prev_month_label }} ({{ sales.previous.average_bill | fmt_lkr }}):
+          <strong>{{ sales.change.average_bill.change | fmt_signed_lkr }}</strong>
+          ({{ sales.change.average_bill.change_percent | fmt_signed_pct }})
+        </td>
+      </tr>
+    </table>
+  </div>
+
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th style="width: 55%;">Sales &amp; Cost Breakdown</th>
+        <th class="num" style="width: 45%;">Amount (LKR)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Gross Sales (after discounts, excluding tax)</td>
+        <td class="num">{{ sales.current.gross_sales | fmt_lkr }}</td>
+      </tr>
+      <tr>
+        <td>Customer Returns</td>
+        <td class="num">{{ sales.current.returns | fmt_lkr }}</td>
+      </tr>
+      <tr>
+        <td>Net Sales</td>
+        <td class="num"><strong>{{ sales.current.net_sales | fmt_lkr }}</strong></td>
+      </tr>
+      <tr>
+        <td>Net Cost of Goods Sold (COGS)</td>
+        <td class="num">{{ sales.current.cogs | fmt_lkr }}</td>
+      </tr>
+      <tr>
+        <td>Gross Profit</td>
+        <td class="num"><strong>{{ sales.current.gross_profit | fmt_lkr }}</strong></td>
+      </tr>
+      <tr>
+        <td>Net Tax Collected</td>
+        <td class="num">{{ sales.current.net_tax_collected | fmt_lkr }}</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2>2. Insights &amp; Recommendations</h2>
+  {% if rendered_insights %}
+    {% for item in rendered_insights %}
+      <div class="insight-box">
+        <p class="insight-title">{{ item.title }}</p>
+        <p class="insight-text">{{ item.text }}</p>
+        {% if item.citations %}
+          <p class="insight-citations">
+            POS source:
+            {% for c in item.citations %}<strong>{{ c.label }}:</strong> {{ c.value }}{% if not loop.last %} &nbsp;&bull;&nbsp; {% endif %}{% endfor %}
+          </p>
+        {% endif %}
+      </div>
+    {% endfor %}
+  {% else %}
+    <div class="fallback-box">
+      {{ fallback_note }}
+    </div>
+  {% endif %}
+
+  <h2>3. Top {{ report.top_products.limit }} Products</h2>
+
+  <h3>By Net Quantity Sold</h3>
+  {% if report.top_products.by_quantity %}
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th style="width: 36%;">Product</th>
+          <th style="width: 18%;">Category</th>
+          <th class="num" style="width: 14%;">Net Qty</th>
+          <th class="num" style="width: 18%;">Net Sales</th>
+          <th class="num" style="width: 14%;">Margin</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for p in report.top_products.by_quantity %}
+          <tr>
+            <td>{{ p.name }}</td>
+            <td>{{ p.category }}</td>
+            <td class="num">{{ p.net_quantity | fmt_qty }}</td>
+            <td class="num">{{ p.net_sales | fmt_lkr }}</td>
+            <td class="num">{{ p.margin_percent | fmt_pct }}</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="note">No completed product sales recorded in this period.</p>
+  {% endif %}
+
+  <h3>By Gross Profit</h3>
+  {% if report.top_products.by_profit %}
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th style="width: 36%;">Product</th>
+          <th style="width: 18%;">Category</th>
+          <th class="num" style="width: 14%;">Net Qty</th>
+          <th class="num" style="width: 18%;">Gross Profit</th>
+          <th class="num" style="width: 14%;">Margin</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for p in report.top_products.by_profit %}
+          <tr>
+            <td>{{ p.name }}</td>
+            <td>{{ p.category }}</td>
+            <td class="num">{{ p.net_quantity | fmt_qty }}</td>
+            <td class="num">{{ p.gross_profit | fmt_lkr }}</td>
+            <td class="num">{{ p.margin_percent | fmt_pct }}</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="note">No completed product sales recorded in this period.</p>
+  {% endif %}
+
+  <h2>4. Category Breakdown</h2>
+  {% if report.categories.categories %}
+    <div class="chart-wrap">{{ category_chart_svg | safe }}</div>
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th style="width: 28%;">Category</th>
+          <th class="num" style="width: 22%;">Net Sales</th>
+          <th class="num" style="width: 22%;">Gross Profit</th>
+          <th class="num" style="width: 14%;">Margin</th>
+          <th class="num" style="width: 14%;">Share</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for c in report.categories.categories %}
+          <tr>
+            <td>{{ c.category }}</td>
+            <td class="num">{{ c.net_sales | fmt_lkr }}</td>
+            <td class="num">{{ c.gross_profit | fmt_lkr }}</td>
+            <td class="num">{{ c.margin_percent | fmt_pct }}</td>
+            <td class="num">{{ c.share_percent | fmt_pct }}</td>
+          </tr>
+        {% endfor %}
+        <tr class="totals-row">
+          <td>Total</td>
+          <td class="num">{{ report.categories.totals.net_sales | fmt_lkr }}</td>
+          <td class="num">{{ report.categories.totals.gross_profit | fmt_lkr }}</td>
+          <td class="num">{{ report.categories.totals.margin_percent | fmt_pct }}</td>
+          <td class="num">100.00%</td>
+        </tr>
+      </tbody>
+    </table>
+  {% else %}
+    <p class="note">No category sales recorded in this period.</p>
+  {% endif %}
+
+  <h2>
+    5. Dead &amp; Slow Stock
+    <span class="as-of-badge">As of {{ report.slow_movers.as_of.isoformat() }}</span>
+  </h2>
+  <p class="note">
+    Current stock snapshot (dead stock: no sale in {{ report.slow_movers.days }} days;
+    slow stock: over {{ report.slow_movers.slow_cover_days }} days of cover). Totals only.
+  </p>
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th style="width: 48%;">Stock Category</th>
+        <th class="num" style="width: 20%;">Products</th>
+        <th class="num" style="width: 32%;">Value at Cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Dead Stock (no sales in {{ report.slow_movers.days }} days)</td>
+        <td class="num">{{ report.slow_movers.dead_count | fmt_int }}</td>
+        <td class="num">{{ report.slow_movers.dead_value_at_cost | fmt_lkr }}</td>
+      </tr>
+      <tr>
+        <td>Slow-Moving Stock (&gt;{{ report.slow_movers.slow_cover_days }} days cover)</td>
+        <td class="num">{{ report.slow_movers.slow_count | fmt_int }}</td>
+        <td class="num">{{ report.slow_movers.slow_value_at_cost | fmt_lkr }}</td>
+      </tr>
+      <tr class="totals-row">
+        <td>Total Tied-Up Value</td>
+        <td class="num">{{ report.slow_movers.total_item_count | fmt_int }}</td>
+        <td class="num">{{ report.slow_movers.total_value_at_cost | fmt_lkr }}</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2>
+    6. Expiry Risk &amp; Low Stock
+    <span class="as-of-badge">As of {{ report.inventory_risk.as_of.isoformat() }}</span>
+  </h2>
+  <div class="chart-wrap">{{ expiry_chart_svg | safe }}</div>
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th style="width: 44%;">Risk Window</th>
+        <th class="num" style="width: 18%;">Batches</th>
+        <th class="num" style="width: 38%;">Value at Cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Expiring within 30 days</td>
+        <td class="num">{{ report.inventory_risk.cumulative.within_30.batch_count | fmt_int }}</td>
+        <td class="num">{{ report.inventory_risk.cumulative.within_30.value_at_cost | fmt_lkr }}</td>
+      </tr>
+      <tr>
+        <td>Expiring within 60 days (cumulative)</td>
+        <td class="num">{{ report.inventory_risk.cumulative.within_60.batch_count | fmt_int }}</td>
+        <td class="num">{{ report.inventory_risk.cumulative.within_60.value_at_cost | fmt_lkr }}</td>
+      </tr>
+      <tr>
+        <td>Expiring within 90 days (cumulative)</td>
+        <td class="num">{{ report.inventory_risk.cumulative.within_90.batch_count | fmt_int }}</td>
+        <td class="num">{{ report.inventory_risk.cumulative.within_90.value_at_cost | fmt_lkr }}</td>
+      </tr>
+      <tr>
+        <td>Already Expired Stock on Hand</td>
+        <td class="num">{{ report.inventory_risk.expired.batch_count | fmt_int }}</td>
+        <td class="num">{{ report.inventory_risk.expired.value_at_cost | fmt_lkr }}</td>
+      </tr>
+      <tr>
+        <td>Low-Stock Products ({{ report.inventory_risk.low_stock.out_of_stock_count | fmt_int }} out of stock)</td>
+        <td class="num">{{ report.inventory_risk.low_stock.product_count | fmt_int }}</td>
+        <td class="num">{{ report.inventory_risk.low_stock.value_at_cost | fmt_lkr }}</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2>
+    7. Money Position
+    <span class="as-of-badge">As of {{ report.credit_outstanding.as_of.isoformat() }}</span>
+  </h2>
+
+  <h3>Customer Credit Outstanding (Aggregated Totals Only)</h3>
+  <div class="chart-wrap">{{ credit_chart_svg | safe }}</div>
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th style="width: 55%;">Metric / Ageing Bucket</th>
+        <th class="num" style="width: 45%;">Value</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Total Net Customer Credit ({{ report.credit_outstanding.customer_count | fmt_int }} accounts, {{ report.credit_outstanding.over_limit_count | fmt_int }} over limit)</td>
+        <td class="num"><strong>{{ report.credit_outstanding.balance | fmt_lkr }}</strong></td>
+      </tr>
+      <tr>
+        <td>0–30 days</td>
+        <td class="num">{{ report.credit_outstanding.ageing.days_0_30 | fmt_lkr }}</td>
+      </tr>
+      <tr>
+        <td>31–60 days</td>
+        <td class="num">{{ report.credit_outstanding.ageing.days_31_60 | fmt_lkr }}</td>
+      </tr>
+      <tr>
+        <td>61–90 days</td>
+        <td class="num">{{ report.credit_outstanding.ageing.days_61_90 | fmt_lkr }}</td>
+      </tr>
+      <tr>
+        <td>Over 90 days</td>
+        <td class="num">{{ report.credit_outstanding.ageing.over_90 | fmt_lkr }}</td>
+      </tr>
+      <tr>
+        <td>Unapplied Store Credit</td>
+        <td class="num">{{ report.credit_outstanding.unapplied_credit | fmt_lkr }}</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h3>Supplier Dues (Aggregated Totals Only — As of {{ report.supplier_dues.as_of.isoformat() }})</h3>
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th style="width: 55%;">Metric / Ageing Bucket</th>
+        <th class="num" style="width: 45%;">Value</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Total Net Supplier Payables ({{ report.supplier_dues.supplier_count | fmt_int }} suppliers)</td>
+        <td class="num"><strong>{{ report.supplier_dues.outstanding_balance | fmt_lkr }}</strong></td>
+      </tr>
+      <tr>
+        <td>Overdue Amount</td>
+        <td class="num">{{ report.supplier_dues.overdue_amount | fmt_lkr }}</td>
+      </tr>
+      <tr>
+        <td>Due in Next 7 Days</td>
+        <td class="num">{{ report.supplier_dues.due_in_7_days_amount | fmt_lkr }}</td>
+      </tr>
+      <tr>
+        <td>0–30 days</td>
+        <td class="num">{{ report.supplier_dues.ageing.days_0_30 | fmt_lkr }}</td>
+      </tr>
+      <tr>
+        <td>31–60 days</td>
+        <td class="num">{{ report.supplier_dues.ageing.days_31_60 | fmt_lkr }}</td>
+      </tr>
+      <tr>
+        <td>61–90 days</td>
+        <td class="num">{{ report.supplier_dues.ageing.days_61_90 | fmt_lkr }}</td>
+      </tr>
+      <tr>
+        <td>Over 90 days</td>
+        <td class="num">{{ report.supplier_dues.ageing.over_90 | fmt_lkr }}</td>
+      </tr>
+      <tr>
+        <td>Unapplied Supplier Advances / Credits</td>
+        <td class="num">{{ report.supplier_dues.unapplied_credit | fmt_lkr }}</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <div class="footer-block">
+    Generated on {{ generated_at_label }} ({{ report.timezone }}). Figures computed from POS data.
+  </div>
+</body>
+</html>

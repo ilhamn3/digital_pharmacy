@@ -83,6 +83,9 @@ services:
       AGENT_DATABASE_URL: ${AGENT_DATABASE_URL:-}
       EMAIL_PROVIDER_KEY: ${EMAIL_PROVIDER_KEY:-}
       EMAIL_FROM: ${EMAIL_FROM:-}
+      REPORTS_DIR: /data/reports
+    volumes:
+      - report_data:/data/reports
     expose:
       - "8000"
     healthcheck:
@@ -94,4 +97,5 @@ services:
 
 volumes:
   pgdata:
+  report_data:
 

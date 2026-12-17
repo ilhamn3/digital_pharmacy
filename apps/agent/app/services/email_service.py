@@ -506,12 +506,14 @@ class EmailDeliveryService:
         email_html: str,
         pdf_bytes: bytes,
         already_sent_recipients: Sequence[str] = (),
+        update_log_store: bool = True,
     ) -> EmailDeliveryResult:
         """Validate, build, send (with Idempotency-Key & 3x backoff), update report_logs, and audit."""
         # Guard against sending duplicates if report_log is already marked sent
-        is_already_sent = getattr(self._log_store, "is_already_sent", None)
-        if callable(is_already_sent) and is_already_sent(report_log_id):
-            raise EmailAlreadySentError(f"Report log '{report_log_id}' is already marked sent.")
+        if update_log_store:
+            is_already_sent = getattr(self._log_store, "is_already_sent", None)
+            if callable(is_already_sent) and is_already_sent(report_log_id):
+                raise EmailAlreadySentError(f"Report log '{report_log_id}' is already marked sent.")
 
         # Validate inputs inside failure-recording block so misconfigurations are always logged & audited
         try:
@@ -523,13 +525,14 @@ class EmailDeliveryService:
                 )
         except EmailServiceError as exc:
             safe_error = redact_secrets(str(exc), self._secrets)
-            self._record_failure(
-                report_log_id,
-                period_month,
-                safe_error,
-                recipient_count=len(recipients),
-                failed_count=len(recipients),
-            )
+            if update_log_store:
+                self._record_failure(
+                    report_log_id,
+                    period_month,
+                    safe_error,
+                    recipient_count=len(recipients),
+                    failed_count=len(recipients),
+                )
             raise
 
         already_set = {addr.strip().lower() for addr in already_sent_recipients if addr and addr.strip()}
@@ -636,14 +639,28 @@ class EmailDeliveryService:
                 + "; ".join(summary_parts),
                 self._secrets,
             )
-            self._record_failure(
-                report_log_id,
-                period_month,
-                safe_error,
-                recipient_count=len(validated_recipients),
-                delivered_count=len(delivered_recipients),
-                failed_count=len(failed_recipients),
-            )
+            if update_log_store:
+                self._record_failure(
+                    report_log_id,
+                    period_month,
+                    safe_error,
+                    recipient_count=len(validated_recipients),
+                    delivered_count=len(delivered_recipients),
+                    failed_count=len(failed_recipients),
+                )
+            else:
+                self._emit_audit_safe(
+                    "REPORT_SEND_FAILED",
+                    report_log_id,
+                    {
+                        "periodMonth": period_month,
+                        "provider": self._provider.provider_name,
+                        "recipientCount": len(validated_recipients),
+                        "deliveredCount": len(delivered_recipients),
+                        "failedCount": len(failed_recipients),
+                        "error": safe_error,
+                    },
+                )
             raise EmailDeliveryError(
                 safe_error,
                 retryable=False,
@@ -665,7 +682,7 @@ class EmailDeliveryService:
                 "messageCount": len(message_ids),
             },
         )
-        if self._log_store is not None:
+        if update_log_store and self._log_store is not None:
             self._log_store.mark_sent(report_log_id, sent_at=sent_at)
 
         logger.info(
