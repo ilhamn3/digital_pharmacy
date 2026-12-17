@@ -6,7 +6,18 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-RUN addgroup --system appuser && adduser --system --ingroup appuser --no-create-home appuser
+# System libraries required by WeasyPrint (Pango, HarfBuzz, Fontconfig, GDK-Pixbuf)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libpango-1.0-0 \
+    libpangoft2-1.0-0 \
+    libharfbuzz0b \
+    libfontconfig1 \
+    libgdk-pixbuf-2.0-0 \
+    shared-mime-info \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN addgroup --system appuser && adduser --system --ingroup appuser --no-create-home appuser \
+    && mkdir -p /data/reports && chown -R appuser:appuser /data/reports
 
 COPY apps/agent/requirements.txt ./requirements.txt
 RUN pip install --upgrade pip && pip install -r requirements.txt
