@@ -62,7 +62,15 @@ const SAMPLE_LOGS_RESPONSE: ReportLogsResponse = {
     periodMonth: '2026-11',
     error: 'Resend rate/quota limit HTTP 429',
     createdAt: '2026-12-01T00:35:00Z'
-  }
+  },
+  failedMonths: [
+    {
+      id: '11111111-1111-4111-8111-111111111111',
+      periodMonth: '2026-11',
+      error: 'Resend rate/quota limit HTTP 429',
+      createdAt: '2026-12-01T00:35:00Z'
+    }
+  ]
 };
 
 function renderPage() {
@@ -91,13 +99,14 @@ describe('MonthlyReportsPage (Phase 3 Ch.8)', () => {
   it('renders failure banner, recipients editor, and history table with fallback flag', async () => {
     renderPage();
 
-    // Failure banner appears for latestFailed
+    // Failure banner appears for unresolved failed month
     const alert = await screen.findByRole('alert');
-    expect(alert.textContent).toContain('Latest monthly report failed (2026-11)');
+    expect(alert.textContent).toContain('Monthly report failed (2026-11)');
     expect(alert.textContent).toContain('Resend rate/quota limit HTTP 429');
 
-    // Existing recipient shown
-    expect(await screen.findByText('owner@pharmacy.lk')).toBeTruthy();
+    // Existing recipient shown in both editor and "Will send to:" preview
+    expect((await screen.findAllByText('owner@pharmacy.lk')).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/will send to:/i)).toBeTruthy();
 
     // History table shows both rows, fallback badge, and AI insights badge
     expect(await screen.findByText('Fallback (Numbers Only)')).toBeTruthy();
@@ -105,19 +114,28 @@ describe('MonthlyReportsPage (Phase 3 Ch.8)', () => {
     expect(screen.getAllByText('Download PDF')).toHaveLength(2);
   });
 
-  it('adds and saves recipients via PUT /report-jobs/report-recipients', async () => {
+  it('disables Send Now and Retry while recipients have unsaved changes, then saves and re-enables', async () => {
     vi.mocked(api.put).mockResolvedValueOnce({
       recipients: ['owner@pharmacy.lk', 'partner@pharmacy.lk']
     });
 
     renderPage();
-    await screen.findByText('owner@pharmacy.lk');
+    await screen.findByText(/will send to:/i);
+
+    const sendNowBtn = screen.getByRole('button', { name: /send now/i }) as HTMLButtonElement;
+    const retryBtn = screen.getByRole('button', { name: /retry 2026-11/i }) as HTMLButtonElement;
+    expect(sendNowBtn.disabled).toBe(false);
+    expect(retryBtn.disabled).toBe(false);
 
     const input = screen.getByLabelText('New recipient email');
     fireEvent.change(input, { target: { value: 'partner@pharmacy.lk' } });
     fireEvent.click(screen.getByRole('button', { name: /add/i }));
 
     expect(screen.getByText('partner@pharmacy.lk')).toBeTruthy();
+    // Unsaved changes disable Send Now and Retry and warn the owner
+    expect(sendNowBtn.disabled).toBe(true);
+    expect(retryBtn.disabled).toBe(true);
+    expect(screen.getByText(/unsaved recipient changes/i)).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: /save recipients/i }));
 
@@ -127,9 +145,11 @@ describe('MonthlyReportsPage (Phase 3 Ch.8)', () => {
       });
     });
     expect(await screen.findByText('Report recipients saved.')).toBeTruthy();
+    expect(sendNowBtn.disabled).toBe(false);
+    expect(retryBtn.disabled).toBe(false);
   });
 
-  it('triggers Send Now (with force) and Send Test to Me', async () => {
+  it('triggers Retry with force=false, Send Now (with force), and Send Test to Me', async () => {
     vi.mocked(api.post).mockResolvedValue({
       status: 'sent',
       period_month: '2026-10',
@@ -137,7 +157,16 @@ describe('MonthlyReportsPage (Phase 3 Ch.8)', () => {
     });
 
     renderPage();
-    await screen.findByText('owner@pharmacy.lk');
+    await screen.findByText(/will send to:/i);
+
+    // Retry button sends force: false to preserve already-sent protection
+    fireEvent.click(screen.getByRole('button', { name: /retry 2026-11/i }));
+    await waitFor(() => {
+      expect(api.post).toHaveBeenCalledWith('/report-jobs/send-now', {
+        month: '2026-11',
+        force: false
+      });
+    });
 
     const monthInput = screen.getByLabelText('Report Month');
     fireEvent.change(monthInput, { target: { value: '2026-10' } });
