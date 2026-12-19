@@ -460,6 +460,110 @@ def test_reversed_direction_and_sign_on_sales_change_fail() -> None:
     assert res4.passed is True, res4.errors
 
 
+def test_direction_check_handles_rs_decimals_unreferenced_deltas_stronger_weaker_and_compound_clauses() -> None:
+    """PR #18 follow-up review: Rs./decimal punctuation, unreferenced deltas, stronger/weaker, and compound clauses."""
+    data = _real_report_data()
+    # In _real_report_data(): netSales changePercent = -3.99 (down), grossProfit changePercent = -4.50 (down),
+    # returns changePercent = +131.56 (up).
+
+    # Row 1: "Rs." and decimal point must NOT split the direction verb from the trailing percentage
+    draft_rs_split = InsightsDraft(
+        insights=[
+            InsightItem(
+                title="Sales summary",
+                text="Net sales rose to Rs. 2,013,966.81 (3.99%).",
+                referenced_metrics=["sales.current.netSales", "sales.change.netSales.changePercent"],
+            )
+        ]
+    )
+    res_rs = validate_insights(draft_rs_split, data)
+    assert res_rs.passed is False
+    assert any("upward wording" in err for err in res_rs.errors)
+
+    # Row 2: Unreferenced sales.change.* percentage still gets direction-checked when only sales.current.* is cited
+    draft_unreferenced_delta = InsightsDraft(
+        insights=[
+            InsightItem(
+                title="Sales summary",
+                text="Net sales rose 3.99% to Rs. 2,013,966.81.",
+                referenced_metrics=["sales.current.netSales"],
+            )
+        ]
+    )
+    res_unref = validate_insights(draft_unreferenced_delta, data)
+    assert res_unref.passed is False
+    assert any("upward wording" in err for err in res_unref.errors)
+
+    # Row 3: "stronger" and "weaker" are recognized directional cues (even after the number)
+    draft_stronger = InsightsDraft(
+        insights=[
+            InsightItem(
+                title="Sales summary",
+                text="Net sales were 3.99% stronger than last month.",
+                referenced_metrics=["sales.change.netSales.changePercent"],
+            )
+        ]
+    )
+    assert validate_insights(draft_stronger, data).passed is False
+
+    draft_weaker = InsightsDraft(
+        insights=[
+            InsightItem(
+                title="Returns summary",
+                text="Customer returns were 131.56% weaker than last month.",
+                referenced_metrics=["sales.change.returns.changePercent"],
+            )
+        ]
+    )
+    assert validate_insights(draft_weaker, data).passed is False
+
+    # Compound "and" sentence with both directions reversed -> BOTH caught
+    draft_compound_both_wrong = InsightsDraft(
+        insights=[
+            InsightItem(
+                title="Monthly performance",
+                text="Net sales rose by 3.99% and gross profit rose by 4.50%.",
+                referenced_metrics=[
+                    "sales.change.netSales.changePercent",
+                    "sales.change.grossProfit.changePercent",
+                ],
+            )
+        ]
+    )
+    res_compound = validate_insights(draft_compound_both_wrong, data)
+    assert res_compound.passed is False
+    assert len(res_compound.errors) == 2
+
+    # Compound "and" sentence with matching directions -> PASSES
+    draft_compound_ok = InsightsDraft(
+        insights=[
+            InsightItem(
+                title="Monthly performance",
+                text="Net sales fell by 3.99% and returns rose by 131.56%.",
+                referenced_metrics=[
+                    "sales.change.netSales.changePercent",
+                    "sales.change.returns.changePercent",
+                ],
+            )
+        ]
+    )
+    res_compound_ok = validate_insights(draft_compound_ok, data)
+    assert res_compound_ok.passed is True, res_compound_ok.errors
+
+    # Unrelated opposite wording separated by comma -> PASSES (no false positive)
+    draft_comma_isolated = InsightsDraft(
+        insights=[
+            InsightItem(
+                title="Returns note",
+                text="Despite lower sales, the month-on-month change in returns was 131.56%.",
+                referenced_metrics=["sales.change.returns.changePercent"],
+            )
+        ]
+    )
+    res_comma = validate_insights(draft_comma_isolated, data)
+    assert res_comma.passed is True, res_comma.errors
+
+
 def test_build_metric_citations_returns_official_pos_labels() -> None:
     data = _real_report_data()
     item = InsightItem(

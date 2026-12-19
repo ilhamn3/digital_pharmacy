@@ -90,6 +90,100 @@ function getAgentConfig(): { baseUrl: string; token: string } | null {
   return { baseUrl, token };
 }
 
+function isTimeoutError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (error.name === 'TimeoutError' || error.name === 'AbortError') return true;
+  const cause = (error as { cause?: unknown }).cause;
+  return cause instanceof Error && (cause.name === 'TimeoutError' || cause.name === 'AbortError');
+}
+
+function extractAgentMessage(data: Record<string, unknown>, upstreamStatus: number): string {
+  if (typeof data.message === 'string' && data.message.trim()) {
+    return data.message.trim();
+  }
+  const detail = data.detail;
+  if (typeof detail === 'string' && detail.trim()) {
+    return detail.trim();
+  }
+  if (Array.isArray(detail) && detail.length > 0) {
+    const parts = detail
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        if (item && typeof item === 'object' && typeof (item as { msg?: unknown }).msg === 'string') {
+          return (item as { msg: string }).msg;
+        }
+        return '';
+      })
+      .filter(Boolean);
+    if (parts.length > 0) return parts.join('; ');
+  }
+  if (detail && typeof detail === 'object') {
+    const dObj = detail as Record<string, unknown>;
+    if (typeof dObj.message === 'string' && dObj.message.trim()) return dObj.message.trim();
+  }
+  if (typeof data.error === 'string' && data.error.trim() && !/^[A-Z0-9_]+$/.test(data.error.trim())) {
+    return data.error.trim();
+  }
+
+  switch (upstreamStatus) {
+    case 409:
+      return 'A report run for this month is already in progress. Check Report History in a moment.';
+    case 404:
+      return 'Requested reporting endpoint or resource was not found on the agent service.';
+    case 503:
+      return 'Reporting agent is not fully configured (check database, email, or service token settings).';
+    case 400:
+    case 422:
+      return 'Invalid report request parameters.';
+    default:
+      return `Reporting agent returned HTTP ${upstreamStatus}.`;
+  }
+}
+
+function normalizeAgentErrorResponse(
+  upstreamStatus: number,
+  raw: unknown
+): { status: number; body: Record<string, unknown> } {
+  // Never pass an agent 401/403 through to the browser as 401, which would make the SPA treat
+  // the owner's JWT as expired and enter a refresh/retry loop.
+  if (upstreamStatus === 401 || upstreamStatus === 403) {
+    return {
+      status: 502,
+      body: {
+        error: 'AGENT_AUTH_ERROR',
+        message: 'Reporting agent authentication failed. Check that AGENT_SERVICE_TOKEN matches on both API and agent.'
+      }
+    };
+  }
+
+  const data = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const message = extractAgentMessage(data, upstreamStatus);
+
+  let errorCode: string;
+  if (typeof data.error === 'string' && /^[A-Z0-9_]+$/.test(data.error.trim())) {
+    errorCode = data.error.trim();
+  } else if (upstreamStatus === 409) {
+    errorCode = 'REPORT_JOB_LOCKED';
+  } else if (upstreamStatus === 404) {
+    errorCode = 'AGENT_NOT_FOUND';
+  } else if (upstreamStatus === 503) {
+    errorCode = 'AGENT_NOT_CONFIGURED';
+  } else if (upstreamStatus === 400 || upstreamStatus === 422) {
+    errorCode = 'VALIDATION_ERROR';
+  } else {
+    errorCode = 'AGENT_UPSTREAM_ERROR';
+  }
+
+  return {
+    status: upstreamStatus,
+    body: {
+      ...data,
+      error: errorCode,
+      message
+    }
+  };
+}
+
 /**
  * GET /api/v1/report-jobs/report-recipients
  */
@@ -178,7 +272,7 @@ router.get('/report-logs', async (req: AuthenticatedRequest, res: Response) => {
   const offset = (page - 1) * limit;
 
   try {
-    const [countRes, rowsRes, latestNonTestRes] = await Promise.all([
+    const [countRes, rowsRes, failedMonthsRes] = await Promise.all([
       pool.query(`SELECT COUNT(*)::int AS total FROM report_logs`),
       pool.query(
         `SELECT id,
@@ -200,30 +294,33 @@ router.get('/report-logs', async (req: AuthenticatedRequest, res: Response) => {
          LIMIT $1 OFFSET $2`,
         [limit, offset]
       ),
+      // Surface every month whose most recent non-test run failed, so sending a different month
+      // never hides an earlier unresolved failure.
       pool.query(
         `SELECT id,
                 to_char(period_month, 'YYYY-MM') AS period_month,
-                status,
                 error,
                 created_at
-         FROM report_logs
-         WHERE is_test = FALSE
-         ORDER BY created_at DESC
-         LIMIT 1`
+         FROM (
+           SELECT DISTINCT ON (period_month)
+                  id, period_month, status, error, created_at
+           FROM report_logs
+           WHERE is_test = FALSE
+           ORDER BY period_month DESC, created_at DESC, id DESC
+         ) latest_per_month
+         WHERE status = 'failed'
+         ORDER BY period_month DESC`
       )
     ]);
 
     const total: number = countRes.rows[0]?.total ?? 0;
-    const latestRow = latestNonTestRes.rows[0];
-    const latestFailed =
-      latestRow && latestRow.status === 'failed'
-        ? {
-            id: latestRow.id,
-            periodMonth: latestRow.period_month,
-            error: latestRow.error,
-            createdAt: latestRow.created_at
-          }
-        : null;
+    const failedMonths = failedMonthsRes.rows.map((r) => ({
+      id: r.id as string,
+      periodMonth: r.period_month as string,
+      error: (r.error as string | null) ?? null,
+      createdAt: r.created_at
+    }));
+    const latestFailed = failedMonths[0] ?? null;
 
     const logs = rowsRes.rows.map((r) => ({
       id: r.id,
@@ -250,7 +347,8 @@ router.get('/report-logs', async (req: AuthenticatedRequest, res: Response) => {
         total,
         totalPages: Math.max(1, Math.ceil(total / limit))
       },
-      latestFailed
+      latestFailed,
+      failedMonths
     });
   } catch (error) {
     console.error('List report logs error:', error instanceof Error ? error.message : error);
@@ -297,6 +395,12 @@ router.get('/report-logs/:id/pdf', async (req: AuthenticatedRequest, res: Respon
     if (upstream.status === 404) {
       return res.status(404).json({ error: 'NOT_FOUND', message: 'Report PDF not found on agent' });
     }
+    if (upstream.status === 401 || upstream.status === 403) {
+      return res.status(502).json({
+        error: 'AGENT_AUTH_ERROR',
+        message: 'Reporting agent authentication failed. Check that AGENT_SERVICE_TOKEN matches on both API and agent.'
+      });
+    }
     if (!upstream.ok) {
       return res.status(502).json({
         error: 'AGENT_UPSTREAM_ERROR',
@@ -311,6 +415,12 @@ router.get('/report-logs/:id/pdf', async (req: AuthenticatedRequest, res: Respon
     return res.send(pdfBuffer);
   } catch (error) {
     console.error('Stream report PDF error:', error instanceof Error ? error.message : error);
+    if (isTimeoutError(error)) {
+      return res.status(504).json({
+        error: 'AGENT_TIMEOUT',
+        message: 'Timed out while downloading the report PDF from the agent. Please try again.'
+      });
+    }
     return res.status(502).json({ error: 'AGENT_UNREACHABLE', message: 'Could not download report PDF from agent' });
   }
 });
@@ -349,9 +459,19 @@ router.post('/send-now', sendNowLimiter, async (req: AuthenticatedRequest, res: 
     });
 
     const data = await upstream.json().catch(() => ({}));
+    if (!upstream.ok) {
+      const normalized = normalizeAgentErrorResponse(upstream.status, data);
+      return res.status(normalized.status).json(normalized.body);
+    }
     return res.status(upstream.status).json(data);
   } catch (error) {
     console.error('Proxy send-now error:', error instanceof Error ? error.message : error);
+    if (isTimeoutError(error)) {
+      return res.status(504).json({
+        error: 'AGENT_TIMEOUT',
+        message: 'The report is still running in the background. Check Report History in a few minutes before trying again.'
+      });
+    }
     return res.status(502).json({ error: 'AGENT_UNREACHABLE', message: 'Reporting agent could not be reached' });
   }
 });
@@ -401,9 +521,19 @@ router.post('/send-test', sendTestLimiter, async (req: AuthenticatedRequest, res
     });
 
     const data = await upstream.json().catch(() => ({}));
+    if (!upstream.ok) {
+      const normalized = normalizeAgentErrorResponse(upstream.status, data);
+      return res.status(normalized.status).json(normalized.body);
+    }
     return res.status(upstream.status).json(data);
   } catch (error) {
     console.error('Proxy send-test error:', error instanceof Error ? error.message : error);
+    if (isTimeoutError(error)) {
+      return res.status(504).json({
+        error: 'AGENT_TIMEOUT',
+        message: 'The test report is still running in the background. Check Report History in a few minutes before trying again.'
+      });
+    }
     return res.status(502).json({ error: 'AGENT_UNREACHABLE', message: 'Reporting agent could not be reached' });
   }
 });
