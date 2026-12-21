@@ -37,6 +37,13 @@ export interface ReportLogItem {
   sentAt: string | null;
 }
 
+export interface FailedMonthSummary {
+  id: string;
+  periodMonth: string;
+  error: string | null;
+  createdAt: string;
+}
+
 export interface ReportLogsResponse {
   logs: ReportLogItem[];
   pagination: {
@@ -45,12 +52,8 @@ export interface ReportLogsResponse {
     total: number;
     totalPages: number;
   };
-  latestFailed: {
-    id: string;
-    periodMonth: string;
-    error: string | null;
-    createdAt: string;
-  } | null;
+  latestFailed: FailedMonthSummary | null;
+  failedMonths?: FailedMonthSummary[];
 }
 
 export interface ReportJobRunResponse {
@@ -179,6 +182,11 @@ export const MonthlyReportsContent: React.FC = () => {
           kind: 'success',
           text: `Report for ${data.period_month} was already sent. Enable "Force resend" to send again.`
         });
+      } else if (data.status === 'failed') {
+        setActionMessage({
+          kind: 'error',
+          text: data.error || `Monthly report for ${data.period_month} failed.`
+        });
       } else {
         setActionMessage({
           kind: 'success',
@@ -245,9 +253,12 @@ export const MonthlyReportsContent: React.FC = () => {
     }
   };
 
-  const latestFailed = logsQuery.data?.latestFailed;
+  const savedRecipients = recipientsQuery.data?.recipients ?? [];
+  const unresolvedFailures: FailedMonthSummary[] =
+    logsQuery.data?.failedMonths ?? (logsQuery.data?.latestFailed ? [logsQuery.data.latestFailed] : []);
   const logs = logsQuery.data?.logs ?? [];
   const pagination = logsQuery.data?.pagination;
+  const canSendToRecipients = !recipientsDirty && savedRecipients.length > 0;
 
   return (
     <div className="p-6 max-w-6xl mx-auto space-y-6">
@@ -274,31 +285,38 @@ export const MonthlyReportsContent: React.FC = () => {
         </button>
       </div>
 
-      {/* Failure warning banner */}
-      {latestFailed && (
+      {/* Failure warning banner for every month whose latest non-test run failed */}
+      {unresolvedFailures.length > 0 && (
         <div
           role="alert"
-          className="rounded-lg border border-red-300 bg-red-50 p-4 flex flex-wrap items-start justify-between gap-3"
+          className="rounded-lg border border-red-300 bg-red-50 p-4 space-y-3"
         >
-          <div className="flex items-start gap-3">
-            <AlertTriangle className="w-5 h-5 text-red-600 mt-0.5 shrink-0" />
-            <div>
-              <p className="font-semibold text-red-900">
-                Latest monthly report failed ({latestFailed.periodMonth})
-              </p>
-              <p className="text-sm text-red-800 mt-0.5">
-                {latestFailed.error || 'Email delivery failed after retries.'}
-              </p>
+          {unresolvedFailures.map((failed) => (
+            <div
+              key={failed.id}
+              className="flex flex-wrap items-start justify-between gap-3"
+            >
+              <div className="flex items-start gap-3">
+                <AlertTriangle className="w-5 h-5 text-red-600 mt-0.5 shrink-0" />
+                <div>
+                  <p className="font-semibold text-red-900">
+                    Monthly report failed ({failed.periodMonth})
+                  </p>
+                  <p className="text-sm text-red-800 mt-0.5">
+                    {failed.error || 'Email delivery failed after retries.'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={!canSendToRecipients || sendNowMutation.isPending || sendTestMutation.isPending}
+                onClick={() => sendNowMutation.mutate({ month: failed.periodMonth, force: false })}
+                className="px-3 py-1.5 text-sm font-medium rounded-md bg-red-700 text-white hover:bg-red-800 disabled:opacity-50"
+              >
+                Retry {failed.periodMonth}
+              </button>
             </div>
-          </div>
-          <button
-            type="button"
-            disabled={sendNowMutation.isPending}
-            onClick={() => sendNowMutation.mutate({ month: latestFailed.periodMonth, force: true })}
-            className="px-3 py-1.5 text-sm font-medium rounded-md bg-red-700 text-white hover:bg-red-800 disabled:opacity-50"
-          >
-            Retry {latestFailed.periodMonth}
-          </button>
+          ))}
         </div>
       )}
 
@@ -424,12 +442,26 @@ export const MonthlyReportsContent: React.FC = () => {
               />
               Force resend even if already sent for this month
             </label>
+
+            {recipientsDirty ? (
+              <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-3 py-2">
+                You have unsaved recipient changes. Save Recipients before sending.
+              </p>
+            ) : savedRecipients.length > 0 ? (
+              <p className="text-xs text-slate-600">
+                Will send to: <span className="font-medium text-slate-800">{savedRecipients.join(', ')}</span>
+              </p>
+            ) : (
+              <p className="text-xs text-slate-500 italic">
+                Add and save at least one recipient to enable Send Now.
+              </p>
+            )}
           </div>
 
           <div className="flex flex-wrap gap-3 pt-2">
             <button
               type="button"
-              disabled={!selectedMonth || sendNowMutation.isPending || sendTestMutation.isPending}
+              disabled={!selectedMonth || !canSendToRecipients || sendNowMutation.isPending || sendTestMutation.isPending}
               onClick={() => sendNowMutation.mutate({ month: selectedMonth, force: forceResend })}
               className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-teal-700 text-white hover:bg-teal-800 disabled:opacity-50"
             >

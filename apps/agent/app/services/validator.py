@@ -26,20 +26,27 @@ _NUMBER_TOKEN_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Clause splitter for local directional-sign verification on sales.change.* metrics
-_CLAUSE_SPLIT_RE = re.compile(r"[.;!?]|\b(?:while|whereas|although|but)\b", re.IGNORECASE)
+# Clause splitter for local directional-sign verification on sales.change.* metrics.
+# Periods only split when followed by whitespace/end and NOT after "Rs", so currency prefixes
+# ("Rs. 2,640,894.65") and decimals stay in the same clause as the direction verb.
+# Non-numeric commas also split clauses so an unrelated leading clause ("Despite lower footfall, ...")
+# does not bleed into a subsequent metric clause.
+_CLAUSE_SPLIT_RE = re.compile(
+    r"(?<!\bRs)\.(?=\s|$)|[;!?\n]|(?<!\d),(?!\d)|\b(?:while|whereas|although|however|but)\b",
+    re.IGNORECASE,
+)
 
 _UPWARD_WORD_RE = re.compile(
     r"(?<!tie )(?<!ties )(?<!tied )(?<!follow )(?<!follow-)(?<!set )(?<!pick )(?<!build )"
     r"\b(?:rose|risen|rise|rising|grew|grow|growing|growth|increased|increase|increasing|"
     r"jumped|jump|surged|surge|climbed|climb|higher|gained|gain|improved|improve|"
-    r"expanded|expand|rebounded|rebound|up)\b",
+    r"expanded|expand|rebounded|rebound|stronger|strengthened|strengthening|up)\b",
     re.IGNORECASE,
 )
 _DOWNWARD_WORD_RE = re.compile(
     r"\b(?:fell|fallen|fall|falling|dropped|drop|dropping|declined|decline|declining|"
     r"decreased|decrease|decreasing|dipped|dip|dipping|slipped|slip|shrank|shrink|"
-    r"lower|lost|loss|contracted|reduced|reduce|down)\b",
+    r"lower|lost|loss|contracted|reduced|reduce|weaker|weakened|weakening|softer|down)\b",
     re.IGNORECASE,
 )
 
@@ -460,15 +467,44 @@ def build_report_allowed_numbers(data: MonthlyReportData) -> AllowedNumberForms:
     return build_allowed_forms_for_values(values)
 
 
-def _clause_containing(text: str, pos: int) -> str:
-    """Return the local clause containing character offset `pos`."""
+def _clause_span_containing(text: str, pos: int) -> tuple[int, str]:
+    """Return (clause_start_offset, clause_text) for the local clause containing `pos`."""
     start = 0
     for match in _CLAUSE_SPLIT_RE.finditer(text):
         if match.end() <= pos:
             start = match.end()
         elif match.start() >= pos:
-            return text[start : match.start()]
-    return text[start:]
+            return start, text[start : match.start()]
+    return start, text[start:]
+
+
+def _local_direction_cue(clause: str, token_offset: int) -> str | None:
+    """Return 'up', 'down', or None for the direction word governing `token_offset` inside `clause`.
+
+    Uses the nearest preceding direction cue in the clause (so compound clauses like
+    'Net sales fell by X% and gross profit rose by Y%' bind each metric to its own verb),
+    falling back to the nearest following cue when none precedes the number
+    (e.g. 'Net sales were 26.90% weaker than last month').
+    """
+    cues: list[tuple[int, int, str]] = []
+    for m in _UPWARD_WORD_RE.finditer(clause):
+        cues.append((m.start(), m.end(), "up"))
+    for m in _DOWNWARD_WORD_RE.finditer(clause):
+        cues.append((m.start(), m.end(), "down"))
+    if not cues:
+        return None
+
+    preceding = [c for c in cues if c[1] <= token_offset]
+    if preceding:
+        # Pick the closest cue ending before the number
+        return max(preceding, key=lambda c: c[1])[2]
+
+    following = [c for c in cues if c[0] >= token_offset]
+    if following:
+        # Pick the closest cue starting after the number
+        return min(following, key=lambda c: c[0])[2]
+
+    return None
 
 
 def _is_change_delta_path(path: str) -> bool:
@@ -476,6 +512,28 @@ def _is_change_delta_path(path: str) -> bool:
     return path.startswith("sales.change.") and (
         path.endswith(".change") or path.endswith(".changePercent")
     )
+
+
+def _collect_sales_change_deltas(report_dict: dict[str, Any]) -> list[tuple[str, Decimal, AllowedNumberForms]]:
+    """Collect all non-zero sales.change.* (.change and .changePercent) paths and allowed forms."""
+    sales = report_dict.get("sales")
+    if not isinstance(sales, dict):
+        return []
+    change_set = sales.get("change")
+    if not isinstance(change_set, dict):
+        return []
+
+    deltas: list[tuple[str, Decimal, AllowedNumberForms]] = []
+    for metric_name, entry in change_set.items():
+        if not isinstance(entry, dict):
+            continue
+        for field_name in ("change", "changePercent"):
+            val = _parse_numeric_scalar(entry.get(field_name))
+            if val is None or val == 0:
+                continue
+            path = f"sales.change.{metric_name}.{field_name}"
+            deltas.append((path, val, build_allowed_forms_for_values([val])))
+    return deltas
 
 
 def _check_change_direction(
@@ -504,16 +562,15 @@ def _check_change_direction(
             continue
 
         # 2. Directional wording mismatch in the clause containing this delta
-        clause = _clause_containing(masked_text, tok.span[0])
-        has_up = bool(_UPWARD_WORD_RE.search(clause))
-        has_down = bool(_DOWNWARD_WORD_RE.search(clause))
+        clause_start, clause = _clause_span_containing(masked_text, tok.span[0])
+        cue = _local_direction_cue(clause, tok.span[0] - clause_start)
 
-        if numeric_leaf < 0 and has_up and not has_down:
+        if numeric_leaf < 0 and cue == "up":
             errors.append(
                 f"Insight #{index} describes negative metric '{path}' ({numeric_leaf}) "
                 f"with upward wording near '{tok.raw}'."
             )
-        elif numeric_leaf > 0 and has_down and not has_up:
+        elif numeric_leaf > 0 and cue == "down":
             errors.append(
                 f"Insight #{index} describes positive metric '{path}' ({numeric_leaf}) "
                 f"with downward wording near '{tok.raw}'."
@@ -528,6 +585,7 @@ def _validate_single_insight(
     report_dict: dict[str, Any],
     allowed: AllowedNumberForms,
     data: MonthlyReportData,
+    sales_change_deltas: list[tuple[str, Decimal, AllowedNumberForms]],
 ) -> list[str]:
     errors: list[str] = []
     combined = f"{insight.title}. {insight.text}"
@@ -549,6 +607,9 @@ def _validate_single_insight(
             )
 
     # 3. Every referencedMetrics path must exist, appear in text, and match direction for deltas
+    checked_delta_spans: set[tuple[int, int]] = set()
+    referenced_non_delta_spans: set[tuple[int, int]] = set()
+
     for path in insight.referenced_metrics:
         exists, leaf_val = resolve_metric_path(report_dict, path)
         if not exists:
@@ -568,6 +629,31 @@ def _validate_single_insight(
                 )
             elif _is_change_delta_path(path):
                 errors.extend(_check_change_direction(index, path, numeric_leaf, matched, masked))
+                for tok in matched:
+                    checked_delta_spans.add(tok.span)
+            else:
+                for tok in matched:
+                    referenced_non_delta_spans.add(tok.span)
+
+    # 4. Also verify direction on numbers matching sales.change.* deltas even when the LLM
+    # omitted the delta path from referencedMetrics (e.g. citing only sales.current.netSales).
+    if extracted and sales_change_deltas:
+        for tok in extracted:
+            if tok.span in checked_delta_spans or tok.span in referenced_non_delta_spans:
+                continue
+            matching_deltas = [
+                (d_path, d_val)
+                for d_path, d_val, d_forms in sales_change_deltas
+                if d_forms.matches(tok)
+            ]
+            if not matching_deltas:
+                continue
+            signs = {1 if val > 0 else -1 for _, val in matching_deltas}
+            if len(signs) != 1:
+                # Ambiguous magnitude shared by both a positive and negative delta; skip implicit check
+                continue
+            first_path, first_val = matching_deltas[0]
+            errors.extend(_check_change_direction(index, first_path, first_val, [tok], masked))
 
     return errors
 
@@ -576,12 +662,15 @@ def validate_insights(draft: InsightsDraft, data: MonthlyReportData) -> Validati
     """Validate every number, directional sign, and referencedMetrics path in an LLM InsightsDraft."""
     report_dict = data.report.model_dump(by_alias=True, mode="json")
     allowed = build_report_allowed_numbers(data)
+    sales_change_deltas = _collect_sales_change_deltas(report_dict)
     errors: list[str] = []
 
     if not draft.insights:
         return ValidationResult(passed=False, errors=["Draft contains no insights."])
 
     for idx, insight in enumerate(draft.insights, start=1):
-        errors.extend(_validate_single_insight(idx, insight, report_dict, allowed, data))
+        errors.extend(
+            _validate_single_insight(idx, insight, report_dict, allowed, data, sales_change_deltas)
+        )
 
     return ValidationResult(passed=len(errors) == 0, errors=errors)

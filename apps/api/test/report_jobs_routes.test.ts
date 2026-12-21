@@ -30,8 +30,11 @@ describe('Phase 3 Ch.8: /api/v1/report-jobs owner-only proxy routes', () => {
   type Role = keyof typeof tokens;
 
   const agentCalls: Array<{ method: string; url: string; auth: string | undefined; body: any }> = [];
+  let nextAgentOverride: { status: number; body: unknown } | null = null;
   let savedAgentUrl: string | undefined;
   let savedServiceToken: string | undefined;
+  let originalRecipientsSetting: unknown = [];
+  let originalAdminEmail: string | null = null;
 
   async function apiReq(
     method: string,
@@ -76,6 +79,14 @@ describe('Phase 3 Ch.8: /api/v1/report-jobs owner-only proxy routes', () => {
           auth: req.headers.authorization,
           body: parsedBody
         });
+
+        if (nextAgentOverride) {
+          const override = nextAgentOverride;
+          nextAgentOverride = null;
+          res.writeHead(override.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(override.body));
+          return;
+        }
 
         if (req.url?.startsWith('/reports/') && req.url.endsWith('/pdf')) {
           res.writeHead(200, { 'Content-Type': 'application/pdf' });
@@ -148,11 +159,23 @@ describe('Phase 3 Ch.8: /api/v1/report-jobs owner-only proxy routes', () => {
     tokens.pharmacist = await login('pharmacist');
     tokens.cashier = await login('cashier');
 
+    // Save original settings & admin email so this suite leaves shared test DB clean for other suites
+    const origSetting = await pool.query(`SELECT value FROM settings WHERE key = 'report_recipients'`);
+    originalRecipientsSetting = origSetting.rows[0]?.value ?? [];
+    const origEmail = await pool.query(`SELECT email FROM users WHERE username = 'admin'`);
+    originalAdminEmail = origEmail.rows[0]?.email ?? null;
+
     // Ensure admin has an email configured for /send-test
     await pool.query(`UPDATE users SET email = 'owner@pharmacy.lk' WHERE username = 'admin' AND email IS NULL`);
   });
 
   afterAll(async () => {
+    // Restore original report_recipients setting so phase3_agent_role.test.ts still sees []
+    await pool.query(
+      `UPDATE settings SET value = $1::jsonb, updated_at = NOW() WHERE key = 'report_recipients'`,
+      [JSON.stringify(originalRecipientsSetting)]
+    );
+    await pool.query(`UPDATE users SET email = $1 WHERE username = 'admin'`, [originalAdminEmail]);
     if (agentDb) await agentDb.end();
     if (apiServer) await new Promise<void>((resolve) => apiServer.close(() => resolve()));
     if (agentServer) await new Promise<void>((resolve) => agentServer.close(() => resolve()));
@@ -164,6 +187,7 @@ describe('Phase 3 Ch.8: /api/v1/report-jobs owner-only proxy routes', () => {
     process.env.AGENT_INTERNAL_URL = agentBaseUrl;
     process.env.AGENT_SERVICE_TOKEN = TEST_SERVICE_TOKEN;
     agentCalls.length = 0;
+    nextAgentOverride = null;
   });
 
   afterEach(() => {
@@ -234,19 +258,28 @@ describe('Phase 3 Ch.8: /api/v1/report-jobs owner-only proxy routes', () => {
     );
     const sentId: string = sentRes.rows[0].id;
 
+    // Insert a failed run for 2026-06, then a LATER successful run for a DIFFERENT month (2026-04).
+    // 2026-06 must STILL remain in failedMonths / latestFailed because 2026-06 itself never succeeded.
     await agentDb.query(
       `INSERT INTO report_logs
-         (period_month, status, recipients, recipients_hash, fallback_used, error)
-       VALUES ('2026-06-01', 'failed', '["owner@pharmacy.lk"]'::jsonb, $1, TRUE, 'Resend returned HTTP 503')`,
+         (period_month, status, recipients, recipients_hash, fallback_used, error, created_at)
+       VALUES ('2026-06-01', 'failed', '["owner@pharmacy.lk"]'::jsonb, $1, TRUE, 'Resend returned HTTP 503', NOW() - INTERVAL '2 minutes')`,
+      [randomUUID().replace(/-/g, '') + randomUUID().replace(/-/g, '')]
+    );
+    await agentDb.query(
+      `INSERT INTO report_logs
+         (period_month, status, recipients, recipients_hash, llm_model, validation_passed, fallback_used, sent_at, created_at)
+       VALUES ('2026-04-01', 'sent', '["owner@pharmacy.lk"]'::jsonb, $1, 'gemini-3.5-flash-lite', TRUE, FALSE, NOW(), NOW())`,
       [randomUUID().replace(/-/g, '') + randomUUID().replace(/-/g, '')]
     );
 
     const listRes = await apiReq('GET', '/api/v1/report-jobs/report-logs?page=1&limit=10', 'owner');
     expect(listRes.status).toBe(200);
-    expect(listRes.body.logs.length).toBeGreaterThanOrEqual(2);
+    expect(listRes.body.logs.length).toBeGreaterThanOrEqual(3);
     expect(listRes.body.pagination.page).toBe(1);
     expect(listRes.body.latestFailed).not.toBeNull();
     expect(listRes.body.latestFailed.periodMonth).toBe('2026-06');
+    expect(listRes.body.failedMonths.map((f: any) => f.periodMonth)).toContain('2026-06');
 
     const pdfRes = await apiReq('GET', `/api/v1/report-jobs/report-logs/${sentId}/pdf`, 'owner');
     expect(pdfRes.status).toBe(200);
@@ -254,6 +287,44 @@ describe('Phase 3 Ch.8: /api/v1/report-jobs owner-only proxy routes', () => {
     expect(pdfRes.buffer?.toString('utf8')).toContain('%PDF-1.4');
     expect(agentCalls[0].url).toBe(`/reports/${sentId}/pdf`);
     expect(agentCalls[0].auth).toBe(`Bearer ${TEST_SERVICE_TOKEN}`);
+  });
+
+  it('normalizes FastAPI error details, maps agent 401 to 502, and adds message for 409/404/503', async () => {
+    // FastAPI 400 with `detail` -> normalized `{ error, message }`
+    nextAgentOverride = { status: 400, body: { detail: "period_month '2099-01' cannot be in the future." } };
+    const r400 = await apiReq('POST', '/api/v1/report-jobs/send-now', 'owner', {
+      body: { month: '2099-01', force: false }
+    });
+    expect(r400.status).toBe(400);
+    expect(r400.body.error).toBe('VALIDATION_ERROR');
+    expect(r400.body.message).toContain('cannot be in the future');
+
+    // Agent 409 (skipped_locked with no message) -> normalized with clear message
+    nextAgentOverride = { status: 409, body: { status: 'skipped_locked', period_month: '2026-10' } };
+    const r409 = await apiReq('POST', '/api/v1/report-jobs/send-now', 'owner', {
+      body: { month: '2026-10', force: false }
+    });
+    expect(r409.status).toBe(409);
+    expect(r409.body.error).toBe('REPORT_JOB_LOCKED');
+    expect(r409.body.message).toContain('already in progress');
+
+    // Agent 503 with FastAPI `detail` -> normalized message
+    nextAgentOverride = { status: 503, body: { detail: 'Report service is not configured.' } };
+    const r503 = await apiReq('POST', '/api/v1/report-jobs/send-now', 'owner', {
+      body: { month: '2026-10', force: false }
+    });
+    expect(r503.status).toBe(503);
+    expect(r503.body.error).toBe('AGENT_NOT_CONFIGURED');
+    expect(r503.body.message).toBe('Report service is not configured.');
+
+    // Agent 401 (bad AGENT_SERVICE_TOKEN) -> mapped to 502 AGENT_AUTH_ERROR so SPA does NOT refresh JWT
+    nextAgentOverride = { status: 401, body: { detail: 'Invalid service token.' } };
+    const r401 = await apiReq('POST', '/api/v1/report-jobs/send-now', 'owner', {
+      body: { month: '2026-10', force: false }
+    });
+    expect(r401.status).toBe(502);
+    expect(r401.body.error).toBe('AGENT_AUTH_ERROR');
+    expect(r401.body.message).toContain('AGENT_SERVICE_TOKEN');
   });
 
   it('proxies send-now and send-test (using owner email) and enforces rate limit on send-now', async () => {
