@@ -1,14 +1,22 @@
 import { Pool } from 'pg';
 import dotenv from 'dotenv';
 import path from 'path';
+import { env } from '../config/env.js';
 
 dotenv.config({ path: path.resolve(__dirname, '../../../../.env') });
 
 export const pool = new Pool({
   connectionString: process.env.DATABASE_URL || 'postgres://pharmacy_app:pharmacy_app_pass@localhost:5433/pharmacy_pos',
-  max: 20,
-  idleTimeoutMillis: 30000,
-  connectionTimeoutMillis: 2000,
+  max: env.DB_POOL_MAX,
+  idleTimeoutMillis: env.DB_IDLE_TIMEOUT_MS,
+  // How long a request waits for a connection (a new one, or a free one from a full pool) before it
+  // gets a 503.
+  connectionTimeoutMillis: env.DB_CONNECTION_TIMEOUT_MS,
+  // The server cancels a statement that runs too long, and closes a connection that leaves a
+  // transaction open without doing anything, so neither can hold row locks for ever.
+  statement_timeout: env.DB_STATEMENT_TIMEOUT_MS,
+  idle_in_transaction_session_timeout: env.DB_IDLE_IN_TRANSACTION_TIMEOUT_MS,
+  keepAlive: true,
   // Session timezone is a startup parameter, set by the server during the connection handshake.
   // A `SET timezone` from pool.on('connect') could not be awaited, so it overlapped the client's
   // first real query (pg deprecation warning; an error in pg@9).
@@ -16,7 +24,7 @@ export const pool = new Pool({
 });
 
 pool.on('error', (err) => {
-  console.error('Unexpected error on idle PostgreSQL client:', err);
+  console.error('Unexpected error on idle PostgreSQL client:', (err as { code?: string }).code ?? '', err.message);
 });
 
 /**

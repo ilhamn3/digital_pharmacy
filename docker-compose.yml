@@ -30,6 +30,11 @@ services:
       NODE_ENV: development
       PORT: 4000
       DATABASE_URL: postgres://${DB_USER:-postgres}:${DB_PASSWORD:-postgres}@postgres:5432/${DB_NAME:-pharmacy_pos}
+      DB_POOL_MAX: ${DB_POOL_MAX:-20}
+      DB_CONNECTION_TIMEOUT_MS: ${DB_CONNECTION_TIMEOUT_MS:-5000}
+      DB_IDLE_TIMEOUT_MS: ${DB_IDLE_TIMEOUT_MS:-30000}
+      DB_STATEMENT_TIMEOUT_MS: ${DB_STATEMENT_TIMEOUT_MS:-30000}
+      DB_IDLE_IN_TRANSACTION_TIMEOUT_MS: ${DB_IDLE_IN_TRANSACTION_TIMEOUT_MS:-60000}
       JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-pharmacy_dev_access_secret_key_minimum_32_characters_long_for_security}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:-pharmacy_dev_refresh_secret_key_minimum_32_characters_long_for_security}
       CLIENT_URL: http://localhost:3000
@@ -39,6 +44,8 @@ services:
       AGENT_INTERNAL_URL: http://agent:8000
     ports:
       - "4000:4000"
+    # /health = the process is alive. Not /health/ready: a database outage must not mark a healthy
+    # API unhealthy. See docs/health-and-resilience.md.
     healthcheck:
       test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:4000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\""]
       interval: 10s

@@ -1,4 +1,4 @@
-import { Router, Response } from 'express';
+import { Response } from 'express';
 import { z } from 'zod';
 import rateLimit from 'express-rate-limit';
 import { pool } from '../db/pool.js';
@@ -13,8 +13,11 @@ import {
 import { authenticate, getClientIp } from '../middleware/auth.js';
 import { logAudit } from '../services/audit.service.js';
 import { AuthenticatedRequest } from '../types/auth.js';
+import { withTransaction } from '../db/transaction.js';
+import { createRouter } from '../utils/async-router.js';
+import { sendServerError } from '../utils/http-errors.js';
 
-const router = Router();
+const router = createRouter();
 
 // Rate limiting on login route (10 attempts / 15 min per IP + lower(username))
 const loginLimiter = rateLimit({
@@ -255,10 +258,7 @@ router.post('/login', loginLimiter, async (req: AuthenticatedRequest, res: Respo
     });
   } catch (error) {
     console.error('Login error:', error);
-    return res.status(500).json({
-      error: 'INTERNAL_ERROR',
-      message: 'An error occurred during authentication'
-    });
+    return sendServerError(res, error, 'An error occurred during authentication');
   }
 });
 
@@ -279,156 +279,148 @@ router.post('/refresh', async (req: AuthenticatedRequest, res: Response) => {
   }
 
   const tokenHashed = hashToken(rawRefreshToken);
-  const client = await pool.connect();
-
   try {
-    await client.query('BEGIN');
+    return await withTransaction(async (client) => {
+      // 1. Try atomic rotation of an unrevoked token
+      const newRefreshToken = generateRefreshToken();
+      const newTokenHashed = hashToken(newRefreshToken);
+      const newExpiresAt = new Date(Date.now() + env.JWT_REFRESH_EXPIRY_DAYS * 24 * 60 * 60 * 1000);
+      const userAgent = (req.headers['user-agent'] as string) || null;
 
-    // 1. Try atomic rotation of an unrevoked token
-    const newRefreshToken = generateRefreshToken();
-    const newTokenHashed = hashToken(newRefreshToken);
-    const newExpiresAt = new Date(Date.now() + env.JWT_REFRESH_EXPIRY_DAYS * 24 * 60 * 60 * 1000);
-    const userAgent = (req.headers['user-agent'] as string) || null;
+      const rotateRes = await client.query(
+        `UPDATE refresh_tokens
+         SET revoked_at = NOW(), replaced_by = $1
+         WHERE token_hash = $2 AND revoked_at IS NULL
+         RETURNING id, user_id, expires_at, family_id`,
+        [newTokenHashed, tokenHashed]
+      );
 
-    const rotateRes = await client.query(
-      `UPDATE refresh_tokens
-       SET revoked_at = NOW(), replaced_by = $1
-       WHERE token_hash = $2 AND revoked_at IS NULL
-       RETURNING id, user_id, expires_at, family_id`,
-      [newTokenHashed, tokenHashed]
-    );
+      if (rotateRes.rows.length > 0) {
+        const rotated = rotateRes.rows[0];
 
-    if (rotateRes.rows.length > 0) {
-      const rotated = rotateRes.rows[0];
+        // Expiry check
+        if (new Date(rotated.expires_at) < new Date()) {
+          await client.query('ROLLBACK');
+          return res.status(401).json({
+            error: 'REFRESH_TOKEN_EXPIRED',
+            message: 'Refresh token has expired'
+          });
+        }
 
-      // Expiry check
-      if (new Date(rotated.expires_at) < new Date()) {
+        // Check user status
+        const userRes = await client.query(
+          `SELECT id, username, full_name, role, is_active, must_change_password
+           FROM users WHERE id = $1`,
+          [rotated.user_id]
+        );
+
+        if (userRes.rows.length === 0 || !userRes.rows[0].is_active) {
+          await client.query('ROLLBACK');
+          return res.status(403).json({
+            error: 'ACCOUNT_DEACTIVATED',
+            message: 'User account is inactive'
+          });
+        }
+
+        const user = userRes.rows[0];
+
+        // Insert new token preserving family_id
+        await client.query(
+          `INSERT INTO refresh_tokens (user_id, token_hash, expires_at, family_id, ip_address, user_agent)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [user.id, newTokenHashed, newExpiresAt, rotated.family_id, ipAddress, userAgent]
+        );
+
+        await client.query('COMMIT');
+
+        setRefreshCookie(res, newRefreshToken);
+
+        const authUser = {
+          id: user.id,
+          username: user.username,
+          fullName: user.full_name,
+          role: user.role,
+          isActive: user.is_active,
+          mustChangePassword: user.must_change_password
+        };
+
+        return res.json({
+          accessToken: generateAccessToken(authUser),
+          user: authUser
+        });
+      }
+
+      // 2. Token is already revoked or does not exist
+      const tokenRes = await client.query(
+        `SELECT rt.id, rt.user_id, rt.expires_at, rt.revoked_at, rt.family_id, rt.replaced_by,
+                u.id as user_id, u.username, u.full_name, u.role, u.is_active, u.must_change_password
+         FROM refresh_tokens rt
+         JOIN users u ON rt.user_id = u.id
+         WHERE rt.token_hash = $1`,
+        [tokenHashed]
+      );
+
+      if (tokenRes.rows.length === 0) {
         await client.query('ROLLBACK');
         return res.status(401).json({
-          error: 'REFRESH_TOKEN_EXPIRED',
-          message: 'Refresh token has expired'
+          error: 'INVALID_REFRESH_TOKEN',
+          message: 'Refresh token not recognized'
         });
       }
 
-      // Check user status
-      const userRes = await client.query(
-        `SELECT id, username, full_name, role, is_active, must_change_password
-         FROM users WHERE id = $1`,
-        [rotated.user_id]
-      );
+      const tokenRow = tokenRes.rows[0];
+      const revokedAt = new Date(tokenRow.revoked_at);
+      const secondsSinceRevocation = (Date.now() - revokedAt.getTime()) / 1000;
 
-      if (userRes.rows.length === 0 || !userRes.rows[0].is_active) {
-        await client.query('ROLLBACK');
-        return res.status(403).json({
-          error: 'ACCOUNT_DEACTIVATED',
-          message: 'User account is inactive'
+      // Grace Window: ONLY for a token that was legitimately rotated (replaced_by IS NOT NULL) within the last 15 seconds
+      if (Boolean(tokenRow.replaced_by) && secondsSinceRevocation <= 15) {
+        await client.query('COMMIT');
+
+        const authUser = {
+          id: tokenRow.user_id,
+          username: tokenRow.username,
+          fullName: tokenRow.full_name,
+          role: tokenRow.role,
+          isActive: tokenRow.is_active,
+          mustChangePassword: tokenRow.must_change_password
+        };
+
+        // Return a fresh access token without invalidating sessions or forking family
+        return res.json({
+          accessToken: generateAccessToken(authUser),
+          user: authUser
         });
       }
 
-      const user = userRes.rows[0];
-
-      // Insert new token preserving family_id
+      // 3. Real reuse attack (> 15 seconds since revocation): Trigger compromise defense!
       await client.query(
-        `INSERT INTO refresh_tokens (user_id, token_hash, expires_at, family_id, ip_address, user_agent)
-         VALUES ($1, $2, $3, $4, $5, $6)`,
-        [user.id, newTokenHashed, newExpiresAt, rotated.family_id, ipAddress, userAgent]
+        `UPDATE refresh_tokens
+         SET revoked_at = NOW()
+         WHERE family_id = $1 AND revoked_at IS NULL`,
+        [tokenRow.family_id]
       );
 
+      await logAudit({
+        userId: tokenRow.user_id,
+        action: 'TOKEN_REUSE_DETECTED',
+        entity: 'SECURITY',
+        entityId: tokenRow.user_id,
+        afterState: { familyId: tokenRow.family_id, revokedAllTokensForUser: true },
+        ipAddress,
+        client
+      });
+
       await client.query('COMMIT');
 
-      setRefreshCookie(res, newRefreshToken);
-
-      const authUser = {
-        id: user.id,
-        username: user.username,
-        fullName: user.full_name,
-        role: user.role,
-        isActive: user.is_active,
-        mustChangePassword: user.must_change_password
-      };
-
-      return res.json({
-        accessToken: generateAccessToken(authUser),
-        user: authUser
+      res.clearCookie('refreshToken', { path: '/api/v1/auth' });
+      return res.status(403).json({
+        error: 'TOKEN_REUSE_COMPROMISED',
+        message: 'Security violation: Refresh token reuse detected. All active sessions have been invalidated.'
       });
-    }
-
-    // 2. Token is already revoked or does not exist
-    const tokenRes = await client.query(
-      `SELECT rt.id, rt.user_id, rt.expires_at, rt.revoked_at, rt.family_id, rt.replaced_by,
-              u.id as user_id, u.username, u.full_name, u.role, u.is_active, u.must_change_password
-       FROM refresh_tokens rt
-       JOIN users u ON rt.user_id = u.id
-       WHERE rt.token_hash = $1`,
-      [tokenHashed]
-    );
-
-    if (tokenRes.rows.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(401).json({
-        error: 'INVALID_REFRESH_TOKEN',
-        message: 'Refresh token not recognized'
-      });
-    }
-
-    const tokenRow = tokenRes.rows[0];
-    const revokedAt = new Date(tokenRow.revoked_at);
-    const secondsSinceRevocation = (Date.now() - revokedAt.getTime()) / 1000;
-
-    // Grace Window: ONLY for a token that was legitimately rotated (replaced_by IS NOT NULL) within the last 15 seconds
-    if (Boolean(tokenRow.replaced_by) && secondsSinceRevocation <= 15) {
-      await client.query('COMMIT');
-
-      const authUser = {
-        id: tokenRow.user_id,
-        username: tokenRow.username,
-        fullName: tokenRow.full_name,
-        role: tokenRow.role,
-        isActive: tokenRow.is_active,
-        mustChangePassword: tokenRow.must_change_password
-      };
-
-      // Return a fresh access token without invalidating sessions or forking family
-      return res.json({
-        accessToken: generateAccessToken(authUser),
-        user: authUser
-      });
-    }
-
-    // 3. Real reuse attack (> 15 seconds since revocation): Trigger compromise defense!
-    await client.query(
-      `UPDATE refresh_tokens
-       SET revoked_at = NOW()
-       WHERE family_id = $1 AND revoked_at IS NULL`,
-      [tokenRow.family_id]
-    );
-
-    await logAudit({
-      userId: tokenRow.user_id,
-      action: 'TOKEN_REUSE_DETECTED',
-      entity: 'SECURITY',
-      entityId: tokenRow.user_id,
-      afterState: { familyId: tokenRow.family_id, revokedAllTokensForUser: true },
-      ipAddress,
-      client
-    });
-
-    await client.query('COMMIT');
-
-    res.clearCookie('refreshToken', { path: '/api/v1/auth' });
-    return res.status(403).json({
-      error: 'TOKEN_REUSE_COMPROMISED',
-      message: 'Security violation: Refresh token reuse detected. All active sessions have been invalidated.'
     });
   } catch (error) {
-    await client.query('ROLLBACK');
     console.error('Refresh error:', error);
-    return res.status(500).json({
-      error: 'INTERNAL_ERROR',
-      message: 'Failed to refresh authentication token'
-    });
-  } finally {
-    client.release();
+    return sendServerError(res, error, 'Failed to refresh authentication token');
   }
 });
 
@@ -555,10 +547,7 @@ router.post('/change-password', authenticate, async (req: AuthenticatedRequest, 
     });
   } catch (error) {
     console.error('Change password error:', error);
-    return res.status(500).json({
-      error: 'INTERNAL_ERROR',
-      message: 'Failed to update password'
-    });
+    return sendServerError(res, error, 'Failed to update password');
   }
 });
 

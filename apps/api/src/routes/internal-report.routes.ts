@@ -1,4 +1,4 @@
-import { Router, Request, Response } from 'express';
+import { Request, Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
 import { pool } from '../db/pool.js';
@@ -25,6 +25,8 @@ import {
   SlowMoversReport,
   SupplierDuesReport
 } from '../services/reports/index.js';
+import { createRouter } from '../utils/async-router.js';
+import { sendServerError } from '../utils/http-errors.js';
 
 /**
  * GET /api/internal/reports/*  (Phase 2, for the Phase 3 agent)
@@ -39,7 +41,7 @@ import {
  * Exception (Step 8d): /expiry-alerts lists batches with the supplier NAME, because the alert tells
  * the owner which supplier to send them to. Still no customer data, ids, phones or balances.
  */
-const router = Router();
+const router = createRouter();
 
 /** Same shape as the login limiter; 30 requests a minute per address is far above a monthly job. */
 const internalLimiter = rateLimit({
@@ -243,7 +245,7 @@ router.get('/monthly', async (req: Request, res: Response) => {
     }
     // Never log the token, query values or row data.
     console.error('Internal monthly report failed:', error instanceof Error ? error.message : error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to build the monthly report' });
+    return sendServerError(res, error, 'Failed to build the monthly report');
   }
 });
 
@@ -302,7 +304,7 @@ router.get('/expiry-alerts', async (req: Request, res: Response) => {
     return res.json(report);
   } catch (error) {
     console.error('Internal expiry alerts report failed:', error instanceof Error ? error.message : error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to build the expiry alerts report' });
+    return sendServerError(res, error, 'Failed to build the expiry alerts report');
   }
 });
 

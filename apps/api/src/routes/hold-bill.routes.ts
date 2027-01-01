@@ -1,4 +1,4 @@
-import { Router, Response } from 'express';
+import { Response } from 'express';
 import { z } from 'zod';
 import Decimal from 'decimal.js';
 import { pool } from '../db/pool.js';
@@ -8,8 +8,11 @@ import { logAudit, logAuditWithClient } from '../services/audit.service.js';
 import { loadBusinessSettings } from '../services/business-settings.service.js';
 import { enteredUnitPrice, toBaseQuantity } from '../services/pricing.service.js';
 import { loadSkippedBatches, sellableSql, stockNotice } from '../services/sellable-stock.service.js';
+import { withTransaction } from '../db/transaction.js';
+import { createRouter } from '../utils/async-router.js';
+import { sendServerError } from '../utils/http-errors.js';
 
-export const holdBillRouter = Router();
+export const holdBillRouter = createRouter();
 
 /** Price of one ENTERED unit from a batch: a whole pack (its pack price) or one loose base unit. */
 function heldUnitPrice(
@@ -82,146 +85,141 @@ holdBillRouter.post('/', async (req: AuthenticatedRequest, res: Response) => {
     items
   } = parseResult.data;
 
-  const client = await pool.connect();
-
   try {
-    await client.query('BEGIN');
-
-    // 1. Verify all products exist and are active
-    const productIds = Array.from(new Set(items.map((i) => i.productId)));
-    const prodRes = await client.query(
-      `SELECT id, name, is_active, pack_size, loose_price::text FROM products WHERE id = ANY($1)`,
-      [productIds]
-    );
-
-    const prodMap = new Map<string, any>();
-    for (const p of prodRes.rows) {
-      prodMap.set(p.id, p);
-    }
-
-    for (const item of items) {
-      const prod = prodMap.get(item.productId);
-      if (!prod) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({
-          error: 'PRODUCT_NOT_FOUND',
-          message: `Product with ID '${item.productId}' not found.`
-        });
-      }
-      if (!prod.is_active) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({
-          error: 'PRODUCT_INACTIVE',
-          message: `Product '${prod.name}' is inactive and cannot be added to a held bill.`
-        });
-      }
-    }
-
-    // 2. Generate unique hold reference: HOLD-YYYYMMDD-XXXX
-    const holdReference = `HOLD-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
-
-    // 3. Insert into hold_bills
-    const holdRes = await client.query(
-      `INSERT INTO hold_bills (
-         hold_reference, customer_id, customer_name, doctor_name, patient_name, notes, status, held_by
-       ) VALUES ($1, $2, $3, $4, $5, $6, 'held', $7)
-       RETURNING *`,
-      [
-        holdReference,
-        customerId || null,
-        customerName || null,
-        doctorName || null,
-        patientName || null,
-        notes || null,
-        userId
-      ]
-    );
-    const holdBill = holdRes.rows[0];
-
-    // 4. Insert hold_bill_items (estimated price per ENTERED unit from the earliest sellable batch, no stock deduction)
-    const business = await loadBusinessSettings(client);
-    const insertedItems = [];
-    for (const item of items) {
-      const product = prodMap.get(item.productId);
-      const packSize = Number(product.pack_size) || 1;
-      const sellMode: 'pack' | 'loose' = item.sellMode ?? (packSize > 1 ? 'loose' : 'pack');
-      if (item.sellMode === 'loose' && packSize <= 1) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({
-          error: 'LOOSE_NOT_AVAILABLE',
-          message: `Product '${product.name}' has a pack size of 1 and cannot be sold loose.`
-        });
-      }
-      const batchRes = await client.query(
-        `SELECT b.mrp, b.pack_price::text, b.pack_size FROM batches b
-         WHERE b.product_id = $1 AND ${sellableSql('b')}
-         ORDER BY b.expiry_date ASC, b.id ASC LIMIT 1`,
-        [item.productId]
+    return await withTransaction(async (client) => {
+      // 1. Verify all products exist and are active
+      const productIds = Array.from(new Set(items.map((i) => i.productId)));
+      const prodRes = await client.query(
+        `SELECT id, name, is_active, pack_size, loose_price::text FROM products WHERE id = ANY($1)`,
+        [productIds]
       );
-      const estUnitPrice = batchRes.rows[0]?.mrp
-        ? heldUnitPrice(sellMode, batchRes.rows[0], packSize, business.looseStep, product.loose_price).toFixed(2)
-        : '0.00';
 
-      const itemRes = await client.query(
-        `INSERT INTO hold_bill_items (
-           hold_bill_id, product_id, quantity, unit_price, discount_amount, sell_mode
-         ) VALUES ($1, $2, $3, $4, $5, $6)
+      const prodMap = new Map<string, any>();
+      for (const p of prodRes.rows) {
+        prodMap.set(p.id, p);
+      }
+
+      for (const item of items) {
+        const prod = prodMap.get(item.productId);
+        if (!prod) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({
+            error: 'PRODUCT_NOT_FOUND',
+            message: `Product with ID '${item.productId}' not found.`
+          });
+        }
+        if (!prod.is_active) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({
+            error: 'PRODUCT_INACTIVE',
+            message: `Product '${prod.name}' is inactive and cannot be added to a held bill.`
+          });
+        }
+      }
+
+      // 2. Generate unique hold reference: HOLD-YYYYMMDD-XXXX
+      const holdReference = `HOLD-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
+
+      // 3. Insert into hold_bills
+      const holdRes = await client.query(
+        `INSERT INTO hold_bills (
+           hold_reference, customer_id, customer_name, doctor_name, patient_name, notes, status, held_by
+         ) VALUES ($1, $2, $3, $4, $5, $6, 'held', $7)
          RETURNING *`,
-        [holdBill.id, item.productId, item.quantity, estUnitPrice, item.discountAmount, sellMode]
+        [
+          holdReference,
+          customerId || null,
+          customerName || null,
+          doctorName || null,
+          patientName || null,
+          notes || null,
+          userId
+        ]
       );
+      const holdBill = holdRes.rows[0];
 
-      insertedItems.push({
-        ...itemRes.rows[0],
-        product_name: prodMap.get(item.productId).name
-      });
-    }
+      // 4. Insert hold_bill_items (estimated price per ENTERED unit from the earliest sellable batch, no stock deduction)
+      const business = await loadBusinessSettings(client);
+      const insertedItems = [];
+      for (const item of items) {
+        const product = prodMap.get(item.productId);
+        const packSize = Number(product.pack_size) || 1;
+        const sellMode: 'pack' | 'loose' = item.sellMode ?? (packSize > 1 ? 'loose' : 'pack');
+        if (item.sellMode === 'loose' && packSize <= 1) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({
+            error: 'LOOSE_NOT_AVAILABLE',
+            message: `Product '${product.name}' has a pack size of 1 and cannot be sold loose.`
+          });
+        }
+        const batchRes = await client.query(
+          `SELECT b.mrp, b.pack_price::text, b.pack_size FROM batches b
+           WHERE b.product_id = $1 AND ${sellableSql('b')}
+           ORDER BY b.expiry_date ASC, b.id ASC LIMIT 1`,
+          [item.productId]
+        );
+        const estUnitPrice = batchRes.rows[0]?.mrp
+          ? heldUnitPrice(sellMode, batchRes.rows[0], packSize, business.looseStep, product.loose_price).toFixed(2)
+          : '0.00';
 
-    // 5. Audit log
-    await logAuditWithClient(client, {
-      userId,
-      action: 'HOLD_BILL_CREATED',
-      entity: 'HOLD_BILL',
-      entityId: holdBill.id,
-      afterState: {
-        holdReference,
-        itemCount: items.length,
-        customerName
-      },
-      ipAddress
-    });
+        const itemRes = await client.query(
+          `INSERT INTO hold_bill_items (
+             hold_bill_id, product_id, quantity, unit_price, discount_amount, sell_mode
+           ) VALUES ($1, $2, $3, $4, $5, $6)
+           RETURNING *`,
+          [holdBill.id, item.productId, item.quantity, estUnitPrice, item.discountAmount, sellMode]
+        );
 
-    await client.query('COMMIT');
-
-    return res.status(201).json({
-      message: 'Bill held successfully',
-      holdBill: {
-        id: holdBill.id,
-        holdReference: holdBill.hold_reference,
-        customerId: holdBill.customer_id,
-        customerName: holdBill.customer_name,
-        doctorName: holdBill.doctor_name,
-        patientName: holdBill.patient_name,
-        notes: holdBill.notes,
-        status: holdBill.status,
-        heldBy: holdBill.held_by,
-        createdAt: holdBill.created_at,
-        items: insertedItems.map((i) => ({
-          id: i.id,
-          productId: i.product_id,
-          productName: i.product_name,
-          quantity: Number(i.quantity),
-          unitPrice: Number(i.unit_price),
-          discountAmount: Number(i.discount_amount),
-          sellMode: i.sell_mode
-        }))
+        insertedItems.push({
+          ...itemRes.rows[0],
+          product_name: prodMap.get(item.productId).name
+        });
       }
+
+      // 5. Audit log
+      await logAuditWithClient(client, {
+        userId,
+        action: 'HOLD_BILL_CREATED',
+        entity: 'HOLD_BILL',
+        entityId: holdBill.id,
+        afterState: {
+          holdReference,
+          itemCount: items.length,
+          customerName
+        },
+        ipAddress
+      });
+
+      await client.query('COMMIT');
+
+      return res.status(201).json({
+        message: 'Bill held successfully',
+        holdBill: {
+          id: holdBill.id,
+          holdReference: holdBill.hold_reference,
+          customerId: holdBill.customer_id,
+          customerName: holdBill.customer_name,
+          doctorName: holdBill.doctor_name,
+          patientName: holdBill.patient_name,
+          notes: holdBill.notes,
+          status: holdBill.status,
+          heldBy: holdBill.held_by,
+          createdAt: holdBill.created_at,
+          items: insertedItems.map((i) => ({
+            id: i.id,
+            productId: i.product_id,
+            productName: i.product_name,
+            quantity: Number(i.quantity),
+            unitPrice: Number(i.unit_price),
+            discountAmount: Number(i.discount_amount),
+            sellMode: i.sell_mode
+          }))
+        }
+      });
     });
   } catch (error: any) {
-    await client.query('ROLLBACK');
     console.error('Create hold bill error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to hold bill' });
-  } finally {
-    client.release();
+    return sendServerError(res, error, 'Failed to hold bill');
   }
 });
 
@@ -262,7 +260,7 @@ holdBillRouter.get('/', async (_req: AuthenticatedRequest, res: Response) => {
     return res.json({ holdBills: heldBills });
   } catch (error: any) {
     console.error('List hold bills error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to list held bills' });
+    return sendServerError(res, error, 'Failed to list held bills');
   }
 });
 
@@ -272,137 +270,132 @@ holdBillRouter.get('/', async (_req: AuthenticatedRequest, res: Response) => {
  */
 holdBillRouter.get('/:id/resume', async (req: AuthenticatedRequest, res: Response) => {
   const holdBillId = String(req.params.id);
-  const client = await pool.connect();
-
   try {
-    await client.query('BEGIN');
-
-    const hbRes = await client.query(
-      `SELECT * FROM hold_bills WHERE id = $1 FOR UPDATE`,
-      [holdBillId]
-    );
-
-    if (hbRes.rows.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'NOT_FOUND', message: 'Held bill not found' });
-    }
-
-    const holdBill = hbRes.rows[0];
-
-    if (holdBill.status !== 'held') {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        error: 'INVALID_STATUS',
-        message: `Held bill has status '${holdBill.status}' and cannot be resumed.`
-      });
-    }
-
-    // Fetch items
-    const itemsRes = await client.query(
-      `SELECT hbi.*, p.name as product_name, p.is_rx_required, p.allow_fractional_qty,
-              p.pack_size, p.loose_price::text AS loose_price
-       FROM hold_bill_items hbi
-       JOIN products p ON hbi.product_id = p.id
-       WHERE hbi.hold_bill_id = $1
-       ORDER BY hbi.created_at ASC`,
-      [holdBillId]
-    );
-
-    // Re-price (per entered unit) and check current stock availability (base units) for each item
-    const business = await loadBusinessSettings(client);
-    const skippedByProduct = await loadSkippedBatches(client, [...new Set(itemsRes.rows.map((i) => i.product_id as string))]);
-    const repricedItems = [];
-    let allAvailable = true;
-
-    for (const item of itemsRes.rows) {
-      const requestedQty = Number(item.quantity);
-
-      // Query available batches
-      const batchRes = await client.query(
-        `SELECT id, batch_no, mrp, pack_price::text, pack_size, current_quantity, expiry_date::text AS expiry_date
-         FROM batches b
-         WHERE b.product_id = $1 AND ${sellableSql('b')}
-         ORDER BY b.expiry_date ASC, b.id ASC`,
-        [item.product_id]
+    return await withTransaction(async (client) => {
+      const hbRes = await client.query(
+        `SELECT * FROM hold_bills WHERE id = $1 FOR UPDATE`,
+        [holdBillId]
       );
 
-      let availableStockDec = new Decimal(0);
-      let currentMrpDec = new Decimal(0);
-      if (batchRes.rows.length > 0) {
-        availableStockDec = batchRes.rows.reduce(
-          (sum, b) => sum.plus(new Decimal(b.current_quantity)),
-          new Decimal(0)
-        );
-        currentMrpDec = heldUnitPrice(
-          item.sell_mode,
-          batchRes.rows[0],
-          Number(item.pack_size) || 1,
-          business.looseStep,
-          item.loose_price
-        );
+      if (hbRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'NOT_FOUND', message: 'Held bill not found' });
       }
 
-      const requestedQtyDec = new Decimal(item.quantity);
-      const packSize = Number(item.pack_size) || 1;
-      const isSufficient = availableStockDec.gte(toBaseQuantity(requestedQtyDec, item.sell_mode, packSize));
-      if (!isSufficient) {
-        allAvailable = false;
+      const holdBill = hbRes.rows[0];
+
+      if (holdBill.status !== 'held') {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          error: 'INVALID_STATUS',
+          message: `Held bill has status '${holdBill.status}' and cannot be resumed.`
+        });
       }
 
-      const heldPriceDec = new Decimal(item.unit_price);
-      const isPriceChanged = !currentMrpDec.equals(heldPriceDec);
-      const skippedBatches = skippedByProduct.get(item.product_id) ?? [];
-      const nextBatch = batchRes.rows.slice(0, 1).map((b) => ({ batchNo: b.batch_no, expiryDate: b.expiry_date }));
+      // Fetch items
+      const itemsRes = await client.query(
+        `SELECT hbi.*, p.name as product_name, p.is_rx_required, p.allow_fractional_qty,
+                p.pack_size, p.loose_price::text AS loose_price
+         FROM hold_bill_items hbi
+         JOIN products p ON hbi.product_id = p.id
+         WHERE hbi.hold_bill_id = $1
+         ORDER BY hbi.created_at ASC`,
+        [holdBillId]
+      );
 
-      repricedItems.push({
-        id: item.id,
-        productId: item.product_id,
-        productName: item.product_name,
-        isRxRequired: item.is_rx_required,
-        allowFractionalQty: item.allow_fractional_qty,
-        quantity: requestedQtyDec.toFixed(2),
-        sellMode: item.sell_mode,
-        packSize,
-        discountAmount: new Decimal(item.discount_amount || 0).toFixed(2),
-        currentMrp: currentMrpDec.toFixed(2),
-        heldPrice: heldPriceDec.toFixed(2),
-        priceChanged: isPriceChanged,
-        availableStock: availableStockDec.toFixed(2),
-        isAvailable: isSufficient,
-        skippedBatches,
-        stockNotice: stockNotice(item.product_name, skippedBatches, nextBatch)
+      // Re-price (per entered unit) and check current stock availability (base units) for each item
+      const business = await loadBusinessSettings(client);
+      const skippedByProduct = await loadSkippedBatches(client, [...new Set(itemsRes.rows.map((i) => i.product_id as string))]);
+      const repricedItems = [];
+      let allAvailable = true;
+
+      for (const item of itemsRes.rows) {
+        const requestedQty = Number(item.quantity);
+
+        // Query available batches
+        const batchRes = await client.query(
+          `SELECT id, batch_no, mrp, pack_price::text, pack_size, current_quantity, expiry_date::text AS expiry_date
+           FROM batches b
+           WHERE b.product_id = $1 AND ${sellableSql('b')}
+           ORDER BY b.expiry_date ASC, b.id ASC`,
+          [item.product_id]
+        );
+
+        let availableStockDec = new Decimal(0);
+        let currentMrpDec = new Decimal(0);
+        if (batchRes.rows.length > 0) {
+          availableStockDec = batchRes.rows.reduce(
+            (sum, b) => sum.plus(new Decimal(b.current_quantity)),
+            new Decimal(0)
+          );
+          currentMrpDec = heldUnitPrice(
+            item.sell_mode,
+            batchRes.rows[0],
+            Number(item.pack_size) || 1,
+            business.looseStep,
+            item.loose_price
+          );
+        }
+
+        const requestedQtyDec = new Decimal(item.quantity);
+        const packSize = Number(item.pack_size) || 1;
+        const isSufficient = availableStockDec.gte(toBaseQuantity(requestedQtyDec, item.sell_mode, packSize));
+        if (!isSufficient) {
+          allAvailable = false;
+        }
+
+        const heldPriceDec = new Decimal(item.unit_price);
+        const isPriceChanged = !currentMrpDec.equals(heldPriceDec);
+        const skippedBatches = skippedByProduct.get(item.product_id) ?? [];
+        const nextBatch = batchRes.rows.slice(0, 1).map((b) => ({ batchNo: b.batch_no, expiryDate: b.expiry_date }));
+
+        repricedItems.push({
+          id: item.id,
+          productId: item.product_id,
+          productName: item.product_name,
+          isRxRequired: item.is_rx_required,
+          allowFractionalQty: item.allow_fractional_qty,
+          quantity: requestedQtyDec.toFixed(2),
+          sellMode: item.sell_mode,
+          packSize,
+          discountAmount: new Decimal(item.discount_amount || 0).toFixed(2),
+          currentMrp: currentMrpDec.toFixed(2),
+          heldPrice: heldPriceDec.toFixed(2),
+          priceChanged: isPriceChanged,
+          availableStock: availableStockDec.toFixed(2),
+          isAvailable: isSufficient,
+          skippedBatches,
+          stockNotice: stockNotice(item.product_name, skippedBatches, nextBatch)
+        });
+      }
+
+      // Mark as resumed
+      await client.query(
+        `UPDATE hold_bills SET status = 'resumed', updated_at = NOW() WHERE id = $1`,
+        [holdBillId]
+      );
+
+      await client.query('COMMIT');
+
+      return res.json({
+        message: 'Held bill resumed and cart repriced against current stock',
+        holdBill: {
+          id: holdBill.id,
+          holdReference: holdBill.hold_reference,
+          customerId: holdBill.customer_id,
+          customerName: holdBill.customer_name,
+          doctorName: holdBill.doctor_name,
+          patientName: holdBill.patient_name,
+          notes: holdBill.notes,
+          status: 'resumed',
+          allStockAvailable: allAvailable,
+          items: repricedItems
+        }
       });
-    }
-
-    // Mark as resumed
-    await client.query(
-      `UPDATE hold_bills SET status = 'resumed', updated_at = NOW() WHERE id = $1`,
-      [holdBillId]
-    );
-
-    await client.query('COMMIT');
-
-    return res.json({
-      message: 'Held bill resumed and cart repriced against current stock',
-      holdBill: {
-        id: holdBill.id,
-        holdReference: holdBill.hold_reference,
-        customerId: holdBill.customer_id,
-        customerName: holdBill.customer_name,
-        doctorName: holdBill.doctor_name,
-        patientName: holdBill.patient_name,
-        notes: holdBill.notes,
-        status: 'resumed',
-        allStockAvailable: allAvailable,
-        items: repricedItems
-      }
     });
   } catch (error: any) {
-    await client.query('ROLLBACK');
     console.error('Resume hold bill error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to resume held bill' });
-  } finally {
-    client.release();
+    return sendServerError(res, error, 'Failed to resume held bill');
   }
 });
 
@@ -446,6 +439,6 @@ holdBillRouter.post('/:id/discard', async (req: AuthenticatedRequest, res: Respo
     });
   } catch (error: any) {
     console.error('Discard hold bill error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to discard held bill' });
+    return sendServerError(res, error, 'Failed to discard held bill');
   }
 });

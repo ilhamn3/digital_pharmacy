@@ -1,4 +1,4 @@
-import { Router, Response } from 'express';
+import { Response } from 'express';
 import { z } from 'zod';
 import { pool } from '../db/pool.js';
 import { authenticate, getClientIp } from '../middleware/auth.js';
@@ -11,8 +11,12 @@ import { loadBusinessSettings } from '../services/business-settings.service.js';
 import { batchPackPrice, enteredUnitPrice } from '../services/pricing.service.js';
 import { expiredSql, loadSkippedBatches, sellableSql, stockNotice } from '../services/sellable-stock.service.js';
 import { EXPIRY_FORMATS_HINT, parseExpiryDate } from '../utils/expiry-date.js';
+import { withTransaction } from '../db/transaction.js';
+import { isDatabaseUnavailable } from '../utils/db-errors.js';
+import { createRouter } from '../utils/async-router.js';
+import { sendDatabaseUnavailable, sendServerError } from '../utils/http-errors.js';
 
-const router = Router();
+const router = createRouter();
 
 /** Stock on hand in three parts that never overlap: sellable, expired, and under the minimum shelf life. */
 const STOCK_SPLIT = `
@@ -163,7 +167,7 @@ router.get('/', authenticate, async (req: AuthenticatedRequest, res: Response) =
     });
   } catch (error) {
     console.error('List products error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to fetch products' });
+    return sendServerError(res, error, 'Failed to fetch products');
   }
 });
 
@@ -215,7 +219,7 @@ router.get('/export-csv', authenticate, requireRoles('owner', 'pharmacist'), asy
     return res.status(200).send(csvContent);
   } catch (error) {
     console.error('Export CSV error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to export products CSV' });
+    return sendServerError(res, error, 'Failed to export products CSV');
   }
 });
 
@@ -342,7 +346,7 @@ router.get('/:id', authenticate, async (req: AuthenticatedRequest, res: Response
     });
   } catch (error) {
     console.error('Get product error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to fetch product details' });
+    return sendServerError(res, error, 'Failed to fetch product details');
   }
 });
 
@@ -419,7 +423,7 @@ router.post('/', authenticate, requireRoles('owner', 'pharmacist'), async (req: 
     });
   } catch (error) {
     console.error('Create product error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to create product' });
+    return sendServerError(res, error, 'Failed to create product');
   }
 });
 
@@ -521,7 +525,7 @@ router.put('/:id', authenticate, requireRoles('owner', 'pharmacist'), async (req
     });
   } catch (error) {
     console.error('Update product error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to update product' });
+    return sendServerError(res, error, 'Failed to update product');
   }
 });
 
@@ -563,7 +567,7 @@ router.patch('/:id/status', authenticate, requireRoles('owner', 'pharmacist'), a
     });
   } catch (error) {
     console.error('Product status error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to toggle product status' });
+    return sendServerError(res, error, 'Failed to toggle product status');
   }
 });
 
@@ -841,115 +845,112 @@ router.post('/import-csv', authenticate, requireRoles('owner', 'pharmacist'), as
   }
 
   // Real Import (Atomic Transaction)
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN');
+    return await withTransaction(async (client) => {
+      let productsCreated = 0;
+      let productsMatched = 0;
+      let batchesCreated = 0;
 
-    let productsCreated = 0;
-    let productsMatched = 0;
-    let batchesCreated = 0;
+      for (const v of validRows) {
+        const d = v.data!;
 
-    for (const v of validRows) {
-      const d = v.data!;
+        // 1. Match or Create Product
+        let productId: string;
+        let matchedProd = null;
 
-      // 1. Match or Create Product
-      let productId: string;
-      let matchedProd = null;
+        if (d.barcode) {
+          const bRes = await client.query('SELECT id FROM products WHERE barcode = $1', [d.barcode]);
+          if (bRes.rows.length > 0) matchedProd = bRes.rows[0];
+        }
 
-      if (d.barcode) {
-        const bRes = await client.query('SELECT id FROM products WHERE barcode = $1', [d.barcode]);
-        if (bRes.rows.length > 0) matchedProd = bRes.rows[0];
-      }
+        if (!matchedProd) {
+          const nRes = await client.query('SELECT id FROM products WHERE LOWER(name) = LOWER($1)', [d.productName]);
+          if (nRes.rows.length > 0) matchedProd = nRes.rows[0];
+        }
 
-      if (!matchedProd) {
-        const nRes = await client.query('SELECT id FROM products WHERE LOWER(name) = LOWER($1)', [d.productName]);
-        if (nRes.rows.length > 0) matchedProd = nRes.rows[0];
-      }
+        if (matchedProd) {
+          productId = matchedProd.id;
+          productsMatched++;
+        } else {
+          const newPRes = await client.query(
+            `INSERT INTO products (
+               name, generic_name, barcode, category, unit, pack_size, is_rx_required, reorder_level, is_active,
+               is_taxable
+             )
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true, $9)
+             RETURNING id`,
+            [
+              d.productName,
+              d.genericName,
+              d.barcode,
+              d.category,
+              d.unit,
+              d.packSize,
+              d.isRxRequired,
+              d.reorderLevel,
+              d.isTaxable ?? true
+            ]
+          );
+          productId = newPRes.rows[0].id;
+          productsCreated++;
+        }
 
-      if (matchedProd) {
-        productId = matchedProd.id;
-        productsMatched++;
-      } else {
-        const newPRes = await client.query(
-          `INSERT INTO products (
-             name, generic_name, barcode, category, unit, pack_size, is_rx_required, reorder_level, is_active,
-             is_taxable
+        // 2. Insert Batch (starting at 0.00 current_quantity)
+        const batchRes = await client.query(
+          `INSERT INTO batches (
+             product_id, batch_no, expiry_date, cost_price, mrp, initial_quantity, current_quantity, is_active
            )
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true, $9)
+           VALUES ($1, $2, $3, $4, $5, $6, 0.00, true)
            RETURNING id`,
-          [
-            d.productName,
-            d.genericName,
-            d.barcode,
-            d.category,
-            d.unit,
-            d.packSize,
-            d.isRxRequired,
-            d.reorderLevel,
-            d.isTaxable ?? true
-          ]
+          [productId, d.batchNo, d.expiryDate, d.costPrice, d.mrp, d.quantity]
         );
-        productId = newPRes.rows[0].id;
-        productsCreated++;
+        const batchId = batchRes.rows[0].id;
+        batchesCreated++;
+
+        // 3. Create Opening Stock Movement (triggers automatic batch stock addition)
+        await client.query(
+          `INSERT INTO stock_movements (
+             batch_id, movement_type, qty_change, ref_type, ref_id, created_by, created_at
+           )
+           VALUES ($1, 'opening_stock', $2, 'opening_stock_csv', $1, $3, NOW())`,
+          [batchId, d.quantity, req.user!.id]
+        );
       }
 
-      // 2. Insert Batch (starting at 0.00 current_quantity)
-      const batchRes = await client.query(
-        `INSERT INTO batches (
-           product_id, batch_no, expiry_date, cost_price, mrp, initial_quantity, current_quantity, is_active
-         )
-         VALUES ($1, $2, $3, $4, $5, $6, 0.00, true)
-         RETURNING id`,
-        [productId, d.batchNo, d.expiryDate, d.costPrice, d.mrp, d.quantity]
-      );
-      const batchId = batchRes.rows[0].id;
-      batchesCreated++;
+      await logAudit({
+        userId: req.user!.id,
+        action: 'OPENING_STOCK_CSV_IMPORT',
+        entity: 'INVENTORY',
+        entityId: 'batch_import',
+        afterState: {
+          totalRows: validRows.length,
+          productsCreated,
+          productsMatched,
+          batchesCreated
+        },
+        ipAddress,
+        client
+      });
 
-      // 3. Create Opening Stock Movement (triggers automatic batch stock addition)
-      await client.query(
-        `INSERT INTO stock_movements (
-           batch_id, movement_type, qty_change, ref_type, ref_id, created_by, created_at
-         )
-         VALUES ($1, 'opening_stock', $2, 'opening_stock_csv', $1, $3, NOW())`,
-        [batchId, d.quantity, req.user!.id]
-      );
-    }
+      await client.query('COMMIT');
 
-    await logAudit({
-      userId: req.user!.id,
-      action: 'OPENING_STOCK_CSV_IMPORT',
-      entity: 'INVENTORY',
-      entityId: 'batch_import',
-      afterState: {
-        totalRows: validRows.length,
-        productsCreated,
-        productsMatched,
-        batchesCreated
-      },
-      ipAddress,
-      client
-    });
-
-    await client.query('COMMIT');
-
-    return res.status(201).json({
-      message: 'Opening stock CSV imported successfully',
-      summary: {
-        totalRowsImported: validRows.length,
-        productsCreated,
-        productsMatched,
-        batchesCreated
-      }
+      return res.status(201).json({
+        message: 'Opening stock CSV imported successfully',
+        summary: {
+          totalRowsImported: validRows.length,
+          productsCreated,
+          productsMatched,
+          batchesCreated
+        }
+      });
     });
   } catch (error) {
-    await client.query('ROLLBACK');
     console.error('Import CSV transaction error:', error);
+    if (isDatabaseUnavailable(error)) return sendDatabaseUnavailable(res);
     return res.status(500).json({
       error: 'IMPORT_TRANSACTION_FAILED',
       message: (error as Error).message
     });
-  } finally {
-    client.release();
   }
 });
 

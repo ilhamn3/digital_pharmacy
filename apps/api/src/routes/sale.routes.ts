@@ -1,4 +1,4 @@
-import { Router, Response } from 'express';
+import { Response } from 'express';
 import { z } from 'zod';
 import { PoolClient } from 'pg';
 import Decimal from 'decimal.js';
@@ -20,8 +20,12 @@ import {
   proportionalRefund,
   toBaseQuantity
 } from '../services/pricing.service.js';
+import { withTransaction } from '../db/transaction.js';
+import { isDatabaseUnavailable } from '../utils/db-errors.js';
+import { createRouter } from '../utils/async-router.js';
+import { sendDatabaseUnavailable, sendServerError } from '../utils/http-errors.js';
 
-export const saleRouter = Router();
+export const saleRouter = createRouter();
 
 // Apply authentication to all sale routes
 saleRouter.use(authenticate);
@@ -742,64 +746,61 @@ saleRouter.post('/quote', async (req: AuthenticatedRequest, res: Response) => {
   if (!parsed.success) {
     return res.status(400).json({ error: 'VALIDATION_ERROR', details: parsed.error.format() });
   }
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN READ ONLY');
-    const result = await computeCheckout(client, parsed.data, req.user!.role, false);
-    await client.query('ROLLBACK');
-    if (!result.ok) return res.status(result.status).json(result.body);
-    const q = result.value;
-    const skipped = await loadSkippedBatches(client, [...new Set(q.slices.map((s) => s.productId))]);
-    const stockNotices = [...skipped].map(([productId, batches]) => {
-      const used = q.slices.filter((s) => s.productId === productId);
-      return { productId, message: stockNotice(used[0].productName, batches, uniqueBatches(used)), skippedBatches: batches };
-    });
-    const lines = new Map<number, any>();
-    for (const s of q.slices) {
-      const line = lines.get(s.lineNo) ?? {
-        lineNo: s.lineNo,
-        productId: s.productId,
-        sellMode: s.sellMode,
-        packSize: s.packSize,
-        quantity: parsed.data.items[s.lineNo - 1].quantity,
-        baseQuantity: new Decimal(0),
-        lineTotal: new Decimal(0),
-        taxAmount: new Decimal(0)
-      };
-      line.baseQuantity = line.baseQuantity.plus(s.quantity);
-      line.lineTotal = line.lineTotal.plus(s.lineTotal);
-      line.taxAmount = line.taxAmount.plus(s.taxAmount);
-      lines.set(s.lineNo, line);
-    }
-    return res.json({
-      quote: {
-        grossSubtotal: q.grossSubtotal.toFixed(2),
-        itemDiscounts: q.totalItemDiscounts.toFixed(2),
-        subtotal: q.lineTotalsSum.toFixed(2),
-        billDiscount: q.billDiscount.toFixed(2),
-        discountPercent: q.discountPercent.toFixed(2),
-        taxRate: q.taxRate.toFixed(2),
-        taxInclusive: q.taxInclusive,
-        taxAmount: q.taxAmount.toFixed(2),
-        totalAmount: q.grandTotal.toFixed(2),
-        lines: [...lines.values()]
-          .sort((a, b) => a.lineNo - b.lineNo)
-          .map((l) => ({
-            ...l,
-            baseQuantity: l.baseQuantity.toFixed(2),
-            lineTotal: l.lineTotal.toFixed(2),
-            taxAmount: l.taxAmount.toFixed(2)
-          })),
-        /** Batches FEFO passed over (expired, or under the minimum shelf life) and what is used instead. */
-        stockNotices
+    return await withTransaction(async (client) => {
+      const result = await computeCheckout(client, parsed.data, req.user!.role, false);
+      await client.query('ROLLBACK');
+      if (!result.ok) return res.status(result.status).json(result.body);
+      const q = result.value;
+      const skipped = await loadSkippedBatches(client, [...new Set(q.slices.map((s) => s.productId))]);
+      const stockNotices = [...skipped].map(([productId, batches]) => {
+        const used = q.slices.filter((s) => s.productId === productId);
+        return { productId, message: stockNotice(used[0].productName, batches, uniqueBatches(used)), skippedBatches: batches };
+      });
+      const lines = new Map<number, any>();
+      for (const s of q.slices) {
+        const line = lines.get(s.lineNo) ?? {
+          lineNo: s.lineNo,
+          productId: s.productId,
+          sellMode: s.sellMode,
+          packSize: s.packSize,
+          quantity: parsed.data.items[s.lineNo - 1].quantity,
+          baseQuantity: new Decimal(0),
+          lineTotal: new Decimal(0),
+          taxAmount: new Decimal(0)
+        };
+        line.baseQuantity = line.baseQuantity.plus(s.quantity);
+        line.lineTotal = line.lineTotal.plus(s.lineTotal);
+        line.taxAmount = line.taxAmount.plus(s.taxAmount);
+        lines.set(s.lineNo, line);
       }
-    });
+      return res.json({
+        quote: {
+          grossSubtotal: q.grossSubtotal.toFixed(2),
+          itemDiscounts: q.totalItemDiscounts.toFixed(2),
+          subtotal: q.lineTotalsSum.toFixed(2),
+          billDiscount: q.billDiscount.toFixed(2),
+          discountPercent: q.discountPercent.toFixed(2),
+          taxRate: q.taxRate.toFixed(2),
+          taxInclusive: q.taxInclusive,
+          taxAmount: q.taxAmount.toFixed(2),
+          totalAmount: q.grandTotal.toFixed(2),
+          lines: [...lines.values()]
+            .sort((a, b) => a.lineNo - b.lineNo)
+            .map((l) => ({
+              ...l,
+              baseQuantity: l.baseQuantity.toFixed(2),
+              lineTotal: l.lineTotal.toFixed(2),
+              taxAmount: l.taxAmount.toFixed(2)
+            })),
+          /** Batches FEFO passed over (expired, or under the minimum shelf life) and what is used instead. */
+          stockNotices
+        }
+      });
+    }, { readOnly: true });
   } catch (error: any) {
-    await client.query('ROLLBACK').catch(() => undefined);
     console.error('Sale quote error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to price the cart' });
-  } finally {
-    client.release();
+    return sendServerError(res, error, 'Failed to price the cart');
   }
 });
 
@@ -856,343 +857,339 @@ saleRouter.post('/', async (req: AuthenticatedRequest, res: Response) => {
 
   while (attempt < maxRetries) {
     attempt++;
-    const client = await pool.connect();
-
     try {
-      await client.query('BEGIN');
-
-      // Re-check idempotency inside transaction
-      const inTxExisting = await fetchSaleDto(client, { idempotencyKey, cashierId: userId }, userRole);
-      if (inTxExisting) {
-        if (inTxExisting.idempotencyHash && inTxExisting.idempotencyHash !== payloadHash) {
+      return await withTransaction(async (client) => {
+        // Re-check idempotency inside transaction
+        const inTxExisting = await fetchSaleDto(client, { idempotencyKey, cashierId: userId }, userRole);
+        if (inTxExisting) {
+          if (inTxExisting.idempotencyHash && inTxExisting.idempotencyHash !== payloadHash) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({
+              error: 'IDEMPOTENCY_CONFLICT',
+              message: 'Idempotency key has already been used with a different request payload.'
+            });
+          }
           await client.query('ROLLBACK');
-          return res.status(409).json({
-            error: 'IDEMPOTENCY_CONFLICT',
-            message: 'Idempotency key has already been used with a different request payload.'
-          });
-        }
-        await client.query('ROLLBACK');
-        return res.status(200).json({
-          message: 'Sale already processed (idempotent response)',
-          sale: inTxExisting
-        });
-      }
-
-      // Shared advisory lock on Colombo business date so day-end close cannot race an in-flight sale
-      const todayColombo = getColomboDateFormatted(new Date());
-      await client.query(`SELECT pg_advisory_xact_lock_shared(hashtext($1))`, [`day_end:${todayColombo}`]);
-      const dayCloseCheck = await client.query(
-        `SELECT status FROM day_end_closes WHERE business_date = $1 AND status = 'closed'`,
-        [todayColombo]
-      );
-      if (dayCloseCheck.rows.length > 0) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({
-          error: 'DAY_CLOSED',
-          message: `Cannot record sale: Business date ${todayColombo} has already been closed.`
-        });
-      }
-
-      const computed = await computeCheckout(client, { items, billDiscount, doctorName, patientName }, userRole, true);
-      if (!computed.ok) {
-        await client.query('ROLLBACK');
-        return res.status(computed.status).json(computed.body);
-      }
-      const {
-        slices: allocatedSlices,
-        hasRxItems,
-        lineTotalsSum,
-        billDiscount: billDiscountDec,
-        discountPercent,
-        taxRate: saleTaxRate,
-        taxInclusive,
-        taxAmount,
-        grandTotal
-      } = computed.value;
-
-      // Payment and change reconciliation using Decimal
-      const totalPaidApplied = payments.reduce(
-        (sum, p) => sum.plus(new Decimal(p.amount)),
-        new Decimal(0)
-      ).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-
-      if (totalPaidApplied.gt(grandTotal)) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({
-          error: 'PAYMENT_EXCEEDS_TOTAL',
-          message: `Paid amount applied to the bill (Rs. ${totalPaidApplied.toFixed(2)}) cannot exceed total bill amount (Rs. ${grandTotal.toFixed(2)}). Tendered amount should absorb extra cash.`
-        });
-      }
-
-      const tenderedDec = new Decimal(tenderedAmount);
-      if (tenderedDec.lt(totalPaidApplied)) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({
-          error: 'TENDERED_LESS_THAN_PAID',
-          message: `Tendered amount (Rs. ${tenderedDec.toFixed(2)}) must be greater than or equal to paid amount applied to the bill (Rs. ${totalPaidApplied.toFixed(2)}).`
-        });
-      }
-
-      // Card Over-Tender Enforcement:
-      // Non-cash payments cannot be over-tendered
-      const hasNonCashPayment = payments.some((p) => p.type !== 'cash');
-      const hasCashPayment = payments.some((p) => p.type === 'cash');
-      if (hasNonCashPayment && !hasCashPayment && tenderedDec.gt(totalPaidApplied)) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({
-          error: 'CARD_OVER_TENDER_REJECTED',
-          message: 'Over-tendering is not permitted for card or non-cash payments. Tendered amount must equal paid amount.'
-        });
-      }
-
-      const changeAmount = tenderedDec.minus(totalPaidApplied).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-      const balanceDue = grandTotal.minus(totalPaidApplied).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-
-      let paymentStatus = 'paid';
-      if (balanceDue.gt(0)) {
-        paymentStatus = totalPaidApplied.gt(0) ? 'partial' : 'credit';
-      }
-
-      // Credit Customer Validation & Ledger
-      let customerName: string | null = null;
-      let customerPhone: string | null = null;
-
-      if (balanceDue.gt(0)) {
-        if (!customerId) {
-          await client.query('ROLLBACK');
-          return res.status(400).json({
-            error: 'CUSTOMER_REQUIRED_FOR_CREDIT',
-            message: 'A registered customer is required for credit or partial sales with an outstanding balance. Walk-in credit sales are prohibited.'
+          return res.status(200).json({
+            message: 'Sale already processed (idempotent response)',
+            sale: inTxExisting
           });
         }
 
-        const custRes = await client.query(
-          `SELECT id, name, phone, credit_limit::text, credit_balance::text, is_active
-           FROM customers
-           WHERE id = $1
-           FOR UPDATE`,
-          [customerId]
+        // Shared advisory lock on Colombo business date so day-end close cannot race an in-flight sale
+        const todayColombo = getColomboDateFormatted(new Date());
+        await client.query(`SELECT pg_advisory_xact_lock_shared(hashtext($1))`, [`day_end:${todayColombo}`]);
+        const dayCloseCheck = await client.query(
+          `SELECT status FROM day_end_closes WHERE business_date = $1 AND status = 'closed'`,
+          [todayColombo]
         );
-
-        if (custRes.rows.length === 0) {
+        if (dayCloseCheck.rows.length > 0) {
           await client.query('ROLLBACK');
           return res.status(400).json({
-            error: 'CUSTOMER_NOT_FOUND',
-            message: 'Specified customer does not exist.'
+            error: 'DAY_CLOSED',
+            message: `Cannot record sale: Business date ${todayColombo} has already been closed.`
           });
         }
 
-        const customer = custRes.rows[0];
-        if (!customer.is_active) {
+        const computed = await computeCheckout(client, { items, billDiscount, doctorName, patientName }, userRole, true);
+        if (!computed.ok) {
           await client.query('ROLLBACK');
-          return res.status(400).json({
-            error: 'CUSTOMER_INACTIVE',
-            message: `Customer '${customer.name}' is deactivated and cannot receive credit.`
-          });
+          return res.status(computed.status).json(computed.body);
         }
-
-        customerName = customer.name;
-        customerPhone = customer.phone;
-
-        const currentCreditBal = new Decimal(customer.credit_balance);
-        const creditLimit = new Decimal(customer.credit_limit);
-        const newCreditBal = currentCreditBal.plus(balanceDue).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-
-        if (newCreditBal.gt(creditLimit)) {
-          await client.query('ROLLBACK');
-          return res.status(400).json({
-            error: 'CREDIT_LIMIT_EXCEEDED',
-            message: `Customer credit limit exceeded. Current balance: Rs. ${currentCreditBal.toFixed(2)}, sale credit: Rs. ${balanceDue.toFixed(2)}, new balance: Rs. ${newCreditBal.toFixed(2)}, credit limit: Rs. ${creditLimit.toFixed(2)}.`,
-            currentBalance: currentCreditBal.toNumber(),
-            requestedCredit: balanceDue.toNumber(),
-            creditLimit: creditLimit.toNumber()
-          });
-        }
-      } else if (customerId) {
-        const custRes = await client.query(`SELECT name, phone FROM customers WHERE id = $1`, [customerId]);
-        if (custRes.rows.length > 0) {
-          customerName = custRes.rows[0].name;
-          customerPhone = custRes.rows[0].phone;
-        }
-      }
-
-      // 3. Generate Gap-Free Bill Number with INV-YYYYMMDD-#### format (LAST before inserting sale)
-      const dateStr = getColomboDateStr();
-      const seqKey = `INV-${dateStr}`;
-
-      const seqRes = await client.query(
-        `INSERT INTO bill_sequences (sequence_key, current_number)
-         VALUES ($1, 1)
-         ON CONFLICT (sequence_key)
-         DO UPDATE SET current_number = bill_sequences.current_number + 1, updated_at = NOW()
-         RETURNING current_number`,
-        [seqKey]
-      );
-      const seqNumber = seqRes.rows[0].current_number;
-      const billNo = `${seqKey}-${String(seqNumber).padStart(4, '0')}`;
-
-      // 4. Insert Sales Record with payload hash and exact Decimal strings
-      const saleRes = await client.query(
-        `INSERT INTO sales (
-           idempotency_key, idempotency_hash, bill_no, customer_id, has_rx_items,
-           subtotal, discount_amount, discount_percent, tax_amount,
-           total_amount, paid_amount, tendered_amount, change_amount,
-           balance_due, payment_status, status, doctor_name, patient_name,
-           notes, cashier_id, tax_rate, tax_inclusive
-         ) VALUES (
-           $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-           $15, 'completed', $16, $17, $18, $19, $20, $21
-         ) RETURNING *`,
-        [
-          idempotencyKey,
-          payloadHash,
-          billNo,
-          customerId || null,
+        const {
+          slices: allocatedSlices,
           hasRxItems,
-          lineTotalsSum.toFixed(2),
-          billDiscountDec.toFixed(2),
-          discountPercent.toFixed(2),
-          taxAmount.toFixed(2),
-          grandTotal.toFixed(2),
-          totalPaidApplied.toFixed(2),
-          tenderedDec.toFixed(2),
-          changeAmount.toFixed(2),
-          balanceDue.toFixed(2),
-          paymentStatus,
-          doctorName || null,
-          patientName || null,
-          notes || null,
-          userId,
-          saleTaxRate.toFixed(2),
-          taxInclusive
-        ]
-      );
-      const sale = saleRes.rows[0];
+          lineTotalsSum,
+          billDiscount: billDiscountDec,
+          discountPercent,
+          taxRate: saleTaxRate,
+          taxInclusive,
+          taxAmount,
+          grandTotal
+        } = computed.value;
 
-      // 5. Insert Stock Movements for each allocated batch directly referencing sale.id
-      for (const slice of allocatedSlices) {
-        await client.query(
-          `INSERT INTO stock_movements (
-             batch_id, movement_type, qty_change, ref_type, ref_id, created_by
-           ) VALUES ($1, 'sale', $2, 'sale', $3, $4)`,
-          [slice.batchId, -slice.quantity.toNumber(), sale.id, userId]
+        // Payment and change reconciliation using Decimal
+        const totalPaidApplied = payments.reduce(
+          (sum, p) => sum.plus(new Decimal(p.amount)),
+          new Decimal(0)
+        ).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+
+        if (totalPaidApplied.gt(grandTotal)) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({
+            error: 'PAYMENT_EXCEEDS_TOTAL',
+            message: `Paid amount applied to the bill (Rs. ${totalPaidApplied.toFixed(2)}) cannot exceed total bill amount (Rs. ${grandTotal.toFixed(2)}). Tendered amount should absorb extra cash.`
+          });
+        }
+
+        const tenderedDec = new Decimal(tenderedAmount);
+        if (tenderedDec.lt(totalPaidApplied)) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({
+            error: 'TENDERED_LESS_THAN_PAID',
+            message: `Tendered amount (Rs. ${tenderedDec.toFixed(2)}) must be greater than or equal to paid amount applied to the bill (Rs. ${totalPaidApplied.toFixed(2)}).`
+          });
+        }
+
+        // Card Over-Tender Enforcement:
+        // Non-cash payments cannot be over-tendered
+        const hasNonCashPayment = payments.some((p) => p.type !== 'cash');
+        const hasCashPayment = payments.some((p) => p.type === 'cash');
+        if (hasNonCashPayment && !hasCashPayment && tenderedDec.gt(totalPaidApplied)) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({
+            error: 'CARD_OVER_TENDER_REJECTED',
+            message: 'Over-tendering is not permitted for card or non-cash payments. Tendered amount must equal paid amount.'
+          });
+        }
+
+        const changeAmount = tenderedDec.minus(totalPaidApplied).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        const balanceDue = grandTotal.minus(totalPaidApplied).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+
+        let paymentStatus = 'paid';
+        if (balanceDue.gt(0)) {
+          paymentStatus = totalPaidApplied.gt(0) ? 'partial' : 'credit';
+        }
+
+        // Credit Customer Validation & Ledger
+        let customerName: string | null = null;
+        let customerPhone: string | null = null;
+
+        if (balanceDue.gt(0)) {
+          if (!customerId) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({
+              error: 'CUSTOMER_REQUIRED_FOR_CREDIT',
+              message: 'A registered customer is required for credit or partial sales with an outstanding balance. Walk-in credit sales are prohibited.'
+            });
+          }
+
+          const custRes = await client.query(
+            `SELECT id, name, phone, credit_limit::text, credit_balance::text, is_active
+             FROM customers
+             WHERE id = $1
+             FOR UPDATE`,
+            [customerId]
+          );
+
+          if (custRes.rows.length === 0) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({
+              error: 'CUSTOMER_NOT_FOUND',
+              message: 'Specified customer does not exist.'
+            });
+          }
+
+          const customer = custRes.rows[0];
+          if (!customer.is_active) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({
+              error: 'CUSTOMER_INACTIVE',
+              message: `Customer '${customer.name}' is deactivated and cannot receive credit.`
+            });
+          }
+
+          customerName = customer.name;
+          customerPhone = customer.phone;
+
+          const currentCreditBal = new Decimal(customer.credit_balance);
+          const creditLimit = new Decimal(customer.credit_limit);
+          const newCreditBal = currentCreditBal.plus(balanceDue).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+
+          if (newCreditBal.gt(creditLimit)) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({
+              error: 'CREDIT_LIMIT_EXCEEDED',
+              message: `Customer credit limit exceeded. Current balance: Rs. ${currentCreditBal.toFixed(2)}, sale credit: Rs. ${balanceDue.toFixed(2)}, new balance: Rs. ${newCreditBal.toFixed(2)}, credit limit: Rs. ${creditLimit.toFixed(2)}.`,
+              currentBalance: currentCreditBal.toNumber(),
+              requestedCredit: balanceDue.toNumber(),
+              creditLimit: creditLimit.toNumber()
+            });
+          }
+        } else if (customerId) {
+          const custRes = await client.query(`SELECT name, phone FROM customers WHERE id = $1`, [customerId]);
+          if (custRes.rows.length > 0) {
+            customerName = custRes.rows[0].name;
+            customerPhone = custRes.rows[0].phone;
+          }
+        }
+
+        // 3. Generate Gap-Free Bill Number with INV-YYYYMMDD-#### format (LAST before inserting sale)
+        const dateStr = getColomboDateStr();
+        const seqKey = `INV-${dateStr}`;
+
+        const seqRes = await client.query(
+          `INSERT INTO bill_sequences (sequence_key, current_number)
+           VALUES ($1, 1)
+           ON CONFLICT (sequence_key)
+           DO UPDATE SET current_number = bill_sequences.current_number + 1, updated_at = NOW()
+           RETURNING current_number`,
+          [seqKey]
         );
-      }
+        const seqNumber = seqRes.rows[0].current_number;
+        const billNo = `${seqKey}-${String(seqNumber).padStart(4, '0')}`;
 
-      // 6. Insert Sale Items
-      const createdItems: SaleItemRow[] = [];
-      for (const slice of allocatedSlices) {
-        const itemRes = await client.query(
-          `INSERT INTO sale_items (
-             id, sale_id, product_id, batch_id, quantity,
-             unit_cost_price, unit_selling_price, discount_amount, line_total,
-             sell_mode, pack_size_snapshot, entered_quantity, line_no, tax_amount, is_taxable,
-             gross_amount, entered_unit_price
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
-           RETURNING *`,
+        // 4. Insert Sales Record with payload hash and exact Decimal strings
+        const saleRes = await client.query(
+          `INSERT INTO sales (
+             idempotency_key, idempotency_hash, bill_no, customer_id, has_rx_items,
+             subtotal, discount_amount, discount_percent, tax_amount,
+             total_amount, paid_amount, tendered_amount, change_amount,
+             balance_due, payment_status, status, doctor_name, patient_name,
+             notes, cashier_id, tax_rate, tax_inclusive
+           ) VALUES (
+             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+             $15, 'completed', $16, $17, $18, $19, $20, $21
+           ) RETURNING *`,
           [
-            slice.id,
-            sale.id,
-            slice.productId,
-            slice.batchId,
-            slice.quantity.toFixed(2),
-            slice.unitCostPrice,
-            slice.unitSellingPrice.toFixed(4),
-            slice.discountAmount.toFixed(2),
-            slice.lineTotal.toFixed(2),
-            slice.sellMode,
-            slice.packSize,
-            slice.enteredQuantity.toFixed(4),
-            slice.lineNo,
-            slice.taxAmount.toFixed(2),
-            slice.isTaxable,
-            slice.grossAmount.toFixed(2),
-            slice.enteredUnitPrice.toFixed(2)
+            idempotencyKey,
+            payloadHash,
+            billNo,
+            customerId || null,
+            hasRxItems,
+            lineTotalsSum.toFixed(2),
+            billDiscountDec.toFixed(2),
+            discountPercent.toFixed(2),
+            taxAmount.toFixed(2),
+            grandTotal.toFixed(2),
+            totalPaidApplied.toFixed(2),
+            tenderedDec.toFixed(2),
+            changeAmount.toFixed(2),
+            balanceDue.toFixed(2),
+            paymentStatus,
+            doctorName || null,
+            patientName || null,
+            notes || null,
+            userId,
+            saleTaxRate.toFixed(2),
+            taxInclusive
           ]
         );
-        createdItems.push({
-          ...itemRes.rows[0],
-          product_name: slice.productName,
-          batch_no: slice.batchNo,
-          expiry_date: slice.expiryDate,
-          unit: slice.unit
+        const sale = saleRes.rows[0];
+
+        // 5. Insert Stock Movements for each allocated batch directly referencing sale.id
+        for (const slice of allocatedSlices) {
+          await client.query(
+            `INSERT INTO stock_movements (
+               batch_id, movement_type, qty_change, ref_type, ref_id, created_by
+             ) VALUES ($1, 'sale', $2, 'sale', $3, $4)`,
+            [slice.batchId, -slice.quantity.toNumber(), sale.id, userId]
+          );
+        }
+
+        // 6. Insert Sale Items
+        const createdItems: SaleItemRow[] = [];
+        for (const slice of allocatedSlices) {
+          const itemRes = await client.query(
+            `INSERT INTO sale_items (
+               id, sale_id, product_id, batch_id, quantity,
+               unit_cost_price, unit_selling_price, discount_amount, line_total,
+               sell_mode, pack_size_snapshot, entered_quantity, line_no, tax_amount, is_taxable,
+               gross_amount, entered_unit_price
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+             RETURNING *`,
+            [
+              slice.id,
+              sale.id,
+              slice.productId,
+              slice.batchId,
+              slice.quantity.toFixed(2),
+              slice.unitCostPrice,
+              slice.unitSellingPrice.toFixed(4),
+              slice.discountAmount.toFixed(2),
+              slice.lineTotal.toFixed(2),
+              slice.sellMode,
+              slice.packSize,
+              slice.enteredQuantity.toFixed(4),
+              slice.lineNo,
+              slice.taxAmount.toFixed(2),
+              slice.isTaxable,
+              slice.grossAmount.toFixed(2),
+              slice.enteredUnitPrice.toFixed(2)
+            ]
+          );
+          createdItems.push({
+            ...itemRes.rows[0],
+            product_name: slice.productName,
+            batch_no: slice.batchNo,
+            expiry_date: slice.expiryDate,
+            unit: slice.unit
+          });
+        }
+
+        // 7. Insert Payments
+        const createdPayments: PaymentRow[] = [];
+        for (const p of payments) {
+          const payRes = await client.query(
+            `INSERT INTO payments (
+               sale_id, payment_type, amount, reference_no
+             ) VALUES ($1, $2, $3, $4)
+             RETURNING id, payment_type, amount, reference_no, created_at`,
+            [sale.id, p.type, new Decimal(p.amount).toFixed(2), p.referenceNo || null]
+          );
+          createdPayments.push(payRes.rows[0]);
+        }
+
+        // 8. If credit sale, update customer_ledger (trigger updates customer balance)
+        if (balanceDue.gt(0) && customerId) {
+          const custBalanceRes = await client.query(
+            `SELECT credit_balance::text FROM customers WHERE id = $1`,
+            [customerId]
+          );
+          const prevBal = new Decimal(custBalanceRes.rows[0].credit_balance);
+          const newBal = prevBal.plus(balanceDue).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+
+          await client.query(
+            `INSERT INTO customer_ledger (
+               customer_id, entry_type, amount, balance_after, ref_type, ref_id, created_by
+             ) VALUES ($1, 'credit_sale', $2, $3, 'sale', $4, $5)`,
+            [customerId, balanceDue.toFixed(2), newBal.toFixed(2), sale.id, userId]
+          );
+        }
+
+        // 9. Write audit log in the same transaction using client
+        await logAuditWithClient(client, {
+          userId,
+          action: 'SALE_CREATED',
+          entity: 'SALE',
+          entityId: sale.id,
+          afterState: {
+            billNo,
+            idempotencyKey,
+            idempotencyHash: payloadHash,
+            totalAmount: grandTotal.toFixed(2),
+            paidAmount: totalPaidApplied.toFixed(2),
+            tenderedAmount: tenderedDec.toFixed(2),
+            changeAmount: changeAmount.toFixed(2),
+            balanceDue: balanceDue.toFixed(2),
+            paymentStatus,
+            itemCount: createdItems.length
+          },
+          ipAddress
         });
-      }
 
-      // 7. Insert Payments
-      const createdPayments: PaymentRow[] = [];
-      for (const p of payments) {
-        const payRes = await client.query(
-          `INSERT INTO payments (
-             sale_id, payment_type, amount, reference_no
-           ) VALUES ($1, $2, $3, $4)
-           RETURNING id, payment_type, amount, reference_no, created_at`,
-          [sale.id, p.type, new Decimal(p.amount).toFixed(2), p.referenceNo || null]
+        // Commit transaction
+        await client.query('COMMIT');
+
+        // Format response DTO
+        const responseDto = formatSaleDto(
+          {
+            ...sale,
+            customer_name: customerName,
+            customer_phone: customerPhone,
+            cashier_username: req.user!.username
+          },
+          createdItems,
+          createdPayments,
+          userRole
         );
-        createdPayments.push(payRes.rows[0]);
-      }
 
-      // 8. If credit sale, update customer_ledger (trigger updates customer balance)
-      if (balanceDue.gt(0) && customerId) {
-        const custBalanceRes = await client.query(
-          `SELECT credit_balance::text FROM customers WHERE id = $1`,
-          [customerId]
-        );
-        const prevBal = new Decimal(custBalanceRes.rows[0].credit_balance);
-        const newBal = prevBal.plus(balanceDue).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-
-        await client.query(
-          `INSERT INTO customer_ledger (
-             customer_id, entry_type, amount, balance_after, ref_type, ref_id, created_by
-           ) VALUES ($1, 'credit_sale', $2, $3, 'sale', $4, $5)`,
-          [customerId, balanceDue.toFixed(2), newBal.toFixed(2), sale.id, userId]
-        );
-      }
-
-      // 9. Write audit log in the same transaction using client
-      await logAuditWithClient(client, {
-        userId,
-        action: 'SALE_CREATED',
-        entity: 'SALE',
-        entityId: sale.id,
-        afterState: {
-          billNo,
-          idempotencyKey,
-          idempotencyHash: payloadHash,
-          totalAmount: grandTotal.toFixed(2),
-          paidAmount: totalPaidApplied.toFixed(2),
-          tenderedAmount: tenderedDec.toFixed(2),
-          changeAmount: changeAmount.toFixed(2),
-          balanceDue: balanceDue.toFixed(2),
-          paymentStatus,
-          itemCount: createdItems.length
-        },
-        ipAddress
-      });
-
-      // Commit transaction
-      await client.query('COMMIT');
-
-      // Format response DTO
-      const responseDto = formatSaleDto(
-        {
-          ...sale,
-          customer_name: customerName,
-          customer_phone: customerPhone,
-          cashier_username: req.user!.username
-        },
-        createdItems,
-        createdPayments,
-        userRole
-      );
-
-      return res.status(201).json({
-        message: 'Sale completed successfully',
-        sale: responseDto
+        return res.status(201).json({
+          message: 'Sale completed successfully',
+          sale: responseDto
+        });
       });
     } catch (error: any) {
-      await client.query('ROLLBACK');
-
       // If concurrency collision on idempotency key, query and return existing sale
       if (error.code === '23505' && (error.constraint === 'uq_sales_user_idempotency_key' || error.constraint === 'uq_sales_idempotency_key')) {
         const existing = await fetchSaleDto(pool, { idempotencyKey, cashierId: userId }, userRole);
@@ -1218,13 +1215,12 @@ saleRouter.post('/', async (req: AuthenticatedRequest, res: Response) => {
       }
 
       console.error('Checkout transaction error:', error);
+      if (isDatabaseUnavailable(error)) return sendDatabaseUnavailable(res);
       return res.status(500).json({
         error: 'INTERNAL_ERROR',
         message: 'Failed to process sale',
         ...(process.env.NODE_ENV === 'development' ? { details: error.message } : {})
       });
-    } finally {
-      client.release();
     }
   }
 
@@ -1352,7 +1348,7 @@ saleRouter.get('/', async (req: AuthenticatedRequest, res: Response) => {
     });
   } catch (error: any) {
     console.error('List sales error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to retrieve sales' });
+    return sendServerError(res, error, 'Failed to retrieve sales');
   }
 });
 
@@ -1386,7 +1382,7 @@ saleRouter.get('/:id', async (req: AuthenticatedRequest, res: Response) => {
     return res.json({ sale: saleDto });
   } catch (error: any) {
     console.error('Get sale error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to retrieve sale' });
+    return sendServerError(res, error, 'Failed to retrieve sale');
   }
 });
 
@@ -1553,7 +1549,7 @@ saleRouter.get('/:id/receipt', async (req: AuthenticatedRequest, res: Response) 
     });
   } catch (error: any) {
     console.error('Generate receipt error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to generate receipt' });
+    return sendServerError(res, error, 'Failed to generate receipt');
   }
 });
 
@@ -1576,165 +1572,161 @@ saleRouter.post('/:id/void', requireRoles('owner', 'pharmacist'), async (req: Au
   }
 
   const { reason } = parseResult.data;
-  const client = await pool.connect();
-
   try {
-    await client.query('BEGIN');
+    return await withTransaction(async (client) => {
+      // 1. Lock sale row FOR UPDATE
+      const saleRes = await client.query(
+        `SELECT * FROM sales WHERE id = $1 FOR UPDATE`,
+        [saleId]
+      );
 
-    // 1. Lock sale row FOR UPDATE
-    const saleRes = await client.query(
-      `SELECT * FROM sales WHERE id = $1 FOR UPDATE`,
-      [saleId]
-    );
-
-    if (saleRes.rows.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'NOT_FOUND', message: 'Sale not found' });
-    }
-
-    const sale = saleRes.rows[0];
-
-    if (sale.status === 'voided') {
-      await client.query('ROLLBACK');
-      return res.status(400).json({ error: 'ALREADY_VOIDED', message: 'Sale has already been voided.' });
-    }
-
-    // 2. Check same-day void restriction using Asia/Colombo date
-    const settingsRes = await client.query(
-      `SELECT value FROM settings WHERE key = 'sales_settings'`
-    );
-    const salesSettings = settingsRes.rows[0]?.value || { sale_void_same_day_only: true };
-
-    if (salesSettings.sale_void_same_day_only && userRole !== 'owner') {
-      const saleDateColombo = getColomboDateFormatted(new Date(sale.created_at));
-      const todayColombo = getColomboDateFormatted(new Date());
-
-      if (saleDateColombo !== todayColombo) {
+      if (saleRes.rows.length === 0) {
         await client.query('ROLLBACK');
-        return res.status(403).json({
-          error: 'VOID_SAME_DAY_ONLY',
-          message: 'Only pharmacy owners can void sales from previous business days.'
+        return res.status(404).json({ error: 'NOT_FOUND', message: 'Sale not found' });
+      }
+
+      const sale = saleRes.rows[0];
+
+      if (sale.status === 'voided') {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: 'ALREADY_VOIDED', message: 'Sale has already been voided.' });
+      }
+
+      // 2. Check same-day void restriction using Asia/Colombo date
+      const settingsRes = await client.query(
+        `SELECT value FROM settings WHERE key = 'sales_settings'`
+      );
+      const salesSettings = settingsRes.rows[0]?.value || { sale_void_same_day_only: true };
+
+      if (salesSettings.sale_void_same_day_only && userRole !== 'owner') {
+        const saleDateColombo = getColomboDateFormatted(new Date(sale.created_at));
+        const todayColombo = getColomboDateFormatted(new Date());
+
+        if (saleDateColombo !== todayColombo) {
+          await client.query('ROLLBACK');
+          return res.status(403).json({
+            error: 'VOID_SAME_DAY_ONLY',
+            message: 'Only pharmacy owners can void sales from previous business days.'
+          });
+        }
+      }
+
+      // 3. Check if sale has existing returns
+      const returnCheck = await client.query(
+        `SELECT COUNT(*) FROM sales_returns WHERE original_sale_id = $1`,
+        [saleId]
+      );
+
+      if (parseInt(returnCheck.rows[0].count, 10) > 0) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          error: 'VOID_BLOCKED_HAS_RETURNS',
+          message: 'Cannot void sale: return transactions already exist against this sale.'
         });
       }
-    }
 
-    // 3. Check if sale has existing returns
-    const returnCheck = await client.query(
-      `SELECT COUNT(*) FROM sales_returns WHERE original_sale_id = $1`,
-      [saleId]
-    );
-
-    if (parseInt(returnCheck.rows[0].count, 10) > 0) {
-      await client.query('ROLLBACK');
-      return res.status(409).json({
-        error: 'VOID_BLOCKED_HAS_RETURNS',
-        message: 'Cannot void sale: return transactions already exist against this sale.'
-      });
-    }
-
-    // 4. Check if day is closed (with shared advisory lock)
-    const saleDateColombo = getColomboDateFormatted(new Date(sale.created_at));
-    await client.query(`SELECT pg_advisory_xact_lock_shared(hashtext($1))`, [`day_end:${saleDateColombo}`]);
-    const dayCloseCheck = await client.query(
-      `SELECT status FROM day_end_closes WHERE business_date = $1 AND status = 'closed'`,
-      [saleDateColombo]
-    );
-    if (dayCloseCheck.rows.length > 0) {
-      await client.query('ROLLBACK');
-      return res.status(409).json({
-        error: 'VOID_BLOCKED_DAY_CLOSED',
-        message: `Cannot void sale: business date ${saleDateColombo} has already been closed.`
-      });
-    }
-
-    // 4. Reverse stock: insert stock_movements ('void' with positive qty_change)
-    const itemsRes = await client.query(
-      `SELECT id, product_id, batch_id, quantity::text, unit_selling_price::text
-       FROM sale_items
-       WHERE sale_id = $1`,
-      [saleId]
-    );
-
-    for (const item of itemsRes.rows) {
-      const qtyToRestore = new Decimal(item.quantity).toNumber();
-      // Movement type 'void' with positive qty_change restores stock
-      await client.query(
-        `INSERT INTO stock_movements (
-           batch_id, movement_type, qty_change, ref_type, ref_id, created_by
-         ) VALUES ($1, 'void', $2, 'sale_void', $3, $4)`,
-        [item.batch_id, qtyToRestore, sale.id, userId]
+      // 4. Check if day is closed (with shared advisory lock)
+      const saleDateColombo = getColomboDateFormatted(new Date(sale.created_at));
+      await client.query(`SELECT pg_advisory_xact_lock_shared(hashtext($1))`, [`day_end:${saleDateColombo}`]);
+      const dayCloseCheck = await client.query(
+        `SELECT status FROM day_end_closes WHERE business_date = $1 AND status = 'closed'`,
+        [saleDateColombo]
       );
-    }
+      if (dayCloseCheck.rows.length > 0) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          error: 'VOID_BLOCKED_DAY_CLOSED',
+          message: `Cannot void sale: business date ${saleDateColombo} has already been closed.`
+        });
+      }
 
-    // 5. If sale had customer balance due, reverse customer credit ledger
-    const balanceDue = new Decimal(sale.balance_due);
-    if (balanceDue.gt(0) && sale.customer_id) {
-      const custRes = await client.query(
-        `SELECT id, credit_balance::text FROM customers WHERE id = $1 FOR UPDATE`,
-        [sale.customer_id]
+      // 4. Reverse stock: insert stock_movements ('void' with positive qty_change)
+      const itemsRes = await client.query(
+        `SELECT id, product_id, batch_id, quantity::text, unit_selling_price::text
+         FROM sale_items
+         WHERE sale_id = $1`,
+        [saleId]
       );
 
-      if (custRes.rows.length > 0) {
-        const curBal = new Decimal(custRes.rows[0].credit_balance);
-        const newBal = curBal.minus(balanceDue).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-
+      for (const item of itemsRes.rows) {
+        const qtyToRestore = new Decimal(item.quantity).toNumber();
+        // Movement type 'void' with positive qty_change restores stock
         await client.query(
-          `INSERT INTO customer_ledger (
-             customer_id, entry_type, amount, balance_after, ref_type, ref_id, created_by
-           ) VALUES ($1, 'adjustment', $2, $3, 'sale_void', $4, $5)`,
-          [sale.customer_id, -balanceDue.toNumber(), newBal.toFixed(2), sale.id, userId]
+          `INSERT INTO stock_movements (
+             batch_id, movement_type, qty_change, ref_type, ref_id, created_by
+           ) VALUES ($1, 'void', $2, 'sale_void', $3, $4)`,
+          [item.batch_id, qtyToRestore, sale.id, userId]
         );
       }
-    }
 
-    // 6. Update sale status to 'voided' with reason, voided_by, voided_at
-    // (Protected by trg_protect_sales_update trigger)
-    const voidTime = new Date().toISOString();
-    await client.query(
-      `UPDATE sales
-       SET status = 'voided',
-           void_reason = $1,
-           voided_by = $2,
-           voided_at = $3
-       WHERE id = $4`,
-      [reason, userId, voidTime, saleId]
-    );
+      // 5. If sale had customer balance due, reverse customer credit ledger
+      const balanceDue = new Decimal(sale.balance_due);
+      if (balanceDue.gt(0) && sale.customer_id) {
+        const custRes = await client.query(
+          `SELECT id, credit_balance::text FROM customers WHERE id = $1 FOR UPDATE`,
+          [sale.customer_id]
+        );
 
-    // 7. Audit log with transactional client
-    await logAuditWithClient(client, {
-      userId,
-      action: 'SALE_VOIDED',
-      entity: 'SALE',
-      entityId: sale.id,
-      afterState: {
-        billNo: sale.bill_no,
-        reason,
-        voidedBy: userId,
-        voidedAt: voidTime,
-        restoredItemsCount: itemsRes.rows.length,
-        reversedCredit: balanceDue.toFixed(2)
-      },
-      ipAddress
-    });
+        if (custRes.rows.length > 0) {
+          const curBal = new Decimal(custRes.rows[0].credit_balance);
+          const newBal = curBal.minus(balanceDue).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
 
-    await client.query('COMMIT');
+          await client.query(
+            `INSERT INTO customer_ledger (
+               customer_id, entry_type, amount, balance_after, ref_type, ref_id, created_by
+             ) VALUES ($1, 'adjustment', $2, $3, 'sale_void', $4, $5)`,
+            [sale.customer_id, -balanceDue.toNumber(), newBal.toFixed(2), sale.id, userId]
+          );
+        }
+      }
 
-    const updatedSaleDto = await fetchSaleDto(pool, { id: saleId }, userRole);
+      // 6. Update sale status to 'voided' with reason, voided_by, voided_at
+      // (Protected by trg_protect_sales_update trigger)
+      const voidTime = new Date().toISOString();
+      await client.query(
+        `UPDATE sales
+         SET status = 'voided',
+             void_reason = $1,
+             voided_by = $2,
+             voided_at = $3
+         WHERE id = $4`,
+        [reason, userId, voidTime, saleId]
+      );
 
-    return res.status(200).json({
-      message: 'Sale voided successfully and stock restored',
-      sale: updatedSaleDto
+      // 7. Audit log with transactional client
+      await logAuditWithClient(client, {
+        userId,
+        action: 'SALE_VOIDED',
+        entity: 'SALE',
+        entityId: sale.id,
+        afterState: {
+          billNo: sale.bill_no,
+          reason,
+          voidedBy: userId,
+          voidedAt: voidTime,
+          restoredItemsCount: itemsRes.rows.length,
+          reversedCredit: balanceDue.toFixed(2)
+        },
+        ipAddress
+      });
+
+      await client.query('COMMIT');
+
+      const updatedSaleDto = await fetchSaleDto(client, { id: saleId }, userRole);
+
+      return res.status(200).json({
+        message: 'Sale voided successfully and stock restored',
+        sale: updatedSaleDto
+      });
     });
   } catch (error: any) {
-    await client.query('ROLLBACK');
     console.error('Void sale error:', error);
+    if (isDatabaseUnavailable(error)) return sendDatabaseUnavailable(res);
     return res.status(500).json({
       error: 'INTERNAL_ERROR',
       message: 'Failed to void sale',
       ...(process.env.NODE_ENV === 'development' ? { details: error.message } : {})
     });
-  } finally {
-    client.release();
   }
 });
 
@@ -1910,465 +1902,462 @@ saleRouter.post('/:id/returns', async (req: AuthenticatedRequest, res: Response)
     console.error('Return idempotency check error:', err);
   }
 
-  const client = await pool.connect();
-
   try {
-    await client.query('BEGIN');
+    return await withTransaction(async (client) => {
+      // 1. Lock sale FOR UPDATE
+      const saleRes = await client.query(
+        `SELECT * FROM sales WHERE id = $1 FOR UPDATE`,
+        [saleId]
+      );
 
-    // 1. Lock sale FOR UPDATE
-    const saleRes = await client.query(
-      `SELECT * FROM sales WHERE id = $1 FOR UPDATE`,
-      [saleId]
-    );
+      if (saleRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'NOT_FOUND', message: 'Original sale transaction not found' });
+      }
 
-    if (saleRes.rows.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'NOT_FOUND', message: 'Original sale transaction not found' });
-    }
+      const sale = saleRes.rows[0];
 
-    const sale = saleRes.rows[0];
+      if (sale.status === 'voided') {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: 'SALE_VOIDED', message: 'Cannot return items from a voided sale.' });
+      }
 
-    if (sale.status === 'voided') {
-      await client.query('ROLLBACK');
-      return res.status(400).json({ error: 'SALE_VOIDED', message: 'Cannot return items from a voided sale.' });
-    }
+      // 2. Shared advisory lock & check if current business day is closed
+      const todayColombo = getColomboDateFormatted(new Date());
+      await client.query(`SELECT pg_advisory_xact_lock_shared(hashtext($1))`, [`day_end:${todayColombo}`]);
+      const dayCloseCheck = await client.query(
+        `SELECT status FROM day_end_closes WHERE business_date = $1 AND status = 'closed'`,
+        [todayColombo]
+      );
+      if (dayCloseCheck.rows.length > 0) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          error: 'DAY_CLOSED',
+          message: `Cannot record return: Business date ${todayColombo} has already been closed.`
+        });
+      }
 
-    // 2. Shared advisory lock & check if current business day is closed
-    const todayColombo = getColomboDateFormatted(new Date());
-    await client.query(`SELECT pg_advisory_xact_lock_shared(hashtext($1))`, [`day_end:${todayColombo}`]);
-    const dayCloseCheck = await client.query(
-      `SELECT status FROM day_end_closes WHERE business_date = $1 AND status = 'closed'`,
-      [todayColombo]
-    );
-    if (dayCloseCheck.rows.length > 0) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        error: 'DAY_CLOSED',
-        message: `Cannot record return: Business date ${todayColombo} has already been closed.`
-      });
-    }
+      // 3. Load sales_settings: return_window_days, cashier_can_return, cashier_return_max_amount
+      const settingsRes = await client.query(
+        `SELECT value FROM settings WHERE key = 'sales_settings'`
+      );
+      const salesSettings = settingsRes.rows[0]?.value || {};
+      const business = await loadBusinessSettings(client);
+      const maxWindowDays = business.returnWindowDays;
+      const cashierCanReturn = Boolean(salesSettings.cashier_can_return ?? false);
+      const cashierReturnMaxAmount = new Decimal(salesSettings.cashier_return_max_amount ?? 0);
 
-    // 3. Load sales_settings: return_window_days, cashier_can_return, cashier_return_max_amount
-    const settingsRes = await client.query(
-      `SELECT value FROM settings WHERE key = 'sales_settings'`
-    );
-    const salesSettings = settingsRes.rows[0]?.value || {};
-    const business = await loadBusinessSettings(client);
-    const maxWindowDays = business.returnWindowDays;
-    const cashierCanReturn = Boolean(salesSettings.cashier_can_return ?? false);
-    const cashierReturnMaxAmount = new Decimal(salesSettings.cashier_return_max_amount ?? 0);
-
-    if (userRole === 'cashier' && !cashierCanReturn) {
-      await client.query('ROLLBACK');
-      return res.status(403).json({
-        error: 'CASHIER_RETURN_DISABLED',
-        message: 'Cashiers are not authorized to process returns. Pharmacist or Owner authorization required.'
-      });
-    }
-
-    // Step 8c: inside the window => restock as before. Outside (late) => full refund, but the item
-    // is held for the supplier, never restocked; only a pharmacist or owner may accept it, with a reason.
-    const diffDays = daysSinceBill(sale.created_at, todayColombo);
-    const isLateReturn = !isInsideReturnWindow(diffDays, maxWindowDays);
-    let lateReturnReason: string | null = null;
-    if (isLateReturn) {
-      if (userRole === 'cashier') {
+      if (userRole === 'cashier' && !cashierCanReturn) {
         await client.query('ROLLBACK');
         return res.status(403).json({
-          error: 'LATE_RETURN_REQUIRES_PHARMACIST',
-          message: `This bill is ${diffDays} days old (return window ${maxWindowDays} days). Only a pharmacist or owner can accept a late return.`,
-          daysSinceSale: diffDays,
-          windowDays: maxWindowDays
+          error: 'CASHIER_RETURN_DISABLED',
+          message: 'Cashiers are not authorized to process returns. Pharmacist or Owner authorization required.'
         });
       }
-      const reason = (payload.lateReturnReason ?? payload.ownerOverrideReason ?? '').trim();
-      if (!reason) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({
-          error: 'LATE_RETURN_REASON_REQUIRED',
-          message: `This bill is ${diffDays} days old (return window ${maxWindowDays} days). Give the reason the late return is accepted.`,
-          daysSinceSale: diffDays,
-          windowDays: maxWindowDays
-        });
+
+      // Step 8c: inside the window => restock as before. Outside (late) => full refund, but the item
+      // is held for the supplier, never restocked; only a pharmacist or owner may accept it, with a reason.
+      const diffDays = daysSinceBill(sale.created_at, todayColombo);
+      const isLateReturn = !isInsideReturnWindow(diffDays, maxWindowDays);
+      let lateReturnReason: string | null = null;
+      if (isLateReturn) {
+        if (userRole === 'cashier') {
+          await client.query('ROLLBACK');
+          return res.status(403).json({
+            error: 'LATE_RETURN_REQUIRES_PHARMACIST',
+            message: `This bill is ${diffDays} days old (return window ${maxWindowDays} days). Only a pharmacist or owner can accept a late return.`,
+            daysSinceSale: diffDays,
+            windowDays: maxWindowDays
+          });
+        }
+        const reason = (payload.lateReturnReason ?? payload.ownerOverrideReason ?? '').trim();
+        if (!reason) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({
+            error: 'LATE_RETURN_REASON_REQUIRED',
+            message: `This bill is ${diffDays} days old (return window ${maxWindowDays} days). Give the reason the late return is accepted.`,
+            daysSinceSale: diffDays,
+            windowDays: maxWindowDays
+          });
+        }
+        lateReturnReason = reason;
       }
-      lateReturnReason = reason;
-    }
 
-    // 3b. Bill-discount share per sale_item (id order, remainder on the last line) and the VAT of each line
-    const allSaleItemsRes = await client.query(
-      `SELECT id, line_total, tax_amount FROM sale_items WHERE sale_id = $1 ORDER BY id ASC`,
-      [saleId]
-    );
-    const shares = allocateBillDiscount(
-      allSaleItemsRes.rows.map((r) => ({ id: r.id, lineTotal: r.line_total })),
-      sale.subtotal,
-      sale.discount_amount || 0
-    );
-    const taxInclusive = sale.tax_inclusive === true;
-    /** What the customer paid for each line, excluding VAT, and the VAT of the line. */
-    const lineValueMap = new Map<string, { excl: Decimal; tax: Decimal }>();
-    for (const row of allSaleItemsRes.rows) {
-      const net = new Decimal(row.line_total).minus(shares.get(row.id) ?? 0);
-      const tax = new Decimal(row.tax_amount || 0);
-      lineValueMap.set(row.id, { excl: taxInclusive ? net.minus(tax) : net, tax });
-    }
-
-    // 4. Validate items, check Rx permissions, check over-return limits, and compute refund amounts
-    const processedReturnItems: any[] = [];
-    const runningReturnedByItem = new Map<string, Decimal>();
-    let totalReturnValueDec = new Decimal(0);
-
-    for (const itemInput of sortedItems) {
-      // Lock sale_item FOR UPDATE
-      const siRes = await client.query(
-        `SELECT si.*, p.name as product_name, p.is_rx_required
-         FROM sale_items si
-         JOIN products p ON si.product_id = p.id
-         WHERE si.id = $1 AND si.sale_id = $2
-         FOR UPDATE`,
-        [itemInput.saleItemId, saleId]
+      // 3b. Bill-discount share per sale_item (id order, remainder on the last line) and the VAT of each line
+      const allSaleItemsRes = await client.query(
+        `SELECT id, line_total, tax_amount FROM sale_items WHERE sale_id = $1 ORDER BY id ASC`,
+        [saleId]
       );
+      const shares = allocateBillDiscount(
+        allSaleItemsRes.rows.map((r) => ({ id: r.id, lineTotal: r.line_total })),
+        sale.subtotal,
+        sale.discount_amount || 0
+      );
+      const taxInclusive = sale.tax_inclusive === true;
+      /** What the customer paid for each line, excluding VAT, and the VAT of the line. */
+      const lineValueMap = new Map<string, { excl: Decimal; tax: Decimal }>();
+      for (const row of allSaleItemsRes.rows) {
+        const net = new Decimal(row.line_total).minus(shares.get(row.id) ?? 0);
+        const tax = new Decimal(row.tax_amount || 0);
+        lineValueMap.set(row.id, { excl: taxInclusive ? net.minus(tax) : net, tax });
+      }
 
-      if (siRes.rows.length === 0) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({
-          error: 'INVALID_ITEM',
-          message: `Sale item ${itemInput.saleItemId} does not belong to sale ${saleId}`
+      // 4. Validate items, check Rx permissions, check over-return limits, and compute refund amounts
+      const processedReturnItems: any[] = [];
+      const runningReturnedByItem = new Map<string, Decimal>();
+      let totalReturnValueDec = new Decimal(0);
+
+      for (const itemInput of sortedItems) {
+        // Lock sale_item FOR UPDATE
+        const siRes = await client.query(
+          `SELECT si.*, p.name as product_name, p.is_rx_required
+           FROM sale_items si
+           JOIN products p ON si.product_id = p.id
+           WHERE si.id = $1 AND si.sale_id = $2
+           FOR UPDATE`,
+          [itemInput.saleItemId, saleId]
+        );
+
+        if (siRes.rows.length === 0) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({
+            error: 'INVALID_ITEM',
+            message: `Sale item ${itemInput.saleItemId} does not belong to sale ${saleId}`
+          });
+        }
+
+        const saleItem = siRes.rows[0];
+
+        // Check Rx restriction
+        if (saleItem.is_rx_required && userRole === 'cashier') {
+          await client.query('ROLLBACK');
+          return res.status(403).json({
+            error: 'RX_RETURN_REQUIRES_PHARMACIST',
+            message: `Item '${saleItem.product_name}' requires a prescription (Rx). Returns of Rx medicines can only be authorized by a Pharmacist or Owner.`
+          });
+        }
+
+        // Check cumulative returns (DB + in-request running qty) against originally sold
+        const prevReturnRes = await client.query(
+          `SELECT COALESCE(SUM(quantity), 0) as total_returned,
+                  COALESCE(SUM(line_total), 0) as total_refunded,
+                  COALESCE(SUM(tax_amount), 0) as tax_refunded
+           FROM sales_return_items
+           WHERE sale_item_id = $1`,
+          [saleItem.id]
+        );
+
+        const origQty = new Decimal(saleItem.quantity);
+        const dbReturned = new Decimal(prevReturnRes.rows[0].total_returned);
+        const dbRefunded = new Decimal(prevReturnRes.rows[0].total_refunded);
+        const dbTaxRefunded = new Decimal(prevReturnRes.rows[0].tax_refunded);
+        const inReqReturned = runningReturnedByItem.get(saleItem.id) || new Decimal(0);
+        const prevReturned = dbReturned.plus(inReqReturned);
+        const maxReturnable = origQty.minus(prevReturned);
+        const requestedQty = new Decimal(itemInput.quantity);
+
+        if (requestedQty.gt(maxReturnable)) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({
+            error: 'OVER_RETURN',
+            message: `Cannot return ${requestedQty.toFixed(2)} units of '${saleItem.product_name}'. Originally sold: ${origQty.toFixed(2)}, previously returned: ${prevReturned.toFixed(2)}, max returnable: ${maxReturnable.toFixed(2)}.`
+          });
+        }
+
+        runningReturnedByItem.set(saleItem.id, inReqReturned.plus(requestedQty));
+
+        // Refund = tax-exclusive value + matching VAT, each proportional to the quantity (exact
+        // remainder when the return completes the line). Identical for on-time and late returns.
+        const lineValue = lineValueMap.get(saleItem.id) ?? { excl: new Decimal(saleItem.line_total), tax: new Decimal(0) };
+        const refundArgs = { sold: origQty, previouslyReturned: prevReturned, requested: requestedQty };
+        const exclRefund = proportionalRefund({ ...refundArgs, total: lineValue.excl, alreadyRefunded: dbRefunded });
+        const taxRefund = proportionalRefund({ ...refundArgs, total: lineValue.tax, alreadyRefunded: dbTaxRefunded });
+        const itemRefundTotal = exclRefund.plus(taxRefund);
+
+        const refundUnitPrice = itemRefundTotal.dividedBy(requestedQty).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        totalReturnValueDec = totalReturnValueDec.plus(itemRefundTotal);
+
+        // Disposition: late => held for the supplier; on time => restocked unless damaged
+        const disposition = isLateReturn ? 'pending_supplier_return' : itemInput.isDamaged ? 'damaged' : 'restocked';
+
+        processedReturnItems.push({
+          saleItemId: saleItem.id,
+          productId: saleItem.product_id,
+          productName: saleItem.product_name,
+          batchId: saleItem.batch_id,
+          quantity: requestedQty,
+          refundUnitPrice,
+          lineTotal: exclRefund,
+          taxAmount: taxRefund,
+          unitCostPrice: new Decimal(saleItem.unit_cost_price || 0),
+          isDamaged: Boolean(itemInput.isDamaged),
+          isRestocked: disposition === 'restocked',
+          disposition
         });
       }
 
-      const saleItem = siRes.rows[0];
-
-      // Check Rx restriction
-      if (saleItem.is_rx_required && userRole === 'cashier') {
+      // 4b. Enforce cashier per-return amount cap
+      if (userRole === 'cashier' && totalReturnValueDec.gt(cashierReturnMaxAmount)) {
         await client.query('ROLLBACK');
         return res.status(403).json({
-          error: 'RX_RETURN_REQUIRES_PHARMACIST',
-          message: `Item '${saleItem.product_name}' requires a prescription (Rx). Returns of Rx medicines can only be authorized by a Pharmacist or Owner.`
+          error: 'CASHIER_RETURN_CAP_EXCEEDED',
+          message: `Return value (${totalReturnValueDec.toFixed(2)}) exceeds cashier per-return limit (${cashierReturnMaxAmount.toFixed(2)}).`
         });
       }
 
-      // Check cumulative returns (DB + in-request running qty) against originally sold
-      const prevReturnRes = await client.query(
-        `SELECT COALESCE(SUM(quantity), 0) as total_returned,
-                COALESCE(SUM(line_total), 0) as total_refunded,
-                COALESCE(SUM(tax_amount), 0) as tax_refunded
-         FROM sales_return_items
-         WHERE sale_item_id = $1`,
-        [saleItem.id]
+      // 5. Enforce refund rules (per-method cap, balance_due reduction first, credit_balance >= 0)
+      const origPaymentsRes = await client.query(
+        `SELECT payment_type, COALESCE(SUM(amount), 0) as paid_amount
+         FROM payments
+         WHERE sale_id = $1
+         GROUP BY payment_type`,
+        [saleId]
+      );
+      const paidByMethodMap = new Map<string, Decimal>();
+      for (const row of origPaymentsRes.rows) {
+        paidByMethodMap.set(row.payment_type, new Decimal(row.paid_amount));
+      }
+
+      const priorReturnsRes = await client.query(
+        `SELECT refund_payment_type,
+                COALESCE(SUM(refund_amount), 0) as refunded_amount,
+                COALESCE(SUM(balance_due_reduction), 0) as balance_reduced
+         FROM sales_returns
+         WHERE original_sale_id = $1
+         GROUP BY refund_payment_type`,
+        [saleId]
+      );
+      const priorRefundByMethodMap = new Map<string, Decimal>();
+      let totalPriorBalanceReduced = new Decimal(0);
+      for (const row of priorReturnsRes.rows) {
+        priorRefundByMethodMap.set(row.refund_payment_type, new Decimal(row.refunded_amount));
+        totalPriorBalanceReduced = totalPriorBalanceReduced.plus(new Decimal(row.balance_reduced || 0));
+      }
+
+      const remainingSaleBalanceDue = Decimal.max(
+        0,
+        new Decimal(sale.balance_due || 0).minus(totalPriorBalanceReduced)
       );
 
-      const origQty = new Decimal(saleItem.quantity);
-      const dbReturned = new Decimal(prevReturnRes.rows[0].total_returned);
-      const dbRefunded = new Decimal(prevReturnRes.rows[0].total_refunded);
-      const dbTaxRefunded = new Decimal(prevReturnRes.rows[0].tax_refunded);
-      const inReqReturned = runningReturnedByItem.get(saleItem.id) || new Decimal(0);
-      const prevReturned = dbReturned.plus(inReqReturned);
-      const maxReturnable = origQty.minus(prevReturned);
-      const requestedQty = new Decimal(itemInput.quantity);
+      const balanceDueReduction = remainingSaleBalanceDue.gt(0)
+        ? Decimal.min(totalReturnValueDec, remainingSaleBalanceDue)
+        : new Decimal(0);
+      const remainderTenderRefund = totalReturnValueDec.minus(balanceDueReduction);
 
-      if (requestedQty.gt(maxReturnable)) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({
-          error: 'OVER_RETURN',
-          message: `Cannot return ${requestedQty.toFixed(2)} units of '${saleItem.product_name}'. Originally sold: ${origQty.toFixed(2)}, previously returned: ${prevReturned.toFixed(2)}, max returnable: ${maxReturnable.toFixed(2)}.`
-        });
+      let actualMethodRefundDec = remainderTenderRefund;
+
+      if (payload.refundMethod === 'cash' || payload.refundMethod === 'card') {
+        const paidForMethod = paidByMethodMap.get(payload.refundMethod) || new Decimal(0);
+        const priorRefundForMethod = priorRefundByMethodMap.get(payload.refundMethod) || new Decimal(0);
+        const remainingRefundableForMethod = paidForMethod.minus(priorRefundForMethod);
+
+        if (paidForMethod.lte(0)) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({
+            error: 'REFUND_METHOD_MISMATCH',
+            message: `Cannot refund via '${payload.refundMethod}' because no '${payload.refundMethod}' payment was recorded on this sale.`
+          });
+        }
+
+        if (remainderTenderRefund.gt(remainingRefundableForMethod)) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({
+            error: 'REFUND_METHOD_EXCEEDS_PAID',
+            message: `Requested '${payload.refundMethod}' refund (${remainderTenderRefund.toFixed(2)}) exceeds remaining refundable '${payload.refundMethod}' amount (${remainingRefundableForMethod.toFixed(2)}).`
+          });
+        }
+      } else if (payload.refundMethod === 'credit') {
+        if (!sale.customer_id) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({
+            error: 'CUSTOMER_REQUIRED_FOR_CREDIT_REFUND',
+            message: 'Cannot refund as Store Credit for an anonymous walk-in customer. Cash or card refund required.'
+          });
+        }
+        // Credit refund reduces customer's outstanding credit_balance; must not drive credit_balance negative
+        actualMethodRefundDec = totalReturnValueDec;
       }
 
-      runningReturnedByItem.set(saleItem.id, inReqReturned.plus(requestedQty));
+      // Lock customer if credit_balance will be reduced (either balanceDueReduction > 0 or refundMethod === 'credit')
+      const totalLedgerReduction = payload.refundMethod === 'credit'
+        ? totalReturnValueDec
+        : balanceDueReduction;
 
-      // Refund = tax-exclusive value + matching VAT, each proportional to the quantity (exact
-      // remainder when the return completes the line). Identical for on-time and late returns.
-      const lineValue = lineValueMap.get(saleItem.id) ?? { excl: new Decimal(saleItem.line_total), tax: new Decimal(0) };
-      const refundArgs = { sold: origQty, previouslyReturned: prevReturned, requested: requestedQty };
-      const exclRefund = proportionalRefund({ ...refundArgs, total: lineValue.excl, alreadyRefunded: dbRefunded });
-      const taxRefund = proportionalRefund({ ...refundArgs, total: lineValue.tax, alreadyRefunded: dbTaxRefunded });
-      const itemRefundTotal = exclRefund.plus(taxRefund);
-
-      const refundUnitPrice = itemRefundTotal.dividedBy(requestedQty).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-      totalReturnValueDec = totalReturnValueDec.plus(itemRefundTotal);
-
-      // Disposition: late => held for the supplier; on time => restocked unless damaged
-      const disposition = isLateReturn ? 'pending_supplier_return' : itemInput.isDamaged ? 'damaged' : 'restocked';
-
-      processedReturnItems.push({
-        saleItemId: saleItem.id,
-        productId: saleItem.product_id,
-        productName: saleItem.product_name,
-        batchId: saleItem.batch_id,
-        quantity: requestedQty,
-        refundUnitPrice,
-        lineTotal: exclRefund,
-        taxAmount: taxRefund,
-        unitCostPrice: new Decimal(saleItem.unit_cost_price || 0),
-        isDamaged: Boolean(itemInput.isDamaged),
-        isRestocked: disposition === 'restocked',
-        disposition
-      });
-    }
-
-    // 4b. Enforce cashier per-return amount cap
-    if (userRole === 'cashier' && totalReturnValueDec.gt(cashierReturnMaxAmount)) {
-      await client.query('ROLLBACK');
-      return res.status(403).json({
-        error: 'CASHIER_RETURN_CAP_EXCEEDED',
-        message: `Return value (${totalReturnValueDec.toFixed(2)}) exceeds cashier per-return limit (${cashierReturnMaxAmount.toFixed(2)}).`
-      });
-    }
-
-    // 5. Enforce refund rules (per-method cap, balance_due reduction first, credit_balance >= 0)
-    const origPaymentsRes = await client.query(
-      `SELECT payment_type, COALESCE(SUM(amount), 0) as paid_amount
-       FROM payments
-       WHERE sale_id = $1
-       GROUP BY payment_type`,
-      [saleId]
-    );
-    const paidByMethodMap = new Map<string, Decimal>();
-    for (const row of origPaymentsRes.rows) {
-      paidByMethodMap.set(row.payment_type, new Decimal(row.paid_amount));
-    }
-
-    const priorReturnsRes = await client.query(
-      `SELECT refund_payment_type,
-              COALESCE(SUM(refund_amount), 0) as refunded_amount,
-              COALESCE(SUM(balance_due_reduction), 0) as balance_reduced
-       FROM sales_returns
-       WHERE original_sale_id = $1
-       GROUP BY refund_payment_type`,
-      [saleId]
-    );
-    const priorRefundByMethodMap = new Map<string, Decimal>();
-    let totalPriorBalanceReduced = new Decimal(0);
-    for (const row of priorReturnsRes.rows) {
-      priorRefundByMethodMap.set(row.refund_payment_type, new Decimal(row.refunded_amount));
-      totalPriorBalanceReduced = totalPriorBalanceReduced.plus(new Decimal(row.balance_reduced || 0));
-    }
-
-    const remainingSaleBalanceDue = Decimal.max(
-      0,
-      new Decimal(sale.balance_due || 0).minus(totalPriorBalanceReduced)
-    );
-
-    const balanceDueReduction = remainingSaleBalanceDue.gt(0)
-      ? Decimal.min(totalReturnValueDec, remainingSaleBalanceDue)
-      : new Decimal(0);
-    const remainderTenderRefund = totalReturnValueDec.minus(balanceDueReduction);
-
-    let actualMethodRefundDec = remainderTenderRefund;
-
-    if (payload.refundMethod === 'cash' || payload.refundMethod === 'card') {
-      const paidForMethod = paidByMethodMap.get(payload.refundMethod) || new Decimal(0);
-      const priorRefundForMethod = priorRefundByMethodMap.get(payload.refundMethod) || new Decimal(0);
-      const remainingRefundableForMethod = paidForMethod.minus(priorRefundForMethod);
-
-      if (paidForMethod.lte(0)) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({
-          error: 'REFUND_METHOD_MISMATCH',
-          message: `Cannot refund via '${payload.refundMethod}' because no '${payload.refundMethod}' payment was recorded on this sale.`
-        });
+      let currentCustDebt: Decimal | null = null;
+      if (totalLedgerReduction.gt(0)) {
+        if (!sale.customer_id) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({
+            error: 'CUSTOMER_REQUIRED_FOR_CREDIT_REFUND',
+            message: 'Customer record required to reduce balance_due.'
+          });
+        }
+        const custRes = await client.query(
+          `SELECT credit_balance FROM customers WHERE id = $1 FOR UPDATE`,
+          [sale.customer_id]
+        );
+        currentCustDebt = new Decimal(custRes.rows[0].credit_balance);
+        if (currentCustDebt.minus(totalLedgerReduction).lt(0)) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({
+            error: 'CREDIT_REFUND_EXCEEDS_BALANCE',
+            message: `Credit refund (${totalLedgerReduction.toFixed(2)}) exceeds customer's current credit balance (${currentCustDebt.toFixed(2)}) and cannot drive credit balance negative.`
+          });
+        }
       }
 
-      if (remainderTenderRefund.gt(remainingRefundableForMethod)) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({
-          error: 'REFUND_METHOD_EXCEEDS_PAID',
-          message: `Requested '${payload.refundMethod}' refund (${remainderTenderRefund.toFixed(2)}) exceeds remaining refundable '${payload.refundMethod}' amount (${remainingRefundableForMethod.toFixed(2)}).`
-        });
-      }
-    } else if (payload.refundMethod === 'credit') {
-      if (!sale.customer_id) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({
-          error: 'CUSTOMER_REQUIRED_FOR_CREDIT_REFUND',
-          message: 'Cannot refund as Store Credit for an anonymous walk-in customer. Cash or card refund required.'
-        });
-      }
-      // Credit refund reduces customer's outstanding credit_balance; must not drive credit_balance negative
-      actualMethodRefundDec = totalReturnValueDec;
-    }
-
-    // Lock customer if credit_balance will be reduced (either balanceDueReduction > 0 or refundMethod === 'credit')
-    const totalLedgerReduction = payload.refundMethod === 'credit'
-      ? totalReturnValueDec
-      : balanceDueReduction;
-
-    let currentCustDebt: Decimal | null = null;
-    if (totalLedgerReduction.gt(0)) {
-      if (!sale.customer_id) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({
-          error: 'CUSTOMER_REQUIRED_FOR_CREDIT_REFUND',
-          message: 'Customer record required to reduce balance_due.'
-        });
-      }
-      const custRes = await client.query(
-        `SELECT credit_balance FROM customers WHERE id = $1 FOR UPDATE`,
-        [sale.customer_id]
+      // 6. Generate return number atomically via bill_sequences (RET:YYYYMMDD)
+      const seqKey = `RET:${todayColombo.replace(/-/g, '')}`;
+      const seqRes = await client.query(
+        `INSERT INTO bill_sequences (sequence_key, current_number)
+         VALUES ($1, 1)
+         ON CONFLICT (sequence_key) DO UPDATE
+         SET current_number = bill_sequences.current_number + 1
+         RETURNING current_number`,
+        [seqKey]
       );
-      currentCustDebt = new Decimal(custRes.rows[0].credit_balance);
-      if (currentCustDebt.minus(totalLedgerReduction).lt(0)) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({
-          error: 'CREDIT_REFUND_EXCEEDS_BALANCE',
-          message: `Credit refund (${totalLedgerReduction.toFixed(2)}) exceeds customer's current credit balance (${currentCustDebt.toFixed(2)}) and cannot drive credit balance negative.`
-        });
-      }
-    }
+      const returnSeqNumber = seqRes.rows[0].current_number;
+      const returnNo = `RET-${todayColombo.replace(/-/g, '')}-${String(returnSeqNumber).padStart(4, '0')}`;
 
-    // 6. Generate return number atomically via bill_sequences (RET:YYYYMMDD)
-    const seqKey = `RET:${todayColombo.replace(/-/g, '')}`;
-    const seqRes = await client.query(
-      `INSERT INTO bill_sequences (sequence_key, current_number)
-       VALUES ($1, 1)
-       ON CONFLICT (sequence_key) DO UPDATE
-       SET current_number = bill_sequences.current_number + 1
-       RETURNING current_number`,
-      [seqKey]
-    );
-    const returnSeqNumber = seqRes.rows[0].current_number;
-    const returnNo = `RET-${todayColombo.replace(/-/g, '')}-${String(returnSeqNumber).padStart(4, '0')}`;
-
-    // 7. Insert into sales_returns
-    const insertReturnRes = await client.query(
-      `INSERT INTO sales_returns (
-         original_sale_id, return_no, refund_amount, balance_due_reduction, refund_payment_type,
-         reason, owner_override_reason, processed_by, idempotency_key, idempotency_hash, business_date,
-         is_late_return, days_since_sale
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-       RETURNING *`,
-      [
-        saleId,
-        returnNo,
-        actualMethodRefundDec.toFixed(2),
-        balanceDueReduction.toFixed(2),
-        payload.refundMethod,
-        payload.reason.trim(),
-        lateReturnReason,
-        userId,
-        payload.idempotencyKey,
-        idempotencyHash,
-        todayColombo,
-        isLateReturn,
-        Math.max(0, diffDays)
-      ]
-    );
-
-    const createdReturn = insertReturnRes.rows[0];
-    const createdReturnItems: any[] = [];
-
-    // 8. Insert sales_return_items and restore stock for non-damaged items
-    for (const item of processedReturnItems) {
-      const itemRes = await client.query(
-        `INSERT INTO sales_return_items (
-           sales_return_id, sale_item_id, batch_id, quantity,
-           refund_unit_price, line_total, unit_cost_price, is_damaged, is_restocked, disposition, tax_amount
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+      // 7. Insert into sales_returns
+      const insertReturnRes = await client.query(
+        `INSERT INTO sales_returns (
+           original_sale_id, return_no, refund_amount, balance_due_reduction, refund_payment_type,
+           reason, owner_override_reason, processed_by, idempotency_key, idempotency_hash, business_date,
+           is_late_return, days_since_sale
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          RETURNING *`,
         [
-          createdReturn.id,
-          item.saleItemId,
-          item.batchId,
-          item.quantity.toFixed(2),
-          item.refundUnitPrice.toFixed(2),
-          item.lineTotal.toFixed(2),
-          item.unitCostPrice.toFixed(4),
-          item.isDamaged,
-          item.isRestocked,
-          item.disposition,
-          item.taxAmount.toFixed(2)
+          saleId,
+          returnNo,
+          actualMethodRefundDec.toFixed(2),
+          balanceDueReduction.toFixed(2),
+          payload.refundMethod,
+          payload.reason.trim(),
+          lateReturnReason,
+          userId,
+          payload.idempotencyKey,
+          idempotencyHash,
+          todayColombo,
+          isLateReturn,
+          Math.max(0, diffDays)
         ]
       );
 
-      // Late return: hold the units for the supplier (append-only queue). No stock movement, so
-      // nothing becomes visible to FEFO, the POS or stock reports.
-      if (item.disposition === 'pending_supplier_return') {
-        await client.query(
-          `INSERT INTO pending_supplier_returns (
-             sales_return_item_id, product_id, batch_id, supplier_id, quantity, unit_cost, created_by
-           )
-           SELECT $1, $2, b.id, b.supplier_id, $3, $4, $5 FROM batches b WHERE b.id = $6`,
-          [itemRes.rows[0].id, item.productId, item.quantity.toFixed(2), item.unitCostPrice.toFixed(4), userId, item.batchId]
+      const createdReturn = insertReturnRes.rows[0];
+      const createdReturnItems: any[] = [];
+
+      // 8. Insert sales_return_items and restore stock for non-damaged items
+      for (const item of processedReturnItems) {
+        const itemRes = await client.query(
+          `INSERT INTO sales_return_items (
+             sales_return_id, sale_item_id, batch_id, quantity,
+             refund_unit_price, line_total, unit_cost_price, is_damaged, is_restocked, disposition, tax_amount
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+           RETURNING *`,
+          [
+            createdReturn.id,
+            item.saleItemId,
+            item.batchId,
+            item.quantity.toFixed(2),
+            item.refundUnitPrice.toFixed(2),
+            item.lineTotal.toFixed(2),
+            item.unitCostPrice.toFixed(4),
+            item.isDamaged,
+            item.isRestocked,
+            item.disposition,
+            item.taxAmount.toFixed(2)
+          ]
         );
+
+        // Late return: hold the units for the supplier (append-only queue). No stock movement, so
+        // nothing becomes visible to FEFO, the POS or stock reports.
+        if (item.disposition === 'pending_supplier_return') {
+          await client.query(
+            `INSERT INTO pending_supplier_returns (
+               sales_return_item_id, product_id, batch_id, supplier_id, quantity, unit_cost, created_by
+             )
+             SELECT $1, $2, b.id, b.supplier_id, $3, $4, $5 FROM batches b WHERE b.id = $6`,
+            [itemRes.rows[0].id, item.productId, item.quantity.toFixed(2), item.unitCostPrice.toFixed(4), userId, item.batchId]
+          );
+        }
+
+        // Stock goes back to ORIGINAL batch via stock_movements (sales_return) unless marked damaged
+        if (item.isRestocked) {
+          await client.query(
+            `INSERT INTO stock_movements (
+               batch_id, movement_type, qty_change, ref_type, ref_id, created_by
+             ) VALUES ($1, 'sales_return', $2, 'sales_return', $3, $4)`,
+            [
+              item.batchId,
+              item.quantity.toNumber(),
+              createdReturn.id,
+              userId
+            ]
+          );
+        }
+
+        createdReturnItems.push({
+          ...itemRes.rows[0],
+          product_name: item.productName
+        });
       }
 
-      // Stock goes back to ORIGINAL batch via stock_movements (sales_return) unless marked damaged
-      if (item.isRestocked) {
+      // 9. Post to customer_ledger if balance_due_reduction > 0 or refundMethod === 'credit'
+      if (totalLedgerReduction.gt(0) && sale.customer_id && currentCustDebt !== null) {
+        const newDebt = currentCustDebt.minus(totalLedgerReduction);
+
         await client.query(
-          `INSERT INTO stock_movements (
-             batch_id, movement_type, qty_change, ref_type, ref_id, created_by
-           ) VALUES ($1, 'sales_return', $2, 'sales_return', $3, $4)`,
+          `INSERT INTO customer_ledger (
+             customer_id, entry_type, amount, balance_after, ref_type, ref_id, created_by
+           ) VALUES ($1, 'return_refund', $2, $3, 'sales_return', $4, $5)`,
           [
-            item.batchId,
-            item.quantity.toNumber(),
+            sale.customer_id,
+            totalLedgerReduction.negated().toFixed(2), // Negative reduces debt
+            newDebt.toFixed(2),
             createdReturn.id,
             userId
           ]
         );
       }
 
-      createdReturnItems.push({
-        ...itemRes.rows[0],
-        product_name: item.productName
+      // 10. Audit logging in same transaction
+      await logAuditWithClient(client, {
+        userId,
+        action: 'SALE_RETURN',
+        entity: 'SALES_RETURN',
+        entityId: createdReturn.id,
+        beforeState: { saleId, status: sale.status },
+        afterState: {
+          returnNo: createdReturn.return_no,
+          refundAmount: actualMethodRefundDec.toFixed(2),
+          balanceDueReduction: balanceDueReduction.toFixed(2),
+          refundMethod: payload.refundMethod,
+          itemsCount: createdReturnItems.length,
+          restockedCount: createdReturnItems.filter((i) => i.is_restocked).length,
+          taxRefunded: processedReturnItems.reduce((s, i) => s.plus(i.taxAmount), new Decimal(0)).toFixed(2),
+          daysSinceSale: diffDays,
+          windowDays: maxWindowDays,
+          ...(isLateReturn
+            ? {
+                lateReturn: true,
+                lateReturnReason,
+                ownerOverrideReason: lateReturnReason,
+                pendingSupplierReturnCount: createdReturnItems.filter((i) => i.disposition === 'pending_supplier_return').length
+              }
+            : {})
+        },
+        ipAddress
       });
-    }
 
-    // 9. Post to customer_ledger if balance_due_reduction > 0 or refundMethod === 'credit'
-    if (totalLedgerReduction.gt(0) && sale.customer_id && currentCustDebt !== null) {
-      const newDebt = currentCustDebt.minus(totalLedgerReduction);
+      await client.query('COMMIT');
 
-      await client.query(
-        `INSERT INTO customer_ledger (
-           customer_id, entry_type, amount, balance_after, ref_type, ref_id, created_by
-         ) VALUES ($1, 'return_refund', $2, $3, 'sales_return', $4, $5)`,
-        [
-          sale.customer_id,
-          totalLedgerReduction.negated().toFixed(2), // Negative reduces debt
-          newDebt.toFixed(2),
-          createdReturn.id,
-          userId
-        ]
-      );
-    }
-
-    // 10. Audit logging in same transaction
-    await logAuditWithClient(client, {
-      userId,
-      action: 'SALE_RETURN',
-      entity: 'SALES_RETURN',
-      entityId: createdReturn.id,
-      beforeState: { saleId, status: sale.status },
-      afterState: {
-        returnNo: createdReturn.return_no,
-        refundAmount: actualMethodRefundDec.toFixed(2),
-        balanceDueReduction: balanceDueReduction.toFixed(2),
-        refundMethod: payload.refundMethod,
-        itemsCount: createdReturnItems.length,
-        restockedCount: createdReturnItems.filter((i) => i.is_restocked).length,
-        taxRefunded: processedReturnItems.reduce((s, i) => s.plus(i.taxAmount), new Decimal(0)).toFixed(2),
-        daysSinceSale: diffDays,
-        windowDays: maxWindowDays,
-        ...(isLateReturn
-          ? {
-              lateReturn: true,
-              lateReturnReason,
-              ownerOverrideReason: lateReturnReason,
-              pendingSupplierReturnCount: createdReturnItems.filter((i) => i.disposition === 'pending_supplier_return').length
-            }
-          : {})
-      },
-      ipAddress
-    });
-
-    await client.query('COMMIT');
-
-    return res.status(201).json({
-      message: 'Sales return processed successfully',
-      salesReturn: formatReturnDto(createdReturn, createdReturnItems, userRole)
+      return res.status(201).json({
+        message: 'Sales return processed successfully',
+        salesReturn: formatReturnDto(createdReturn, createdReturnItems, userRole)
+      });
     });
   } catch (error: any) {
-    await client.query('ROLLBACK');
     if (error.code === '23505') {
       try {
         const cached = await fetchCachedReturn();
@@ -2386,16 +2375,16 @@ saleRouter.post('/:id/returns', async (req: AuthenticatedRequest, res: Response)
         }
       } catch (cacheErr) {
         console.error('Return 23505 cache fetch error:', cacheErr);
+        if (isDatabaseUnavailable(cacheErr)) return sendDatabaseUnavailable(res);
       }
     }
     console.error('Process sales return error:', error);
+    if (isDatabaseUnavailable(error)) return sendDatabaseUnavailable(res);
     return res.status(500).json({
       error: 'INTERNAL_ERROR',
       message: 'Failed to process sales return',
       ...(process.env.NODE_ENV === 'development' ? { details: error.message } : {})
     });
-  } finally {
-    client.release();
   }
 });
 
@@ -2426,7 +2415,7 @@ saleRouter.get('/:id/return-eligibility', async (req: AuthenticatedRequest, res:
     });
   } catch (error: any) {
     console.error('Return eligibility error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to check return eligibility' });
+    return sendServerError(res, error, 'Failed to check return eligibility');
   }
 });
 
@@ -2465,6 +2454,6 @@ saleRouter.get('/:id/returns', async (req: AuthenticatedRequest, res: Response) 
     return res.json({ returns: returnsWithItems });
   } catch (error: any) {
     console.error('Get sale returns error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to retrieve returns for sale' });
+    return sendServerError(res, error, 'Failed to retrieve returns for sale');
   }
 });

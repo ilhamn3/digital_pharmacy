@@ -3,7 +3,6 @@ import helmet from 'helmet';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import { env } from './config/env.js';
-import { pool } from './db/pool.js';
 import { cashierDataSanitizer } from './middleware/rbac.js';
 import { authRouter } from './routes/auth.routes.js';
 import { userRouter } from './routes/user.routes.js';
@@ -23,8 +22,11 @@ import { supplierCreditNoteRouter } from './routes/supplier-credit-note.routes.j
 import { dayEndRouter } from './routes/day-end.routes.js';
 import { internalReportRouter } from './routes/internal-report.routes.js';
 import { internalAuditRouter } from './routes/internal-audit.routes.js';
+import { healthRouter } from './routes/health.routes.js';
 import { authenticate } from './middleware/auth.js';
-import { assertAppRoleSecurity, assertNoDevSeedInProduction } from './db/pool.js';
+import { assertNoDevSeedInProduction } from './db/pool.js';
+import { errorHandler } from './utils/http-errors.js';
+import { installProcessGuards } from './utils/process-guards.js';
 
 const app = express();
 const port = env.PORT || 4000;
@@ -63,28 +65,8 @@ app.use(express.json());
 // Global cost price sanitizer for cashier role
 app.use(cashierDataSanitizer);
 
-// Health check endpoint
-app.get('/health', async (_req, res) => {
-  try {
-    const dbRes = await pool.query('SELECT NOW() as current_time, 1 as status');
-    return res.json({
-      status: 'healthy',
-      service: 'pharmacy-pos-api',
-      timestamp: new Date().toISOString(),
-      database: 'connected',
-      timezone: env.TIMEZONE,
-      currency: env.CURRENCY,
-      db_time: dbRes.rows[0].current_time
-    });
-  } catch (error) {
-    return res.status(503).json({
-      status: 'unhealthy',
-      service: 'pharmacy-pos-api',
-      database: 'disconnected',
-      error: (error as Error).message
-    });
-  }
-});
+// Liveness (/health) and readiness (/health/ready); no login, no details
+app.use('/health', healthRouter);
 
 // Mount Routes
 app.use('/api/v1/auth', authRouter);
@@ -125,7 +107,12 @@ if (env.NODE_ENV !== 'production') {
   });
 }
 
+// Must stay last: answers for every error a route did not handle itself
+app.use(errorHandler);
+
 if ((env.NODE_ENV !== 'test' || process.env.PLAYWRIGHT === 'true') && !process.env.VITEST) {
+  installProcessGuards();
+
   const startServer = () => {
     app.listen(port, () => {
       console.log(`🚀 Pharmacy POS API server running on port ${port} [Timezone: ${env.TIMEZONE}]`);

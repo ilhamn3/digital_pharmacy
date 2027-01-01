@@ -1,4 +1,4 @@
-import { Router, Response } from 'express';
+import { Response } from 'express';
 import { z } from 'zod';
 import Decimal from 'decimal.js';
 import crypto from 'crypto';
@@ -11,6 +11,9 @@ import { AuthenticatedRequest } from '../types/auth.js';
 import { getColomboDateFormatted } from '../utils/date.js';
 import { CreditRejected, lockReturnsForCredit, markQueueItemsCredited } from '../services/supplier-return-credit.service.js';
 import { businessDayClosed } from './supplier-return.routes.js';
+import { withTransaction } from '../db/transaction.js';
+import { createRouter } from '../utils/async-router.js';
+import { sendServerError } from '../utils/http-errors.js';
 
 /**
  * Step 8d: one supplier credit note covering several returns: late customer returns that were sent to
@@ -21,7 +24,7 @@ import { businessDayClosed } from './supplier-return.routes.js';
  * single-credit endpoint (POST /supplier-returns/pending/credit) writes: its UNIQUE
  * supplier_return_id is what makes crediting a return twice impossible across both paths.
  */
-export const supplierCreditNoteRouter = Router();
+export const supplierCreditNoteRouter = createRouter();
 
 supplierCreditNoteRouter.use(authenticate, requireRoles('owner', 'pharmacist'));
 
@@ -153,118 +156,116 @@ supplierCreditNoteRouter.post('/', async (req: AuthenticatedRequest, res: Respon
   const todayColombo = getColomboDateFormatted(new Date());
   const hash = computeCreditNoteHash(payload);
 
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-
-    // Double submits of the same form queue here; the second one then finds the first one's note.
-    await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`supplier_credit_note:${userId}:${payload.idempotencyKey}`]);
-    const existing = await client.query(
-      `SELECT id, idempotency_hash FROM supplier_credit_notes WHERE created_by = $1 AND idempotency_key = $2`,
-      [userId, payload.idempotencyKey]
-    );
-    if (existing.rows.length > 0) {
-      if (existing.rows[0].idempotency_hash !== hash) {
-        throw new CreditRejected(409, 'IDEMPOTENCY_CONFLICT', 'Idempotency key has already been used with different parameters.');
-      }
-      const note = await loadNote(client as unknown as Db, existing.rows[0].id);
-      await client.query('ROLLBACK');
-      return res.status(200).json({ message: 'Credit note already recorded (idempotent cached response)', creditNote: note });
-    }
-
-    if (payload.creditNoteDate > todayColombo) {
-      throw new CreditRejected(422, 'CREDIT_NOTE_DATE_IN_FUTURE', 'The credit note date cannot be in the future.');
-    }
-    if (await businessDayClosed(client, todayColombo)) {
-      throw new CreditRejected(400, 'DAY_CLOSED', `Cannot record a credit note: Business date ${todayColombo} has already been closed.`);
-    }
-
-    // Same checks and lock order as the single-credit endpoint; the supplier is locked last.
-    const returns = await lockReturnsForCredit(client, payload.allocations.map((a) => a.supplierReturnId), payload.supplierId);
-
-    const suppRes = await client.query(`SELECT id, name, outstanding_balance FROM suppliers WHERE id = $1 FOR UPDATE`, [payload.supplierId]);
-    const supplier = suppRes.rows[0];
-
-    const noteRes = await client.query(
-      `INSERT INTO supplier_credit_notes (
-         supplier_id, credit_note_number, credit_note_date, total_amount, notes, business_date,
-         idempotency_key, idempotency_hash, created_by
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
-      [
-        supplier.id, payload.creditNoteNumber, payload.creditNoteDate, total.toFixed(2), payload.notes || null, todayColombo,
-        payload.idempotencyKey, hash, userId
-      ]
-    );
-    const noteId = noteRes.rows[0].id as string;
-
-    const auditAllocations = [];
-    let totalCost = new Decimal(0);
-    for (const a of payload.allocations) {
-      const ret = returns.get(a.supplierReturnId.toLowerCase())!;
-      const returnId = ret.id;
-      const cost = ret.valueAtCost;
-      const amount = new Decimal(a.amount).toFixed(2);
-      totalCost = totalCost.plus(cost);
-
-      await client.query(
-        `INSERT INTO supplier_credit_note_allocations (credit_note_id, supplier_return_id, allocated_amount, value_at_cost)
-         VALUES ($1, $2, $3, $4)`,
-        [noteId, returnId, amount, cost.toFixed(2)]
+    return await withTransaction(async (client) => {
+      // Double submits of the same form queue here; the second one then finds the first one's note.
+      await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`supplier_credit_note:${userId}:${payload.idempotencyKey}`]);
+      const existing = await client.query(
+        `SELECT id, idempotency_hash FROM supplier_credit_notes WHERE created_by = $1 AND idempotency_key = $2`,
+        [userId, payload.idempotencyKey]
       );
-      // The row the queue list reads. No ledger entry here: the note posts the single one below.
-      const creditRes = await client.query(
-        `INSERT INTO supplier_return_credits (
-           supplier_return_id, supplier_id, amount, value_at_cost, reference, notes, business_date,
-           idempotency_key, idempotency_hash, created_by, credit_note_id
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
+      if (existing.rows.length > 0) {
+        if (existing.rows[0].idempotency_hash !== hash) {
+          throw new CreditRejected(409, 'IDEMPOTENCY_CONFLICT', 'Idempotency key has already been used with different parameters.');
+        }
+        const note = await loadNote(client as unknown as Db, existing.rows[0].id);
+        await client.query('ROLLBACK');
+        return res.status(200).json({ message: 'Credit note already recorded (idempotent cached response)', creditNote: note });
+      }
+
+      if (payload.creditNoteDate > todayColombo) {
+        throw new CreditRejected(422, 'CREDIT_NOTE_DATE_IN_FUTURE', 'The credit note date cannot be in the future.');
+      }
+      if (await businessDayClosed(client, todayColombo)) {
+        throw new CreditRejected(400, 'DAY_CLOSED', `Cannot record a credit note: Business date ${todayColombo} has already been closed.`);
+      }
+
+      // Same checks and lock order as the single-credit endpoint; the supplier is locked last.
+      const returns = await lockReturnsForCredit(client, payload.allocations.map((a) => a.supplierReturnId), payload.supplierId);
+
+      const suppRes = await client.query(`SELECT id, name, outstanding_balance FROM suppliers WHERE id = $1 FOR UPDATE`, [payload.supplierId]);
+      const supplier = suppRes.rows[0];
+
+      const noteRes = await client.query(
+        `INSERT INTO supplier_credit_notes (
+           supplier_id, credit_note_number, credit_note_date, total_amount, notes, business_date,
+           idempotency_key, idempotency_hash, created_by
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
         [
-          returnId, supplier.id, amount, cost.toFixed(2), payload.creditNoteNumber, payload.notes || null, todayColombo,
-          `scn:${noteId}:${returnId}`, hash, userId, noteId
+          supplier.id, payload.creditNoteNumber, payload.creditNoteDate, total.toFixed(2), payload.notes || null, todayColombo,
+          payload.idempotencyKey, hash, userId
         ]
       );
-      await markQueueItemsCredited(client, ret.pendingIds, creditRes.rows[0].id, userId);
-      auditAllocations.push({
-        supplierReturnId: returnId,
-        returnNo: ret.returnNo,
-        source: ret.source,
-        allocatedAmount: amount,
-        valueAtCost: cost.toFixed(2),
-        difference: new Decimal(amount).minus(cost).toFixed(2),
-        itemsCredited: ret.itemCount
+      const noteId = noteRes.rows[0].id as string;
+
+      const auditAllocations = [];
+      let totalCost = new Decimal(0);
+      for (const a of payload.allocations) {
+        const ret = returns.get(a.supplierReturnId.toLowerCase())!;
+        const returnId = ret.id;
+        const cost = ret.valueAtCost;
+        const amount = new Decimal(a.amount).toFixed(2);
+        totalCost = totalCost.plus(cost);
+
+        await client.query(
+          `INSERT INTO supplier_credit_note_allocations (credit_note_id, supplier_return_id, allocated_amount, value_at_cost)
+           VALUES ($1, $2, $3, $4)`,
+          [noteId, returnId, amount, cost.toFixed(2)]
+        );
+        // The row the queue list reads. No ledger entry here: the note posts the single one below.
+        const creditRes = await client.query(
+          `INSERT INTO supplier_return_credits (
+             supplier_return_id, supplier_id, amount, value_at_cost, reference, notes, business_date,
+             idempotency_key, idempotency_hash, created_by, credit_note_id
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
+          [
+            returnId, supplier.id, amount, cost.toFixed(2), payload.creditNoteNumber, payload.notes || null, todayColombo,
+            `scn:${noteId}:${returnId}`, hash, userId, noteId
+          ]
+        );
+        await markQueueItemsCredited(client, ret.pendingIds, creditRes.rows[0].id, userId);
+        auditAllocations.push({
+          supplierReturnId: returnId,
+          returnNo: ret.returnNo,
+          source: ret.source,
+          allocatedAmount: amount,
+          valueAtCost: cost.toFixed(2),
+          difference: new Decimal(amount).minus(cost).toFixed(2),
+          itemsCredited: ret.itemCount
+        });
+      }
+
+      const before = new Decimal(supplier.outstanding_balance);
+      const after = before.minus(total);
+      await client.query(
+        `INSERT INTO supplier_ledger (supplier_id, entry_type, amount, balance_after, ref_type, ref_id, created_by)
+         VALUES ($1, 'return_debit', $2, $3, 'supplier_credit_note', $4, $5)`,
+        [supplier.id, total.negated().toFixed(2), after.toFixed(2), noteId, userId]
+      );
+
+      await logAuditWithClient(client, {
+        userId,
+        action: 'SUPPLIER_CREDIT_NOTE_CREATED',
+        entity: 'SUPPLIER_CREDIT_NOTE',
+        entityId: noteId,
+        beforeState: { outstandingBalance: before.toFixed(2) },
+        afterState: {
+          supplierId: supplier.id,
+          creditNoteNumber: payload.creditNoteNumber,
+          creditNoteDate: payload.creditNoteDate,
+          totalAmount: total.toFixed(2),
+          valueAtCost: totalCost.toFixed(2),
+          difference: total.minus(totalCost).toFixed(2),
+          allocations: auditAllocations,
+          newOutstandingBalance: after.toFixed(2)
+        },
+        ipAddress: getClientIp(req)
       });
-    }
 
-    const before = new Decimal(supplier.outstanding_balance);
-    const after = before.minus(total);
-    await client.query(
-      `INSERT INTO supplier_ledger (supplier_id, entry_type, amount, balance_after, ref_type, ref_id, created_by)
-       VALUES ($1, 'return_debit', $2, $3, 'supplier_credit_note', $4, $5)`,
-      [supplier.id, total.negated().toFixed(2), after.toFixed(2), noteId, userId]
-    );
-
-    await logAuditWithClient(client, {
-      userId,
-      action: 'SUPPLIER_CREDIT_NOTE_CREATED',
-      entity: 'SUPPLIER_CREDIT_NOTE',
-      entityId: noteId,
-      beforeState: { outstandingBalance: before.toFixed(2) },
-      afterState: {
-        supplierId: supplier.id,
-        creditNoteNumber: payload.creditNoteNumber,
-        creditNoteDate: payload.creditNoteDate,
-        totalAmount: total.toFixed(2),
-        valueAtCost: totalCost.toFixed(2),
-        difference: total.minus(totalCost).toFixed(2),
-        allocations: auditAllocations,
-        newOutstandingBalance: after.toFixed(2)
-      },
-      ipAddress: getClientIp(req)
+      await client.query('COMMIT');
+      return res.status(201).json({ message: 'Supplier credit note recorded', creditNote: await loadNote(client, noteId) });
     });
-
-    await client.query('COMMIT');
-    return res.status(201).json({ message: 'Supplier credit note recorded', creditNote: await loadNote(pool, noteId) });
   } catch (error: any) {
-    await client.query('ROLLBACK').catch(() => undefined);
     if (error instanceof CreditRejected) {
       return res.status(error.status).json({ error: error.code, message: error.message });
     }
@@ -278,9 +279,7 @@ supplierCreditNoteRouter.post('/', async (req: AuthenticatedRequest, res: Respon
       return res.status(409).json({ error: 'ALREADY_CREDITED', message: 'One of these returns has already been credited.' });
     }
     console.error('Create supplier credit note error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to record the supplier credit note' });
-  } finally {
-    client.release();
+    return sendServerError(res, error, 'Failed to record the supplier credit note');
   }
 });
 
@@ -311,7 +310,7 @@ supplierCreditNoteRouter.get('/', async (req: AuthenticatedRequest, res: Respons
     return res.json({ total: count.rows[0].n, limit, offset, creditNotes: await toNoteDtos(pool, rows.rows) });
   } catch (error) {
     console.error('List supplier credit notes error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to retrieve supplier credit notes' });
+    return sendServerError(res, error, 'Failed to retrieve supplier credit notes');
   }
 });
 
@@ -327,6 +326,6 @@ supplierCreditNoteRouter.get('/:id', async (req: AuthenticatedRequest, res: Resp
     return res.json({ creditNote: note });
   } catch (error) {
     console.error('Get supplier credit note error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to retrieve the supplier credit note' });
+    return sendServerError(res, error, 'Failed to retrieve the supplier credit note');
   }
 });

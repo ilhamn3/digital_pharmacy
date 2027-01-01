@@ -1,9 +1,11 @@
-import { Router, Request, Response } from 'express';
+import { Request, Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
 import { requireAgentToken, requireInternalNetwork } from '../middleware/internal-auth.js';
 import { getClientIp } from '../middleware/auth.js';
 import { logAudit } from '../services/audit.service.js';
+import { createRouter } from '../utils/async-router.js';
+import { sendServerError } from '../utils/http-errors.js';
 
 /**
  * POST /api/internal/audit  (Phase 3 Chapter 6)
@@ -12,7 +14,7 @@ import { logAudit } from '../services/audit.service.js';
  * report lifecycle audit events here using `Authorization: Bearer <AGENT_SERVICE_TOKEN>` over the
  * internal network. Only the three report lifecycle actions are accepted.
  */
-const router = Router();
+const router = createRouter();
 
 const internalAuditLimiter = rateLimit({
   windowMs: 60 * 1000,
@@ -61,7 +63,7 @@ router.post('/', async (req: Request, res: Response) => {
     return res.status(201).json({ recorded: true, action, entity, entityId });
   } catch (error) {
     console.error('Internal audit log failed:', error instanceof Error ? error.message : error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to record audit event' });
+    return sendServerError(res, error, 'Failed to record audit event');
   }
 });
 

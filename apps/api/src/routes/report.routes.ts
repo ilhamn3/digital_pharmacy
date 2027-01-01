@@ -1,4 +1,4 @@
-import { Router, Response } from 'express';
+import { Response } from 'express';
 import { authenticate, getClientIp } from '../middleware/auth.js';
 import { requireRoles } from '../middleware/rbac.js';
 import { AuthenticatedRequest } from '../types/auth.js';
@@ -21,6 +21,8 @@ import {
   parseReportPeriod,
   ReportParamsError
 } from '../services/reports/index.js';
+import { createRouter } from '../utils/async-router.js';
+import { sendServerError } from '../utils/http-errors.js';
 
 /**
  * GET /api/v1/reports/*  (Phase 2)
@@ -36,7 +38,7 @@ import {
  * writes a REPORT_EXPORTED audit entry with the report name, parameters and user before the file
  * is sent; if the audit write fails, the export fails.
  */
-const router = Router();
+const router = createRouter();
 
 router.use(authenticate, requireRoles('owner', 'pharmacist'));
 
@@ -273,7 +275,7 @@ function sendError(res: Response, name: string, error: unknown) {
   }
   // Log only the report name and error; never query values or row data.
   console.error(`Report ${name} failed:`, error instanceof Error ? error.message : error);
-  return res.status(500).json({ error: 'INTERNAL_ERROR', message: `Failed to build the ${name} report` });
+  return sendServerError(res, error, `Failed to build the ${name} report`);
 }
 
 router.get('/', (_req: AuthenticatedRequest, res: Response) => {
