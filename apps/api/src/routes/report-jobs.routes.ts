@@ -42,8 +42,9 @@ function makeTriggerLimiter(bucket: string) {
   });
 }
 
-const sendNowLimiter = makeTriggerLimiter('report_send_now');
-const sendTestLimiter = makeTriggerLimiter('report_send_test');
+// Exported so tests can start each test with a clean count (`limiter.resetKey`).
+export const sendNowLimiter = makeTriggerLimiter('report_send_now');
+export const sendTestLimiter = makeTriggerLimiter('report_send_test');
 
 const MONTH_REGEX = /^\d{4}-(0[1-9]|1[0-2])$/;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

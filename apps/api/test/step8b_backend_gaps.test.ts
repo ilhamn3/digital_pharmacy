@@ -3,6 +3,7 @@ import { Server } from 'http';
 import { randomUUID } from 'crypto';
 import { app } from '../src/index.js';
 import { pool } from '../src/db/pool.js';
+import { expiryInYears } from './fixtures/dates.js';
 
 describe('Step 8b: Backend Gaps & Opening Stock Import Integration Tests', () => {
   let server: Server;
@@ -78,7 +79,7 @@ describe('Step 8b: Backend Gaps & Opening Stock Import Integration Tests', () =>
           supplierId,
           invoiceNo,
           purchaseDate: '2026-12-01',
-          items: [{ productId: prod.id, batchNo: 'B1', expiryDate: '2028-12-31', packsReceived: 2, packCost: 100, mrp: 15 }]
+          items: [{ productId: prod.id, batchNo: 'B1', expiryDate: expiryInYears(2), packsReceived: 2, packCost: 100, mrp: 15 }]
         })
       });
       expect(missingRes.status).toBe(400);
@@ -89,7 +90,7 @@ describe('Step 8b: Backend Gaps & Opening Stock Import Integration Tests', () =>
         supplierId,
         invoiceNo,
         purchaseDate: '2026-12-01',
-        items: [{ productId: prod.id, batchNo: 'B1', expiryDate: '2028-12-31', packsReceived: 2, packCost: 100, mrp: 15 }]
+        items: [{ productId: prod.id, batchNo: 'B1', expiryDate: expiryInYears(2), packsReceived: 2, packCost: 100, mrp: 15 }]
       };
 
       // Concurrent submissions with identical key -> no 500, both return same purchase ID
@@ -127,7 +128,7 @@ describe('Step 8b: Backend Gaps & Opening Stock Import Integration Tests', () =>
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerToken}` },
         body: JSON.stringify({
           ...payload,
-          items: [{ productId: prod.id, batchNo: 'B1', expiryDate: '2028-12-31', packsReceived: 5, packCost: 100, mrp: 15 }]
+          items: [{ productId: prod.id, batchNo: 'B1', expiryDate: expiryInYears(2), packsReceived: 5, packCost: 100, mrp: 15 }]
         })
       });
       expect(conflictRes.status).toBe(409);
@@ -226,9 +227,9 @@ describe('Step 8b: Backend Gaps & Opening Stock Import Integration Tests', () =>
       const badCsv = [
         'barcode,batch_no,expiry_date,quantity,cost_price,mrp',
         `${prod.barcode},OK-WARN,2020-01-01,10,50.00,40.00`, // valid row with expired + mrp<cost warnings
-        '=CMD|calc,BAD-PROD,2028-12-31,5,10.00,15.00', // unknown product + formula injection attempt
+        `=CMD|calc,BAD-PROD,${expiryInYears(2)},5,10.00,15.00`, // unknown product + formula injection attempt
         `${prod.barcode},BAD-DATE,2026-02-30,5,10.00,15.00`, // invalid calendar date
-        `${prod.barcode},BAD-FRAC,2028-12-31,2.5,10.00,15.00` // fractional qty on integer product
+        `${prod.barcode},BAD-FRAC,${expiryInYears(2)},2.5,10.00,15.00` // fractional qty on integer product
       ].join('\n');
 
       const dryRes = await fetch(`${baseUrl}/api/v1/stock/opening-import?dry_run=true`, {
@@ -254,7 +255,7 @@ describe('Step 8b: Backend Gaps & Opening Stock Import Integration Tests', () =>
       const prod = await createProduct(false);
       const csv = [
         'barcode,batch_no,expiry_date,quantity,pack_cost,pack_size,mrp',
-        `${prod.barcode},OPEN-B1-${Date.now()},2028-12-31,25,200.00,10,25.00`
+        `${prod.barcode},OPEN-B1-${Date.now()},${expiryInYears(2)},25,200.00,10,25.00`
       ].join('\n');
 
       // 1. Real import

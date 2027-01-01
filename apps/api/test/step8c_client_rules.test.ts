@@ -20,6 +20,7 @@ import { addDays, statusFor } from '../src/services/reports/supplier-invoices.js
 import { getCategoryBreakdown, getCreditOutstanding, getSalesSummary, getStockValuation } from '../src/services/reports/index.js';
 import { getProductPerformance, getTopProducts } from '../src/services/reports/products.js';
 import { daysSinceBill, isInsideReturnWindow, receiptQuantityLabel } from '../src/routes/sale.routes.js';
+import { expiryInYears } from './fixtures/dates.js';
 
 /**
  * Step 8c: client business rules.
@@ -137,7 +138,7 @@ describe('Step 8c: client business rules', () => {
       `INSERT INTO batches (product_id, supplier_id, batch_no, expiry_date, cost_price, mrp, initial_quantity, current_quantity, is_active,
                             pack_size, pack_price)
        VALUES ($1, $2, $3, $4, $5, $6, $7, 0.00, true, $8, $9) RETURNING id`,
-      [productId, o.supplierId ?? null, `B${uniq()}`, o.expiry ?? '2029-12-31', o.cost ?? '5.0000', o.mrp ?? '20.00', qty,
+      [productId, o.supplierId ?? null, `B${uniq()}`, o.expiry ?? expiryInYears(3), o.cost ?? '5.0000', o.mrp ?? '20.00', qty,
        o.packSize ?? null, o.packPrice ?? null]
     );
     const id = r.rows[0].id as string;
@@ -401,7 +402,7 @@ describe('Step 8c: client business rules', () => {
     it('lists pending supplier returns for owner/pharmacist; cashier gets 403', async () => {
       const supplierId = await createSupplier();
       const p = await createProduct();
-      const b = await createBatch(p, { qty: 10, supplierId, cost: '4.2500', expiry: '2029-06-30' });
+      const b = await createBatch(p, { qty: 10, supplierId, cost: '4.2500', expiry: expiryInYears(3) });
       const { saleId, saleItemId } = await backdatedSale(p, b, 12, 3, '10.00', '4.2500');
       const late = await returnItems(saleId, 'owner', [{ saleItemId, quantity: 3 }], { lateReturnReason: 'Owner accepted' });
       expect(late.status).toBe(201);
@@ -415,7 +416,7 @@ describe('Step 8c: client business rules', () => {
       expect(item).toMatchObject({
         productId: p,
         supplierId,
-        expiryDate: '2029-06-30',
+        expiryDate: expiryInYears(3),
         quantity: '3.00',
         unitCost: '4.2500',
         valueAtCost: '12.75',
@@ -782,8 +783,8 @@ describe('Step 8c: client business rules', () => {
 
     it('FEFO in base units across batches, stock check in base units', async () => {
       const p = await createProduct({ packSize: 10 });
-      const early = await createBatch(p, { qty: 5, mrp: '3.00', expiry: '2028-01-31' });
-      const late = await createBatch(p, { qty: 20, mrp: '3.00', expiry: '2029-01-31' });
+      const early = await createBatch(p, { qty: 5, mrp: '3.00', expiry: expiryInYears(2) });
+      const late = await createBatch(p, { qty: 20, mrp: '3.00', expiry: expiryInYears(3) });
       const tooMuch = await api('POST', '/api/v1/sales/quote', 'cashier', { items: [{ productId: p, quantity: 3, sellMode: 'pack' }] });
       expect(tooMuch.status).toBe(400);
       expect(tooMuch.body).toMatchObject({ error: 'INSUFFICIENT_STOCK', requestedQuantity: 30, availableQuantity: 25 });
@@ -892,8 +893,8 @@ describe('Step 8c: client business rules', () => {
 
       it('a pack split over two batches (FEFO) still totals exactly 25.00; rows add up', async () => {
         const p = await createProduct({ packSize: 12, category: 'Step8c Pack Exact' });
-        const early = await createBatch(p, { qty: 5, mrp: '2.08', packSize: 12, packPrice: '25.00', cost: '2.0833', expiry: '2028-01-31' });
-        const late = await createBatch(p, { qty: 20, mrp: '2.08', packSize: 12, packPrice: '25.00', cost: '2.0833', expiry: '2029-01-31' });
+        const early = await createBatch(p, { qty: 5, mrp: '2.08', packSize: 12, packPrice: '25.00', cost: '2.0833', expiry: expiryInYears(2) });
+        const late = await createBatch(p, { qty: 20, mrp: '2.08', packSize: 12, packPrice: '25.00', cost: '2.0833', expiry: expiryInYears(3) });
         const { sale } = await sell('owner', [{ productId: p, quantity: 1, sellMode: 'pack' }]);
         expect(sale.totalAmount).toBe(25);
         const rows = await pool.query(
@@ -987,7 +988,7 @@ describe('Step 8c: client business rules', () => {
           supplierId,
           invoiceNo: `INV-${uniq()}`,
           purchaseDate: today(),
-          items: [{ productId: p, batchNo: `PK${uniq()}`, expiryDate: '2029-12-31', packsReceived: 2, packCost: 20, packSize: 12, packMrp: 25 }]
+          items: [{ productId: p, batchNo: `PK${uniq()}`, expiryDate: expiryInYears(3), packsReceived: 2, packCost: 20, packSize: 12, packMrp: 25 }]
         });
         expect(r.status, JSON.stringify(r.body)).toBe(201);
         expect(r.body.items[0]).toMatchObject({ quantity: 24, unitCostPrice: 1.6667, lineTotal: 40, packPrice: '25.00' });
@@ -1004,7 +1005,7 @@ describe('Step 8c: client business rules', () => {
           supplierId,
           invoiceNo: `INV-${uniq()}`,
           purchaseDate: today(),
-          items: [{ productId: p, batchNo: `PK${uniq()}`, expiryDate: '2029-12-31', packsReceived: 1, packCost: 30, packSize: 12, packMrp: 25 }]
+          items: [{ productId: p, batchNo: `PK${uniq()}`, expiryDate: expiryInYears(3), packsReceived: 1, packCost: 30, packSize: 12, packMrp: 25 }]
         });
         expect(below.status).toBe(201);
         expect(below.body.warnings.join(' ')).toContain('pack MRP (Rs. 25.00) is below pack cost (Rs. 30.00)');
@@ -1013,7 +1014,7 @@ describe('Step 8c: client business rules', () => {
           supplierId,
           invoiceNo: `INV-${uniq()}`,
           purchaseDate: today(),
-          items: [{ productId: p, batchNo: `PK${uniq()}`, expiryDate: '2029-12-31', packsReceived: 1, packCost: 30, packSize: 12 }]
+          items: [{ productId: p, batchNo: `PK${uniq()}`, expiryDate: expiryInYears(3), packsReceived: 1, packCost: 30, packSize: 12 }]
         });
         expect(none.status).toBe(400);
       });
@@ -1161,7 +1162,7 @@ describe('Step 8c: client business rules', () => {
       const name = `S8C CSV ${uniq()}`;
       const csv = [
         'product_name,category,unit,pack_size,is_taxable,batch_no,expiry_date,quantity,cost_price,mrp,reorder_level',
-        `${name},Step8c,tablet,10,false,CSV-${uniq()},2029-12-31,20,1.00,2.00,5`
+        `${name},Step8c,tablet,10,false,CSV-${uniq()},${expiryInYears(3)},20,1.00,2.00,5`
       ].join('\r\n');
       const imp = await api('POST', '/api/v1/products/import-csv', 'owner', { csvContent: csv });
       expect([200, 201], JSON.stringify(imp.body)).toContain(imp.status);
@@ -1193,7 +1194,7 @@ describe('Step 8c: client business rules', () => {
         supplierId,
         invoiceNo: `INV-${uniq()}`,
         purchaseDate,
-        items: [{ productId: p, batchNo: `G${uniq()}`, expiryDate: '2029-12-31', packsReceived: 1, packCost: amount, packSize: 1, mrp: amount * 2 }],
+        items: [{ productId: p, batchNo: `G${uniq()}`, expiryDate: expiryInYears(3), packsReceived: 1, packCost: amount, packSize: 1, mrp: amount * 2 }],
         ...extra
       });
     }
@@ -1204,7 +1205,7 @@ describe('Step 8c: client business rules', () => {
       const p12 = await createProduct({ packSize: 12 });
       const p1 = await createProduct({ packSize: 1 });
       const item = (productId: string, packsReceived: number, packCost: number, packSize: number, mrp: number) => ({
-        productId, batchNo: `D${uniq()}`, expiryDate: '2029-12-31', packsReceived, packCost, packSize, mrp
+        productId, batchNo: `D${uniq()}`, expiryDate: expiryInYears(3), packsReceived, packCost, packSize, mrp
       });
       const r = await api('POST', '/api/v1/purchases', 'owner', {
         idempotencyKey: randomUUID(),

@@ -34,7 +34,7 @@ describe('Report routes /api/v1/reports', () => {
   let baseUrl: string;
   let tokens: Record<'owner' | 'pharmacist' | 'cashier', string>;
   let ownerId: string;
-  const startedAt = new Date();
+  let startedAt: string;
 
   const get = (path: string, role: keyof typeof tokens | null = 'owner') =>
     fetch(`${baseUrl}/api/v1/reports${path}`, { headers: role ? { Authorization: `Bearer ${tokens[role]}` } : {} });
@@ -57,6 +57,8 @@ describe('Report routes /api/v1/reports', () => {
     };
     tokens = { owner: await login('admin'), pharmacist: await login('pharmacist'), cashier: await login('cashier') };
     ownerId = (await pool.query(`SELECT id FROM users WHERE username = 'admin'`)).rows[0].id;
+    // The database's clock, which also stamps the audit rows compared with it.
+    startedAt = (await pool.query(`SELECT clock_timestamp()::text AS now`)).rows[0].now;
 
     // Committed stock with Unicode and formula-like text, expiring soon so it also shows in inventory risk.
     const suffix = Date.now();

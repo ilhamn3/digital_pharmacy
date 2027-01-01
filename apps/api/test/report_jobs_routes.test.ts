@@ -4,6 +4,8 @@ import { randomUUID } from 'crypto';
 import pg from 'pg';
 import { app } from '../src/index.js';
 import { pool } from '../src/db/pool.js';
+import { sendNowLimiter, sendTestLimiter } from '../src/routes/report-jobs.routes.js';
+import { withReportRecipients } from './fixtures/report-recipients.js';
 
 const TEST_SERVICE_TOKEN = 'test_agent_service_token_for_report_jobs_ch8_12345';
 
@@ -33,7 +35,7 @@ describe('Phase 3 Ch.8: /api/v1/report-jobs owner-only proxy routes', () => {
   let nextAgentOverride: { status: number; body: unknown } | null = null;
   let savedAgentUrl: string | undefined;
   let savedServiceToken: string | undefined;
-  let originalRecipientsSetting: unknown = [];
+  let ownerId = '';
   let originalAdminEmail: string | null = null;
 
   async function apiReq(
@@ -159,10 +161,9 @@ describe('Phase 3 Ch.8: /api/v1/report-jobs owner-only proxy routes', () => {
     tokens.pharmacist = await login('pharmacist');
     tokens.cashier = await login('cashier');
 
-    // Save original settings & admin email so this suite leaves shared test DB clean for other suites
-    const origSetting = await pool.query(`SELECT value FROM settings WHERE key = 'report_recipients'`);
-    originalRecipientsSetting = origSetting.rows[0]?.value ?? [];
-    const origEmail = await pool.query(`SELECT email FROM users WHERE username = 'admin'`);
+    // Save the admin email so this suite leaves the shared test DB clean for other suites
+    const origEmail = await pool.query(`SELECT id, email FROM users WHERE username = 'admin'`);
+    ownerId = origEmail.rows[0].id;
     originalAdminEmail = origEmail.rows[0]?.email ?? null;
 
     // Ensure admin has an email configured for /send-test
@@ -170,18 +171,17 @@ describe('Phase 3 Ch.8: /api/v1/report-jobs owner-only proxy routes', () => {
   });
 
   afterAll(async () => {
-    // Restore original report_recipients setting so phase3_agent_role.test.ts still sees []
-    await pool.query(
-      `UPDATE settings SET value = $1::jsonb, updated_at = NOW() WHERE key = 'report_recipients'`,
-      [JSON.stringify(originalRecipientsSetting)]
-    );
     await pool.query(`UPDATE users SET email = $1 WHERE username = 'admin'`, [originalAdminEmail]);
     if (agentDb) await agentDb.end();
     if (apiServer) await new Promise<void>((resolve) => apiServer.close(() => resolve()));
     if (agentServer) await new Promise<void>((resolve) => agentServer.close(() => resolve()));
   });
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    // The limiters count per user for 10 minutes, so requests made by one test would use up the
+    // allowance of the next. Every test starts from zero; the limit itself is untouched.
+    await sendNowLimiter.resetKey(`report_send_now_${ownerId}`);
+    await sendTestLimiter.resetKey(`report_send_test_${ownerId}`);
     savedAgentUrl = process.env.AGENT_INTERNAL_URL;
     savedServiceToken = process.env.AGENT_SERVICE_TOKEN;
     process.env.AGENT_INTERNAL_URL = agentBaseUrl;
@@ -218,34 +218,36 @@ describe('Phase 3 Ch.8: /api/v1/report-jobs owner-only proxy routes', () => {
   });
 
   it('lets owner read and update report_recipients with Zod validation and REPORT_RECIPIENTS_CHANGED audit', async () => {
-    const getRes = await apiReq('GET', '/api/v1/report-jobs/report-recipients', 'owner');
-    expect(getRes.status).toBe(200);
-    expect(Array.isArray(getRes.body.recipients)).toBe(true);
+    await withReportRecipients(async () => {
+      const getRes = await apiReq('GET', '/api/v1/report-jobs/report-recipients', 'owner');
+      expect(getRes.status).toBe(200);
+      expect(Array.isArray(getRes.body.recipients)).toBe(true);
 
-    // Invalid email rejected with 400
-    const badRes = await apiReq('PUT', '/api/v1/report-jobs/report-recipients', 'owner', {
-      body: { recipients: ['not-an-email'] }
+      // Invalid email rejected with 400
+      const badRes = await apiReq('PUT', '/api/v1/report-jobs/report-recipients', 'owner', {
+        body: { recipients: ['not-an-email'] }
+      });
+      expect(badRes.status).toBe(400);
+
+      // Valid emails normalized, deduplicated, and audited
+      const putRes = await apiReq('PUT', '/api/v1/report-jobs/report-recipients', 'owner', {
+        body: { recipients: ['Owner@Pharmacy.LK', 'partner@pharmacy.lk', 'owner@pharmacy.lk'] }
+      });
+      expect(putRes.status).toBe(200);
+      expect(putRes.body.recipients).toEqual(['owner@pharmacy.lk', 'partner@pharmacy.lk']);
+
+      const auditRes = await pool.query(
+        `SELECT action, entity, entity_id, after_state
+         FROM audit_logs
+         WHERE action = 'REPORT_RECIPIENTS_CHANGED'
+         ORDER BY created_at DESC
+         LIMIT 1`
+      );
+      expect(auditRes.rows).toHaveLength(1);
+      expect(auditRes.rows[0].entity).toBe('settings');
+      expect(auditRes.rows[0].entity_id).toBe('report_recipients');
+      expect(auditRes.rows[0].after_state.recipients).toEqual(['owner@pharmacy.lk', 'partner@pharmacy.lk']);
     });
-    expect(badRes.status).toBe(400);
-
-    // Valid emails normalized, deduplicated, and audited
-    const putRes = await apiReq('PUT', '/api/v1/report-jobs/report-recipients', 'owner', {
-      body: { recipients: ['Owner@Pharmacy.LK', 'partner@pharmacy.lk', 'owner@pharmacy.lk'] }
-    });
-    expect(putRes.status).toBe(200);
-    expect(putRes.body.recipients).toEqual(['owner@pharmacy.lk', 'partner@pharmacy.lk']);
-
-    const auditRes = await pool.query(
-      `SELECT action, entity, entity_id, after_state
-       FROM audit_logs
-       WHERE action = 'REPORT_RECIPIENTS_CHANGED'
-       ORDER BY created_at DESC
-       LIMIT 1`
-    );
-    expect(auditRes.rows).toHaveLength(1);
-    expect(auditRes.rows[0].entity).toBe('settings');
-    expect(auditRes.rows[0].entity_id).toBe('report_recipients');
-    expect(auditRes.rows[0].after_state.recipients).toEqual(['owner@pharmacy.lk', 'partner@pharmacy.lk']);
   });
 
   it('lets owner view paginated report_logs (including latestFailed) and stream PDFs from the agent', async () => {
@@ -352,5 +354,28 @@ describe('Phase 3 Ch.8: /api/v1/report-jobs owner-only proxy routes', () => {
     });
     expect(r4.status).toBe(429);
     expect(r4.body.error).toBe('RATE_LIMIT_EXCEEDED');
+  });
+
+  it('outside the test environment the limit is always 3 per 10 minutes, for send-now and send-test separately', async () => {
+    const savedNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      for (const path of ['send-now', 'send-test']) {
+        const statuses: number[] = [];
+        for (let i = 0; i < 4; i++) {
+          const r = await apiReq('POST', `/api/v1/report-jobs/${path}`, 'owner', { body: { month: '2026-11' } });
+          statuses.push(r.status);
+        }
+        expect(statuses, path).toEqual([200, 200, 200, 429]);
+      }
+      const res = await fetch(`${apiBaseUrl}/api/v1/report-jobs/send-now`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokens.owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ month: '2026-11' })
+      });
+      expect(res.headers.get('ratelimit-policy')).toBe('3;w=600');
+    } finally {
+      process.env.NODE_ENV = savedNodeEnv;
+    }
   });
 });

@@ -5,6 +5,7 @@ import path from 'path';
 import { app } from '../src/index.js';
 import { pool } from '../src/db/pool.js';
 import { generateCsv, sanitizeCsvFormula, parseCsv } from '../src/utils/csv.js';
+import { expiryInYears } from './fixtures/dates.js';
 
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
 
@@ -376,8 +377,8 @@ describe('Step 3: Products, Suppliers, Customers CRUD & CSV Import Tests', () =>
     it('supports UTF-8 with BOM and Sinhala/Tamil script in CSV parsing', () => {
       const csvWithBom =
         '\uFEFFproduct_name,generic_name,batch_no,expiry_date,quantity,cost_price,mrp\r\n' +
-        'පැරසිටමෝල් 500mg,Paracetamol,BATCH-SIN-01,2027-12-31,100,2.50,4.00\r\n' +
-        'பாராசிட்டமால் 500mg,Paracetamol,BATCH-TAM-01,2027-12-31,200,2.50,4.00\r\n';
+        `පැරසිටමෝල් 500mg,Paracetamol,BATCH-SIN-01,${expiryInYears(1)},100,2.50,4.00\r\n` +
+        `பாராசிட்டமால் 500mg,Paracetamol,BATCH-TAM-01,${expiryInYears(1)},200,2.50,4.00\r\n`;
 
       const parsed = parseCsv(csvWithBom);
       expect(parsed.errors.length).toBe(0);
@@ -389,9 +390,9 @@ describe('Step 3: Products, Suppliers, Customers CRUD & CSV Import Tests', () =>
     it('dry-run mode validates errors at row level without committing data', async () => {
       const invalidCsv =
         'product_name,batch_no,expiry_date,quantity,cost_price,mrp\r\n' +
-        ',B-ERR-01,2027-12-31,10,2.00,3.00\r\n' + // Missing product name
+        `,B-ERR-01,${expiryInYears(1)},10,2.00,3.00\r\n` + // Missing product name
         'Valid Drug,B-ERR-02,INVALID_DATE,10,2.00,3.00\r\n' + // Bad date
-        'Valid Drug 2,B-ERR-03,2027-12-31,-5,2.00,3.00\r\n'; // Negative qty
+        `Valid Drug 2,B-ERR-03,${expiryInYears(1)},-5,2.00,3.00\r\n`; // Negative qty
 
       const res = await fetch(`${baseUrl}/api/v1/products/import-csv?dryRun=true`, {
         method: 'POST',
@@ -420,8 +421,8 @@ describe('Step 3: Products, Suppliers, Customers CRUD & CSV Import Tests', () =>
     it('detects duplicate barcodes in the CSV payload', async () => {
       const dupBarcodeCsv =
         'product_name,barcode,batch_no,expiry_date,quantity,cost_price,mrp\r\n' +
-        'Drug Alpha,DUP_CODE_999,B-01,2027-12-31,10,2.00,3.00\r\n' +
-        'Drug Beta,DUP_CODE_999,B-02,2027-12-31,10,2.00,3.00\r\n';
+        `Drug Alpha,DUP_CODE_999,B-01,${expiryInYears(1)},10,2.00,3.00\r\n` +
+        `Drug Beta,DUP_CODE_999,B-02,${expiryInYears(1)},10,2.00,3.00\r\n`;
 
       const res = await fetch(`${baseUrl}/api/v1/products/import-csv?dryRun=true`, {
         method: 'POST',
@@ -445,8 +446,8 @@ describe('Step 3: Products, Suppliers, Customers CRUD & CSV Import Tests', () =>
       // Box of 1000 / pack_size 30 test: pack_cost 1000, pack_size 30 -> unit cost 33.3333
       const validCsv =
         'product_name,generic_name,barcode,category,unit,pack_size,batch_no,expiry_date,quantity,pack_cost,mrp\r\n' +
-        `Cefuroxime 500mg,Cefuroxime Axetil,${uniqueBarcode},Antibiotics,tablet,30,${uniqueBatch1},2027-11-30,60,1000,50.00\r\n` +
-        `Cetirizine 10mg,Cetirizine HCl,,Antihistamines,tablet,10,${uniqueBatch2},2028-06-30,100,50,8.00\r\n`;
+        `Cefuroxime 500mg,Cefuroxime Axetil,${uniqueBarcode},Antibiotics,tablet,30,${uniqueBatch1},${expiryInYears(1)},60,1000,50.00\r\n` +
+        `Cetirizine 10mg,Cetirizine HCl,,Antihistamines,tablet,10,${uniqueBatch2},${expiryInYears(2)},100,50,8.00\r\n`;
 
       const res = await fetch(`${baseUrl}/api/v1/products/import-csv`, {
         method: 'POST',

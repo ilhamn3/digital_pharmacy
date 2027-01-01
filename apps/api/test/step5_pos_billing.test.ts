@@ -7,6 +7,7 @@ import Decimal from 'decimal.js';
 import { getColomboDateStr, getColomboDateFormatted } from '../src/utils/date.js';
 import { sanitizeForAudit, validateIpAddress, logAudit } from '../src/services/audit.service.js';
 import { reconcileBatchStock } from '../src/services/fefo.service.js';
+import { expiryInYears } from './fixtures/dates.js';
 
 describe('Step 5: Core POS Billing Backend Integration Tests', () => {
   let server: Server;
@@ -190,7 +191,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
       await createGrn([{
         productId: scarceProdId,
         batchNo: `SCARCE-BAT-${Date.now()}`,
-        expiryDate: '2028-01-01',
+        expiryDate: expiryInYears(2),
         packsReceived: 5,
         packCost: 100.00,
         packSize: 1,
@@ -256,7 +257,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
         {
           productId: prodA,
           batchNo: `DLA-B-${Date.now()}`,
-          expiryDate: '2028-01-01',
+          expiryDate: expiryInYears(2),
           packsReceived: 20,
           packCost: 10.00,
           packSize: 1,
@@ -265,7 +266,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
         {
           productId: prodB,
           batchNo: `DLB-B-${Date.now()}`,
-          expiryDate: '2028-01-01',
+          expiryDate: expiryInYears(2),
           packsReceived: 20,
           packCost: 10.00,
           packSize: 1,
@@ -320,7 +321,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
       await createGrn([{
         productId: prod,
         batchNo: `IDEM-B-${Date.now()}`,
-        expiryDate: '2028-01-01',
+        expiryDate: expiryInYears(2),
         packsReceived: 10,
         packCost: 10.00,
         packSize: 1,
@@ -389,7 +390,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
       await createGrn([{
         productId: prod,
         batchNo: `IDCONF-B-${Date.now()}`,
-        expiryDate: '2028-01-01',
+        expiryDate: expiryInYears(2),
         packsReceived: 20,
         packCost: 10.00,
         packSize: 1,
@@ -437,7 +438,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
       await createGrn([{
         productId: prod,
         batchNo: `PUID-B-${Date.now()}`,
-        expiryDate: '2028-01-01',
+        expiryDate: expiryInYears(2),
         packsReceived: 20,
         packCost: 10.00,
         packSize: 1,
@@ -487,7 +488,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
       await createGrn([{
         productId: bulkProd,
         batchNo: `BULK-B-${Date.now()}`,
-        expiryDate: '2028-01-01',
+        expiryDate: expiryInYears(2),
         packsReceived: 100,
         packCost: 5.00,
         packSize: 1,
@@ -548,7 +549,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
       await createGrn([{
         productId: prod,
         batchNo: `TP-BAT-${Date.now()}`,
-        expiryDate: '2028-01-01',
+        expiryDate: expiryInYears(2),
         packsReceived: 10,
         packCost: 50.00,
         packSize: 1,
@@ -651,7 +652,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
       await createGrn([{
         productId: prod,
         batchNo: validBatNo,
-        expiryDate: '2028-12-31',
+        expiryDate: expiryInYears(2),
         packsReceived: 10,
         packCost: 10.00,
         packSize: 1,
@@ -754,7 +755,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
         {
           productId: integerProductId,
           batchNo: `INT-B-${Date.now()}`,
-          expiryDate: '2028-01-01',
+          expiryDate: expiryInYears(2),
           packsReceived: 10,
           packCost: 10.00,
           packSize: 1,
@@ -763,7 +764,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
         {
           productId: fractionalProductId,
           batchNo: `FRAC-B-${Date.now()}`,
-          expiryDate: '2028-01-01',
+          expiryDate: expiryInYears(2),
           packsReceived: 100,
           packCost: 1.00,
           packSize: 1,
@@ -811,7 +812,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
       await createGrn([{
         productId: prod,
         batchNo: `CACC-B-${Date.now()}`,
-        expiryDate: '2028-01-01',
+        expiryDate: expiryInYears(2),
         packsReceived: 5,
         packCost: 400.00,
         packSize: 1,
@@ -863,7 +864,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
       await createGrn([{
         productId: prod,
         batchNo: `COT-B-${Date.now()}`,
-        expiryDate: '2028-01-01',
+        expiryDate: expiryInYears(2),
         packsReceived: 10,
         packCost: 10.00,
         packSize: 1,
@@ -896,7 +897,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
       await createGrn([{
         productId: prod,
         batchNo: `RB-B-${Date.now()}`,
-        expiryDate: '2028-01-01',
+        expiryDate: expiryInYears(2),
         packsReceived: 10,
         packCost: 10.00,
         packSize: 1,
@@ -944,7 +945,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
       await createGrn([{
         productId: prod,
         batchNo: `DISC-B-${Date.now()}`,
-        expiryDate: '2028-01-01',
+        expiryDate: expiryInYears(2),
         packsReceived: 20,
         packCost: 50.00,
         packSize: 1,
@@ -1008,7 +1009,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
       await createGrn([{
         productId: prod,
         batchNo: `CDISC-B-${Date.now()}`,
-        expiryDate: '2028-01-01',
+        expiryDate: expiryInYears(2),
         packsReceived: 20,
         packCost: 50.00,
         packSize: 1,
@@ -1036,7 +1037,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
       await createGrn([{
         productId: rxProductId,
         batchNo: `RX-B-${Date.now()}`,
-        expiryDate: '2028-01-01',
+        expiryDate: expiryInYears(2),
         packsReceived: 10,
         packCost: 20.00,
         packSize: 1,
@@ -1148,7 +1149,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
       await createGrn([{
         productId: prod,
         batchNo: `MASK-B-${Date.now()}`,
-        expiryDate: '2028-01-01',
+        expiryDate: expiryInYears(2),
         packsReceived: 10,
         packCost: 45.00,
         packSize: 1,
@@ -1256,7 +1257,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
       await createGrn([{
         productId: prod,
         batchNo: `CRED-B-${Date.now()}`,
-        expiryDate: '2028-01-01',
+        expiryDate: expiryInYears(2),
         packsReceived: 10,
         packCost: 500.00,
         packSize: 1,
@@ -1317,7 +1318,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
       await createGrn([{
         productId: prod,
         batchNo: `RACE-B-${Date.now()}`,
-        expiryDate: '2028-01-01',
+        expiryDate: expiryInYears(2),
         packsReceived: 10,
         packCost: 300.00,
         packSize: 1,
@@ -1389,7 +1390,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
       const grnData = await createGrn([{
         productId: prod,
         batchNo: `VSP-B-${Date.now()}`,
-        expiryDate: '2028-01-01',
+        expiryDate: expiryInYears(2),
         packsReceived: 10,
         packCost: 50.00,
         packSize: 1,
@@ -1472,7 +1473,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
       await createGrn([{
         productId: prod,
         batchNo: `RET-BLK-B-${Date.now()}`,
-        expiryDate: '2028-01-01',
+        expiryDate: expiryInYears(2),
         packsReceived: 5,
         packCost: 10.00,
         packSize: 1,
@@ -1571,7 +1572,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
       await createGrn([{
         productId: prod,
         batchNo: `RCPT-B-${Date.now()}`,
-        expiryDate: '2028-01-01',
+        expiryDate: expiryInYears(2),
         packsReceived: 5,
         packCost: 10.00,
         packSize: 1,
@@ -1634,7 +1635,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
       await createGrn([{
         productId: prod,
         batchNo: `HB-B-${Date.now()}`,
-        expiryDate: '2028-01-01',
+        expiryDate: expiryInYears(2),
         packsReceived: 20,
         packCost: 20.00,
         packSize: 1,

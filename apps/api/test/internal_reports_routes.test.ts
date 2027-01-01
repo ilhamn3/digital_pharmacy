@@ -350,13 +350,17 @@ describe('Internal report route /api/internal/reports/monthly', () => {
   });
 
   describe('audit', () => {
+    // The database's clock, to the microsecond: this process's clock can be a little behind it, and
+    // an entry written by the previous test would then look newer than the marker.
+    const databaseNow = async () => (await pool.query(`SELECT clock_timestamp()::text AS now`)).rows[0].now as string;
+
     it('writes an INTERNAL_REPORT_ACCESSED entry with no user and no token', async () => {
-      const marker = new Date();
+      const marker = await databaseNow();
       expect((await get('month=2024-11')).status).toBe(200);
       const rows = (
         await pool.query(
           `SELECT user_id, entity, entity_id, after_state, ip_address::text AS ip FROM audit_logs
-           WHERE action = 'INTERNAL_REPORT_ACCESSED' AND created_at >= $1 ORDER BY created_at DESC`,
+           WHERE action = 'INTERNAL_REPORT_ACCESSED' AND created_at > $1::timestamptz ORDER BY created_at DESC`,
           [marker]
         )
       ).rows;
@@ -370,12 +374,12 @@ describe('Internal report route /api/internal/reports/monthly', () => {
     });
 
     it('rejected requests write no audit entry', async () => {
-      const marker = new Date();
+      const marker = await databaseNow();
       await get('month=2024-10', {});
       await get('month=2024-10', { Authorization: `Bearer ${ownerJwt}` });
       await get('month=2024-13');
       const n = (
-        await pool.query(`SELECT count(*)::int AS n FROM audit_logs WHERE action = 'INTERNAL_REPORT_ACCESSED' AND created_at >= $1`, [marker])
+        await pool.query(`SELECT count(*)::int AS n FROM audit_logs WHERE action = 'INTERNAL_REPORT_ACCESSED' AND created_at > $1::timestamptz`, [marker])
       ).rows[0].n;
       expect(n).toBe(0);
     });
