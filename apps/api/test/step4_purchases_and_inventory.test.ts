@@ -7,6 +7,7 @@ import { Pool } from 'pg';
 import { app } from '../src/index.js';
 import { pool, assertAppRoleSecurity } from '../src/db/pool.js';
 import { generateCsv, parseCsv } from '../src/utils/csv.js';
+import { expiryInYears } from './fixtures/dates.js';
 
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
 
@@ -204,7 +205,7 @@ describe('Step 4: Purchases (GRN), Stock Adjustments, Inventory Lists & Role Sec
       const uniqueProductName = `+Vitamin C ${Date.now()}`;
       const importPayload = [
         'Product Name,Category,Unit,Pack Size,Rx Required,Reorder Level,Batch No,Expiry Date,Quantity,Cost Price,MRP,Barcode',
-        `${uniqueProductName},Supplements,bottle,1,false,10,B-VIT-01,2027-12-31,50,250.00,350.00,${uniqueBarcode}`
+        `${uniqueProductName},Supplements,bottle,1,false,10,B-VIT-01,${expiryInYears(1)},50,250.00,350.00,${uniqueBarcode}`
       ].join('\r\n');
 
       const importRes = await fetch(`${baseUrl}/api/v1/products/import-csv?dryRun=false`, {
@@ -241,8 +242,8 @@ describe('Step 4: Purchases (GRN), Stock Adjustments, Inventory Lists & Role Sec
     it('CSV Import: rejects negative numbers and malformed number strings with validation errors', async () => {
       const invalidCsv = [
         'Product Name,Category,Unit,Pack Size,Rx Required,Reorder Level,Batch No,Expiry Date,Quantity,Cost Price,MRP,Barcode',
-        `Bad Product 1,General,tablet,1,false,10,B-BAD-1,2027-12-31,-50,250.00,350.00,BAR_NEG_${Date.now()}`,
-        `Bad Product 2,General,tablet,1,false,10,B-BAD-2,2027-12-31,50,malformed_cost,350.00,BAR_MAL_${Date.now()}`
+        `Bad Product 1,General,tablet,1,false,10,B-BAD-1,${expiryInYears(1)},-50,250.00,350.00,BAR_NEG_${Date.now()}`,
+        `Bad Product 2,General,tablet,1,false,10,B-BAD-2,${expiryInYears(1)},50,malformed_cost,350.00,BAR_MAL_${Date.now()}`
       ].join('\r\n');
 
       const importRes = await fetch(`${baseUrl}/api/v1/products/import-csv`, {
@@ -310,7 +311,7 @@ describe('Step 4: Purchases (GRN), Stock Adjustments, Inventory Lists & Role Sec
             {
               productId: testProductId,
               batchNo: `BAT-${Date.now()}`,
-              expiryDate: '2027-11-12',
+              expiryDate: expiryInYears(1),
               packsReceived: 10,
               packCost: 400.00,
               packSize: 10,
@@ -389,7 +390,7 @@ describe('Step 4: Purchases (GRN), Stock Adjustments, Inventory Lists & Role Sec
             {
               productId: testProductId,
               batchNo: 'BAT-DUP-01',
-              expiryDate: '2027-11-12',
+              expiryDate: expiryInYears(1),
               packsReceived: 5,
               packCost: 400.00,
               mrp: 50.00
@@ -421,7 +422,7 @@ describe('Step 4: Purchases (GRN), Stock Adjustments, Inventory Lists & Role Sec
             {
               productId: testBoxProductId,
               batchNo: `BOX-BAT-${Date.now()}`,
-              expiryDate: '2027-11-12',
+              expiryDate: expiryInYears(1),
               packsReceived: 1, // 1 box
               packCost: 1000.00, // Rs. 1000.00 per box
               packSize: 30, // 30 tablets per box
@@ -460,7 +461,7 @@ describe('Step 4: Purchases (GRN), Stock Adjustments, Inventory Lists & Role Sec
             {
               productId: nonExistentProductId,
               batchNo: 'FAIL-BAT',
-              expiryDate: '2027-11-12',
+              expiryDate: expiryInYears(1),
               packsReceived: 1,
               packCost: 100.00,
               mrp: 15.00
@@ -493,7 +494,7 @@ describe('Step 4: Purchases (GRN), Stock Adjustments, Inventory Lists & Role Sec
               {
                 productId: testProductId,
                 batchNo: `CONCUR-BAT-${n}-${Date.now()}`,
-                expiryDate: '2027-11-12',
+                expiryDate: expiryInYears(1),
                 packsReceived: 2,
                 packCost: 200.00,
                 packSize: 10,
@@ -528,7 +529,7 @@ describe('Step 4: Purchases (GRN), Stock Adjustments, Inventory Lists & Role Sec
             {
               productId: testProductId,
               batchNo: `VBAT-${Date.now()}`,
-              expiryDate: '2027-11-12',
+              expiryDate: expiryInYears(1),
               packsReceived: 5, // 50 units
               packCost: 100.00,
               packSize: 10,
@@ -595,7 +596,7 @@ describe('Step 4: Purchases (GRN), Stock Adjustments, Inventory Lists & Role Sec
             {
               productId: testProductId,
               batchNo: `CLEAN-BAT-${Date.now()}`,
-              expiryDate: '2027-11-12',
+              expiryDate: expiryInYears(1),
               packsReceived: 2, // 20 units
               packCost: 150.00,
               packSize: 10,
@@ -668,7 +669,7 @@ describe('Step 4: Purchases (GRN), Stock Adjustments, Inventory Lists & Role Sec
             {
               productId: testProductId,
               batchNo: `ADJ-BAT-${Date.now()}`,
-              expiryDate: '2027-11-12',
+              expiryDate: expiryInYears(1),
               packsReceived: 5,
               packCost: 200.00,
               packSize: 10,
@@ -980,7 +981,7 @@ describe('Step 4: Purchases (GRN), Stock Adjustments, Inventory Lists & Role Sec
           {
             productId: testProductId,
             batchNo: `DUP-B-${Date.now()}`,
-            expiryDate: '2027-11-14',
+            expiryDate: expiryInYears(1),
             packsReceived: 1,
             packCost: 100.00,
             packSize: 10,
@@ -1021,7 +1022,7 @@ describe('Step 4: Purchases (GRN), Stock Adjustments, Inventory Lists & Role Sec
             {
               productId: testProductId,
               batchNo: `PAY-BAT-${Date.now()}`,
-              expiryDate: '2027-11-14',
+              expiryDate: expiryInYears(1),
               packsReceived: 2,
               packCost: 50.00,
               packSize: 10,
@@ -1070,7 +1071,7 @@ describe('Step 4: Purchases (GRN), Stock Adjustments, Inventory Lists & Role Sec
             {
               productId: testProductId,
               batchNo: `VLED-BAT-${Date.now()}`,
-              expiryDate: '2027-11-14',
+              expiryDate: expiryInYears(1),
               packsReceived: 1,
               packCost: 50.00,
               packSize: 10,
@@ -1113,7 +1114,7 @@ describe('Step 4: Purchases (GRN), Stock Adjustments, Inventory Lists & Role Sec
             {
               productId: testProductId,
               batchNo: `FUT-BAT-${Date.now()}`,
-              expiryDate: '2028-11-14',
+              expiryDate: expiryInYears(2),
               packsReceived: 1,
               packCost: 100.00,
               packSize: 10,

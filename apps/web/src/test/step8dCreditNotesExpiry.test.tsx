@@ -72,7 +72,6 @@ describe('Step 8d UI', () => {
       asRole('pharmacist');
       render(<SupplierReturnsPage />);
       fireEvent.click(screen.getByRole('tab', { name: 'Credit notes' }));
-      await screen.findByRole('option', { name: 'MediSupply', selected: false }).catch(() => undefined);
       await waitFor(() => expect(within(screen.getByLabelText('Credit note supplier')).getByText('MediSupply')).toBeInTheDocument());
       fireEvent.change(screen.getByLabelText('Credit note supplier'), { target: { value: 'sup-1' } });
       const table = await screen.findByTestId('creditable-returns');

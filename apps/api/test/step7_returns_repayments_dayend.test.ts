@@ -5,6 +5,7 @@ import { app } from '../src/index.js';
 import { Server } from 'http';
 import { randomUUID } from 'crypto';
 import { getColomboDateFormatted } from '../src/utils/date.js';
+import { expiryInYears } from './fixtures/dates.js';
 
 describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests', () => {
   let server: Server;
@@ -58,15 +59,15 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
 
   // Helpers
   async function createTestProduct(overrides: any = {}) {
-    const timestamp = Date.now() + Math.floor(Math.random() * 10000);
+    const unique = randomUUID().slice(0, 13);
     const prodRes = await pool.query(
       `INSERT INTO products (name, generic_name, barcode, category, unit, pack_size, is_rx_required, is_active)
        VALUES ($1, $2, $3, $4, $5, $6, $7, true)
        RETURNING id, name`,
       [
-        overrides.name || `Test Prod ${timestamp}`,
+        overrides.name || `Test Prod ${unique}`,
         overrides.genericName || 'Generic Paracetamol',
-        overrides.barcode || `BC_${timestamp}`,
+        overrides.barcode || `BC_${unique}`,
         overrides.category || 'Analgesics',
         overrides.unit || 'tablet',
         overrides.packSize || 1,
@@ -77,7 +78,7 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
   }
 
   async function createTestBatch(productId: string, overrides: any = {}) {
-    const timestamp = Date.now() + Math.floor(Math.random() * 10000);
+    const unique = randomUUID().slice(0, 13);
     const initialQty = Number(overrides.initialQty || 100);
     const batchRes = await pool.query(
       `INSERT INTO batches (product_id, batch_no, expiry_date, cost_price, mrp, initial_quantity, current_quantity, is_active)
@@ -85,8 +86,8 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
        RETURNING id, batch_no`,
       [
         productId,
-        overrides.batchNo || `B_${timestamp}`,
-        overrides.expiryDate || '2028-12-31',
+        overrides.batchNo || `B_${unique}`,
+        overrides.expiryDate || expiryInYears(2),
         overrides.costPrice || '10.0000',
         overrides.mrp || '20.00',
         initialQty
@@ -105,13 +106,13 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
   }
 
   async function createTestCustomer(overrides: any = {}) {
-    const timestamp = Date.now() + Math.floor(Math.random() * 10000);
+    const unique = randomUUID().slice(0, 13);
     const custRes = await pool.query(
       `INSERT INTO customers (name, phone, credit_limit, credit_balance, is_active)
        VALUES ($1, $2, $3, $4, true)
        RETURNING id, name, credit_balance`,
       [
-        overrides.name || `Customer ${timestamp}`,
+        overrides.name || `Customer ${unique}`,
         overrides.phone || `+9477${Math.floor(1000000 + Math.random() * 9000000)}`,
         overrides.creditLimit || '10000.00',
         overrides.creditBalance || '0.00'
@@ -121,13 +122,13 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
   }
 
   async function createTestSupplier(overrides: any = {}) {
-    const timestamp = Date.now() + Math.floor(Math.random() * 10000);
+    const unique = randomUUID().slice(0, 13);
     const suppRes = await pool.query(
       `INSERT INTO suppliers (name, phone, address, outstanding_balance, is_active)
        VALUES ($1, $2, 'Colombo', $3, true)
        RETURNING id, name, outstanding_balance`,
       [
-        overrides.name || `Supplier ${timestamp}`,
+        overrides.name || `Supplier ${unique}`,
         `+9411${Math.floor(1000000 + Math.random() * 9000000)}`,
         overrides.outstandingBalance || '0.00'
       ]

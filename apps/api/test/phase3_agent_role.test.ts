@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { createHash, randomUUID } from 'crypto';
 import pg from 'pg';
+import { withReportRecipients } from './fixtures/report-recipients.js';
 
 function buildAgentTestUrl(): string {
   const base =
@@ -33,7 +34,9 @@ describe('Phase 3 Ch.2: report_logs schema, report_recipients setting, and pharm
   });
 
   it('allows pharmacy_agent to SELECT report_recipients from settings (seeded as empty array)', async () => {
-    const res = await agentClient.query(`SELECT key, value FROM settings WHERE key = 'report_recipients'`);
+    const res = await withReportRecipients(() =>
+      agentClient.query(`SELECT key, value FROM settings WHERE key = 'report_recipients'`)
+    );
     expect(res.rows).toHaveLength(1);
     expect(res.rows[0].value).toEqual([]);
   });

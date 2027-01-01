@@ -17,6 +17,10 @@ export default defineConfig({
   test: {
     globals: true,
     environment: 'jsdom',
+    // Each worker holds its own jsdom and copy of the app. One per CPU core runs a small machine out
+    // of memory, and then every test waits for the disk.
+    maxWorkers: 4,
+    minWorkers: 1,
     setupFiles: ['./src/test/setup.ts']
   }
 });

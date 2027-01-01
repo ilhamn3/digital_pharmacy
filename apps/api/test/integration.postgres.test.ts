@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { Pool } from 'pg';
 import dotenv from 'dotenv';
 import path from 'path';
+import { expiryInYears } from './fixtures/dates.js';
 
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
 
@@ -58,7 +59,7 @@ describe('Real PostgreSQL 16 Hardening & Invariant Tests (002 Migration)', () =>
         INSERT INTO batches (
           product_id, batch_no, expiry_date, cost_price, mrp, initial_quantity, current_quantity
         ) VALUES (
-          $1, 'TRG-TEST-' || gen_random_uuid(), '2028-12-31', 10.0000, 15.00, 50.00, 0.00
+          $1, 'TRG-TEST-' || gen_random_uuid(), '${expiryInYears(2)}', 10.0000, 15.00, 50.00, 0.00
         ) RETURNING id
       `, [sampleProductId]);
       const batchId = bRes.rows[0].id;
@@ -145,7 +146,7 @@ describe('Real PostgreSQL 16 Hardening & Invariant Tests (002 Migration)', () =>
         INSERT INTO batches (
           product_id, batch_no, expiry_date, cost_price, mrp, initial_quantity, current_quantity
         ) VALUES (
-          $1, 'CONCUR-TEST-' || gen_random_uuid(), '2028-12-31', 10.0000, 15.00, 5.00, 0.00
+          $1, 'CONCUR-TEST-' || gen_random_uuid(), '${expiryInYears(2)}', 10.0000, 15.00, 5.00, 0.00
         ) RETURNING id
       `, [sampleProductId]);
       const testBatchId = batchRes.rows[0].id;
@@ -216,7 +217,7 @@ describe('Real PostgreSQL 16 Hardening & Invariant Tests (002 Migration)', () =>
         INSERT INTO batches (
           product_id, batch_no, expiry_date, cost_price, mrp, initial_quantity, current_quantity
         ) VALUES (
-          $1, 'PRECISION-TEST-' || gen_random_uuid(), '2028-12-31', $2, 45.00, 30.00, 0.00
+          $1, 'PRECISION-TEST-' || gen_random_uuid(), '${expiryInYears(2)}', $2, 45.00, 30.00, 0.00
         ) RETURNING id, cost_price
       `, [sampleProductId, unitCost]);
 

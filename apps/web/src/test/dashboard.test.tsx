@@ -266,7 +266,9 @@ describe('DashboardPage', () => {
     mockReports();
     renderDashboard();
     await screen.findByText('Kamal Perera');
-    const buttons = screen.getAllByRole('button', { name: /as CSV/ });
+    // By label: a role query would work out the accessible name of every button on the dashboard.
+    const buttons = screen.getAllByLabelText(/as CSV$/);
+    for (const b of buttons) expect(b.tagName).toBe('BUTTON');
     const names = buttons.map((b) => b.getAttribute('aria-label'));
     for (const label of [
       'sales trend', 'top 10 by quantity', 'top 10 by profit', 'slow movers', 'inventory risk',

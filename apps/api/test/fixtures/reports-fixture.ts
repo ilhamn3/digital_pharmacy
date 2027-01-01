@@ -38,6 +38,7 @@
  */
 import Decimal from 'decimal.js';
 import { PoolClient } from 'pg';
+import { expiryInYears } from './dates.js';
 
 export const FIXTURE_PERIOD = { from: '2024-02-01', to: '2024-02-29' };
 
@@ -103,7 +104,7 @@ export async function createReportFixture(c: PoolClient): Promise<ReportFixture>
     const id = (
       await c.query(
         `INSERT INTO batches (product_id, batch_no, expiry_date, cost_price, mrp, initial_quantity, current_quantity, created_at)
-         VALUES ($1, $2, '2030-12-31', $3, $4, 1000, 0, $5) RETURNING id`,
+         VALUES ($1, $2, '${expiryInYears(4)}', $3, $4, 1000, 0, $5) RETURNING id`,
         [productId, no, cost, mrp, opening]
       )
     ).rows[0].id as string;
@@ -317,7 +318,7 @@ export async function createStockFixture(c: PoolClient, base: ReportFixture): Pr
     e4: await batch(risk, 'RPTFIX-E4', '2024-04-10', 7, '2.0000', '3.00'),
     e5: await batch(risk, 'RPTFIX-E5', '2024-06-08', 4, '5.5500', '8.00'),
     e6: await batch(risk, 'RPTFIX-E6', '2024-06-09', 5, '1.0000', '2.00'),
-    fast: await batch(fast, 'RPTFIX-F1', '2030-12-31', 30, '4.0000', '6.00')
+    fast: await batch(fast, 'RPTFIX-F1', expiryInYears(4), 30, '4.0000', '6.00')
   };
 
   // FAST: one cash sale of 25 units on 2024-04-01 (outside February, so the February totals are unchanged).

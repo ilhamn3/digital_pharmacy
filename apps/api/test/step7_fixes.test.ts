@@ -5,6 +5,7 @@ import { app } from '../src/index.js';
 import { Server } from 'http';
 import { randomUUID } from 'crypto';
 import * as dateUtils from '../src/utils/date.js';
+import { expiryInYears } from './fixtures/dates.js';
 
 describe('Step 7 Fixes Verification Suite (TDD)', () => {
   let server: Server;
@@ -79,7 +80,7 @@ describe('Step 7 Fixes Verification Suite (TDD)', () => {
       [
         productId,
         overrides.batchNo || `FB_${ts}`,
-        overrides.expiryDate || '2028-12-31',
+        overrides.expiryDate || expiryInYears(2),
         overrides.costPrice || '5.0000',
         overrides.mrp || '10.00',
         initialQty
