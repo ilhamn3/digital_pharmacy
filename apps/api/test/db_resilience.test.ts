@@ -13,12 +13,14 @@ import { once } from 'events';
 import { randomUUID } from 'crypto';
 import { Client, Pool, PoolClient } from 'pg';
 
-// A small, impatient pool for this file. Hoisted: it must be set before the pool is created.
-const { POOL_MAX, CONNECT_TIMEOUT_MS } = vi.hoisted(() => {
+// A small pool with otherwise default settings. Hoisted: it must be set before the pool is created.
+const POOL_MAX = vi.hoisted(() => {
   process.env.DB_POOL_MAX = '3';
-  process.env.DB_CONNECTION_TIMEOUT_MS = '500';
-  return { POOL_MAX: 3, CONNECT_TIMEOUT_MS: 500 };
+  for (const name of ['CONNECTION', 'IDLE', 'STATEMENT', 'IDLE_IN_TRANSACTION']) process.env[`DB_${name}_TIMEOUT_MS`] = '';
+  return 3;
 });
+/** Used only while a test keeps connections away, so that a slow machine cannot fail the preparation. */
+const OUTAGE_TIMEOUT_MS = 500;
 
 import { pool } from '../src/db/pool.js';
 import { withClient, withTransaction } from '../src/db/transaction.js';
@@ -146,6 +148,16 @@ describe('API when the database is unavailable', () => {
     const held = await Promise.all(Array.from({ length: n }, () => pool.connect()));
     return () => held.forEach((c) => c.release());
   }
+  /** Takes every connection, and only then makes requests give up quickly. */
+  async function exhaustPool() {
+    const release = await holdConnections(POOL_MAX);
+    const normal = pool.options.connectionTimeoutMillis;
+    pool.options.connectionTimeoutMillis = OUTAGE_TIMEOUT_MS;
+    return () => {
+      pool.options.connectionTimeoutMillis = normal;
+      release();
+    };
+  }
 
   const saleBody = (key = randomUUID(), quantity = 2) => ({
     idempotencyKey: key,
@@ -183,7 +195,7 @@ describe('API when the database is unavailable', () => {
   // ---------------------------------------------------------------------------------------------
   describe('no connection in time', () => {
     it('normal route: 503 instead of a 401 that would log the user out', async () => {
-      const release = await holdConnections(POOL_MAX);
+      const release = await exhaustPool();
       try {
         expectUnavailable(await api('GET', '/api/v1/products', owner));
       } finally {
@@ -193,7 +205,7 @@ describe('API when the database is unavailable', () => {
     });
 
     it('login and the internal agent route: 503', async () => {
-      const release = await holdConnections(POOL_MAX);
+      const release = await exhaustPool();
       try {
         expectUnavailable(await api('POST', '/api/v1/auth/login', undefined, { username: 'admin', password: 'password123' }));
         expectUnavailable(await api('GET', `/api/internal/reports/monthly?month=2025-03`, AGENT_TOKEN));
@@ -211,11 +223,12 @@ describe('API when the database is unavailable', () => {
       let busy: Pool;
       let holder: PoolClient;
       beforeAll(async () => {
-        busy = new Pool({ connectionString: process.env.DATABASE_URL, max: 1, connectionTimeoutMillis: 200 });
+        busy = new Pool({ connectionString: process.env.DATABASE_URL, max: 1 });
         holder = await busy.connect();
+        busy.options.connectionTimeoutMillis = 200; // from here on: full, and quick to give up
       });
       afterAll(async () => {
-        holder.release();
+        holder?.release();
         await busy.end();
       });
       function exhaustTransactions() {
@@ -292,7 +305,7 @@ describe('API when the database is unavailable', () => {
   describe('a full pool and simultaneous requests', () => {
     it('two requests: both get 503 after the timeout, and neither keeps a connection or a place in the queue', async () => {
       const before = await written();
-      const release = await holdConnections(POOL_MAX);
+      const release = await exhaustPool();
       try {
         const started = Date.now();
         const answers = await Promise.all([
@@ -300,7 +313,7 @@ describe('API when the database is unavailable', () => {
           api('POST', '/api/v1/purchases', owner, purchaseBody())
         ]);
         answers.forEach(expectUnavailable);
-        expect(Date.now() - started).toBeGreaterThanOrEqual(CONNECT_TIMEOUT_MS - 50);
+        expect(Date.now() - started).toBeGreaterThanOrEqual(OUTAGE_TIMEOUT_MS - 50);
         expect(pool.waitingCount).toBe(0);
       } finally {
         release();
@@ -468,7 +481,7 @@ describe('API when the database is unavailable', () => {
     });
 
     it('without a database: alive, but not ready', async () => {
-      const release = await holdConnections(POOL_MAX);
+      const release = await exhaustPool();
       try {
         const [alive, ready] = await Promise.all([api('GET', '/health'), api('GET', '/health/ready')]);
         expect([alive.status, alive.body]).toEqual([200, { status: 'ok' }]);
@@ -493,7 +506,7 @@ describe('API when the database is unavailable', () => {
         { name: 'statement_timeout', setting: '30000', source: 'client' },
         { name: 'TimeZone', setting: 'Asia/Colombo', source: 'client' }
       ]);
-      expect(pool.options).toMatchObject({ max: POOL_MAX, connectionTimeoutMillis: CONNECT_TIMEOUT_MS, idleTimeoutMillis: 30000 });
+      expect(pool.options).toMatchObject({ max: POOL_MAX, connectionTimeoutMillis: 5000, idleTimeoutMillis: 30000 });
     });
   });
 
@@ -538,7 +551,7 @@ describe('API when the database is unavailable', () => {
       free.close();
       await once(free, 'close');
 
-      const { child, out } = start('src/index.ts', { PORT: String(port), DATABASE_URL: url.toString(), DB_CONNECTION_TIMEOUT_MS: '400' });
+      const { child, out } = start('src/index.ts', { PORT: String(port), DATABASE_URL: url.toString(), DB_CONNECTION_TIMEOUT_MS: '1500' });
       const base = `http://127.0.0.1:${port}`;
       try {
         await vi.waitFor(async () => expect((await call(base, 'GET', '/health/ready')).status, out.text).toBe(200), { timeout: 25000, interval: 200 });
