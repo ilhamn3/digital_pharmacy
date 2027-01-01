@@ -1,6 +1,7 @@
 import Decimal from 'decimal.js';
 import { z } from 'zod';
 import { pool } from '../../db/pool.js';
+import { getExpirySummary } from '../expiry-returns.service.js';
 import { money } from './money.js';
 import { colomboDateSchema, ReportParamsError } from './params.js';
 import { Money, Quantity, Queryable } from './types.js';
@@ -145,6 +146,11 @@ export interface StockValuationReport {
    * (status sent_to_supplier), at cost. Not in stock and not in totals; no ledger entry until credited.
    */
   awaitingSupplierCredit: AwaitingSupplierReturn;
+  /**
+   * Step 8d: batches the supplier still takes back (return window + urgent). They ARE in stock and
+   * in `totals`; this only says how much of it should go back. Not in the monthly internal payload.
+   */
+  expiryReturnWindow: { batchCount: number; urgentCount: number; valueAtCost: Money };
 }
 
 const asOfSchema = z.object({ today: colomboDateSchema.optional() }).strict();
@@ -423,11 +429,18 @@ export async function getStockValuation(options: AsOfOptions = {}, db: Queryable
     ).rows[0];
   const pending = await queue('pending');
   const sent = await queue('sent_to_supplier');
+  // Noon UTC is the same calendar date in Colombo.
+  const { groups } = await getExpirySummary(db, new Date(`${asOf}T12:00:00Z`));
   return {
     asOf,
     categories,
     awaitingSupplierReturn: { itemCount: pending.n, quantity: qty(D(pending.qty)), valueAtCost: pending.cost },
     awaitingSupplierCredit: { itemCount: sent.n, quantity: qty(D(sent.qty)), valueAtCost: sent.cost },
+    expiryReturnWindow: {
+      batchCount: groups.return_window.batchCount + groups.urgent.batchCount,
+      urgentCount: groups.urgent.batchCount,
+      valueAtCost: money(D(groups.return_window.valueAtCost).plus(groups.urgent.valueAtCost))
+    },
     totals: {
       productCount: categories.reduce((a, c) => a + c.productCount, 0),
       batchCount: categories.reduce((a, c) => a + c.batchCount, 0),

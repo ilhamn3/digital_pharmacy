@@ -85,6 +85,10 @@ export const SETTING_VALUE_SCHEMAS: Record<string, z.ZodTypeAny> = {
     .strict(),
   customer_return_window_days: z.object({ days: z.number().int().min(0).max(365) }).strict(),
   block_over_supplier_limit: z.object({ enabled: z.boolean() }).strict(),
+  // Step 8d. The rule between the three (start > urgent >= deadline) is checked in the settings route.
+  supplier_return_window_start_days: z.object({ days: z.number().int().min(1).max(730) }).strict(),
+  supplier_return_urgent_days: z.object({ days: z.number().int().min(1).max(730) }).strict(),
+  supplier_return_deadline_days: z.object({ days: z.number().int().min(1).max(730) }).strict(),
   shop_details: z
     .object({
       name: z.string().max(100).optional(),
