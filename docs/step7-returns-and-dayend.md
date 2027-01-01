@@ -50,7 +50,7 @@ All changes were added via migration `009` while keeping migrations `001`–`008
 ### C. Supplier Returns (`apps/api/src/routes/supplier-return.routes.ts`)
 - **`POST /api/v1/supplier-returns`** (Restricted to `owner` and `pharmacist`)
   - Deducts stock from specified batches via `stock_movements` (`movement_type = 'supplier_return'`).
-  - Credits supplier balance via `supplier_ledger` (`entry_type = 'return_debit'`).
+  - Does not touch the supplier balance. Since Step 8d the `supplier_ledger` entry (`return_debit`) is posted when the supplier credit is recorded, for the confirmed amount (see `docs/business-rules.md`, part F).
   - Supports `idempotencyKey` and `business_date` closed-day guard.
 - **`GET /api/v1/supplier-returns`**: Lists supplier returns.
 

@@ -1,6 +1,6 @@
-# Business rules (Step 8c)
+# Business rules (Steps 8c and 8d)
 
-This page lists the shop's business rules as the system enforces them: what each rule does, where it is set, and which rounding or edge-case choice was made. All schema changes are in migration `1700000000012_step8c_client_rules.sql`. Migrations 001–011 are unchanged.
+This page lists the shop's business rules as the system enforces them: what each rule does, where it is set, and which rounding or edge-case choice was made. The Step 8c schema changes are in migration `1700000000012_step8c_client_rules.sql`; the Step 8d ones (supplier credit notes, near-expiry returns) are in `1700000000014_step8d_credit_notes_expiry_returns.sql`.
 
 The general rules still apply everywhere:
 - Money is `NUMERIC` in the database, 2-decimal strings in the API, and `decimal.js` in code.
@@ -20,6 +20,9 @@ The general rules still apply everywhere:
 | `shop_details` | `name`, `address`, `phone`, `email`, `registration_no`, `vat_registration_no` | existing value | C. Receipt header |
 | `receipt_settings.footer` | text ≤ 300 | existing value | C. Receipt footer |
 | `block_over_supplier_limit` | `{ "enabled": bool }` | `false` | D. Supplier limit |
+| `supplier_return_window_start_days` | `{ "days": n }` | `90` | G. Near-expiry returns |
+| `supplier_return_urgent_days` | `{ "days": n }` | `70` | G. Near-expiry returns |
+| `supplier_return_deadline_days` | `{ "days": n }` | `60` | G. Near-expiry returns |
 
 - **Editing:** the owner changes these in **Settings → Billing, VAT & returns**. Each changed key is one `PUT /api/v1/settings/:key` with its own `SETTING_UPDATED` audit, written in the same transaction as the change. Invalid values get `400 VALIDATION_ERROR`.
 - **Reading at the till:** `GET /api/v1/settings/pos-config` gives every role the VAT rate and mode, the loose rounding step, the return window, the shop header and the footer. It contains no cost data.
@@ -80,18 +83,18 @@ Sending and crediting are two separate steps, because a supplier may credit less
 - **Same transaction:** the status changes and the `SUPPLIER_RETURN` audit (`ledgerPosted: false`).
 - **Repeat calls:** the same user and key replay the first response; the same key with a different payload returns `409 IDEMPOTENCY_CONFLICT`.
 
-**Step 2, "Supplier credited"** (`POST /supplier-returns/pending/credit`; owner or pharmacist)
+**Step 2, "Supplier credited"** (`POST /supplier-returns/pending/credit`; owner or pharmacist). Since Step 8d it also takes returns made from stock (part F).
 - **Request:** `{ supplierReturnId, amount, reference, notes?, idempotencyKey }`.
   - `amount` is the amount on the supplier's credit note: greater than 0, at most 2 dp. It may differ from the value at cost.
   - `reference` (the credit note number) is required.
 - **What it writes, in one transaction:**
-  - One `supplier_return_credits` row (append-only, one per shipment), holding the amount, the value at cost of the items credited, the reference and the business date.
+  - One `supplier_return_credits` row (append-only, one per shipment; `credit_note_id` is NULL on this path, see part F), holding the amount, the value at cost of the items credited, the reference and the business date.
   - The shipment's `sent_to_supplier` items move to `supplier_credited`.
   - One supplier ledger `return_debit` of **−amount** (`ref_type = 'supplier_return_credit'`), which reduces what the shop owes. Ageing and supplier-invoice allocation apply it FIFO like any other return credit.
   - The `SUPPLIER_RETURN_CREDITED` audit, with amount, value at cost and the difference.
 - **Items written off** from the shipment before the credit are not part of it. The value at cost covers only the items still sent.
 - **Errors:**
-  - Not a queue shipment: `400 NOT_A_QUEUE_RETURN`.
+  - A legacy return that already reduced the balance: `422 ALREADY_POSTED_AT_RETURN`.
   - Already credited: `409 ALREADY_CREDITED`.
   - Every item was written off: `409 NOTHING_TO_CREDIT`.
   - Closed business day: `DAY_CLOSED`.
@@ -245,18 +248,123 @@ Sending and crediting are two separate steps, because a supplier may credit less
 
 ---
 
+## F. Supplier credit notes (Step 8d)
+
+Goods go back to a supplier in two ways: late customer returns (part A) and returns made straight from stock, including near-expiry stock (part G). Both now work in two stages, and one credit note can cover several returns of either kind. Pages: **Return to Supplier → Returns from stock** and **→ Credit notes** (owner and pharmacist; a cashier gets `403`).
+
+### Returns from stock: two stages
+1. **Creating the return** (`POST /supplier-returns`) takes the units out of stock at once (`supplier_return` movement). It writes **no** supplier ledger entry, so the supplier balance does not change.
+2. **Recording the credit**, as a credit note or a single credit, reduces the balance by the amount the supplier **confirmed**. The value at cost and the difference are stored and shown.
+
+| Status | Meaning | Supplier ledger |
+| --- | --- | --- |
+| `awaiting_credit` | The stock has left; the supplier has not confirmed a credit | no entry |
+| `credited` | Covered by a note or a single credit; final | one entry, for the confirmed amount |
+| `written_off` | The supplier will not credit it; final | no entry |
+| `credited_at_return` | Legacy return (see below); final | posted when the return was created |
+
+- **Legacy returns.** Returns made from stock before Step 8d reduced the balance when they were created. Migration 014 marks them `supplier_returns.credit_mode = 'immediate'`; they can never be credited or written off (`422 ALREADY_POSTED_AT_RETURN`). New returns are `'await_credit'`.
+- **Late-return shipments sent before Step 8d** are `'await_credit'`, not `'immediate'`: they never posted to the ledger, so their credit must still be recorded.
+- **Write-off** (`POST /supplier-returns/:id/write-off`, **owner only**, reason of at least 3 characters, audited as `SUPPLIER_RETURN_WRITTEN_OFF`).
+  - It posts **nothing** to the supplier ledger. The ledger holds what we owe the supplier, and a refused credit does not change that. The cost of the goods is the shop's loss.
+  - It applies to the whole return and cannot be undone. The stock does not come back; if the supplier physically sends the goods back, add them with a stock adjustment.
+- **Awaiting credit** is shown next to the payable on the Suppliers page and in the supplier ledger: the value at cost of returns of both kinds that are not credited yet. It is **not** deducted from the payable, the credit limit check, the dues or the ageing. It is not in the monthly report.
+
+### Which returns a note can cover
+- Late-return shipments (`source = 'pending_queue'`) with at least one item still `sent_to_supplier`.
+- Returns from stock (`source = 'stock'`) that are `awaiting_credit`.
+- One note can mix both kinds. It can never cover a legacy `'immediate'` return, or one that is already credited or written off.
+- Items written off from a shipment before the note are not part of it. The value at cost covers only the items still sent.
+
+### Rules
+- **Total.** The amounts per return must add up to the note total exactly, otherwise `422 ALLOCATION_SUM_MISMATCH`. The total may differ from the value at cost; the difference is shown and stored in the audit.
+- **One supplier.** Every return must have gone to the note's supplier, otherwise `422 SUPPLIER_MISMATCH`.
+- **Number.** Unique per supplier, ignoring upper/lower case and surrounding spaces: `409 DUPLICATE_CREDIT_NOTE`. Two suppliers may use the same number.
+- **Date.** The date on the note cannot be in the future (`422 CREDIT_NOTE_DATE_IN_FUTURE`). The ledger entry belongs to today's business date, whatever date is on the note. A closed business day gives `400 DAY_CLOSED`.
+- **A return is credited in full, once.** One note may cover many returns, but one return cannot be split over several notes.
+- **No edits.** A saved note cannot be changed or deleted, and there is no reversal yet.
+
+### What one note writes, in one transaction
+- One `supplier_credit_notes` row and one `supplier_credit_note_allocations` row per return.
+- One `supplier_return_credits` row per return, with `credit_note_id` set. The queue page reads this row.
+- Late-return items move from `sent_to_supplier` to `supplier_credited`.
+- **One** supplier ledger `return_debit` of −total (`ref_type = 'supplier_credit_note'`), whatever the number of returns.
+- One `SUPPLIER_CREDIT_NOTE_CREATED` audit with the amounts per return and the balance before and after.
+
+### How it works alongside the single credit
+"Record supplier credit" for one shipment (part A, step 2) still works.
+
+| Path | `supplier_return_credits.credit_note_id` | Supplier ledger entry |
+| --- | --- | --- |
+| Single credit | NULL | one per shipment, `ref_type = 'supplier_return_credit'` |
+| Credit note | the note | one per note, `ref_type = 'supplier_credit_note'` |
+
+Both paths insert into `supplier_return_credits`, where `supplier_return_id` is unique. So a return credited by either path is refused by the other with `409 ALREADY_CREDITED`, including when two people save at the same moment. Credits recorded before Step 8d keep their own ledger entry and are not converted.
+
+**Database checks**
+- At commit, a trigger checks that a note's allocations add up to its total, that every return is an `'await_credit'` return of the same supplier with a matching credit row, and that the note has exactly one ledger entry. A unique index stops a second one.
+- A return ends once: a trigger refuses a credit for a legacy or written-off return, and a write-off for a credited one.
+- The ledger refuses a posting at creation for an `'await_credit'` return. An API build from before Step 8d therefore fails to create stock returns on the new schema, so **deploy the API together with migration 014**.
+- `credit_mode` and `source` of a return cannot change. The note and write-off tables are append-only.
+- Migration 014 refuses to roll back once a new stock return or a credit note exists, because the old schema could not tell which returns had already reduced the balance.
+
+---
+
+## G. Near-expiry supplier returns: 90 / 70 / 60 (Step 8d)
+
+Suppliers take stock back only until some days before it expires. The system lists what to send back and when. Page: **Return to Supplier → Expiring soon** (owner and pharmacist).
+
+### Groups
+Days left = expiry date − today's Asia/Colombo date. With the default settings:
+
+| Group | Days left | Meaning |
+| --- | --- | --- |
+| (not listed) | more than 90 | Nothing to do yet |
+| Return window | 71 to 90 | The supplier accepts it |
+| Urgent | 60 to 70 | Few days left; day 60 is the last day to return it |
+| Past return deadline | 1 to 59 | The supplier no longer accepts it: sell first or write off |
+| Expired | 0 or less | Write off in Stock & Expiry |
+
+- Only active batches with stock are listed.
+- **Selling is not affected.** The list blocks nothing at the till.
+- **The expiry date itself (day 0)** counts as expired here, because it is too late to return. The till and the Phase 2 stock reports treat a batch as sellable on its expiry date (Colombo date) and as expired from the next day, when nobody can sell it. On that one day the counts can differ.
+
+### Settings
+- The owner sets the three numbers in **Settings**. They must satisfy start > urgent ≥ deadline ≥ 1, otherwise `400 INVALID_RETURN_WINDOW`. Each change is audited.
+- Each number is saved on its own, and every step must be valid. The page saves them in an order that works. A client that calls the API directly must do the same.
+
+### Supplier override
+- The owner can set a supplier's own deadline and window start (`returnDeadlineDays`, `returnWindowStartDays`) on the supplier form. An empty field uses the global setting. Anyone else who sends them gets `403 FORBIDDEN`.
+- The start must be greater than the deadline after the global values fill the empty fields, otherwise `400 INVALID_RETURN_WINDOW`.
+- There is no separate urgent number per supplier. It keeps the global gap: urgent = supplier deadline + (global urgent − global deadline), and never more than start − 1. Example: with the defaults, a supplier deadline of 30 gives urgent from 40.
+- If a later change to the global settings would leave a supplier's start at or below its deadline, the start is treated as deadline + 1.
+- A batch without a supplier (opening stock) uses the global settings and is marked "supplier missing".
+
+### Returning a batch from the list
+- **Create supplier return** makes a return from stock (part F): the stock leaves now, and the supplier balance goes down when the credit note is recorded. The dialog says so.
+- A batch shows a marker while units from it are in a return that is not finished: in the late-return queue, or returned from stock and awaiting credit.
+
+### Alerts
+- **Badge** on **Return to Supplier** ("n exp"): batches in the return window plus urgent ones.
+- **Banner** after login when there are urgent batches. It can be dismissed until the next login, and comes back earlier if more batches become urgent.
+- **Stock valuation** has `expiryReturnWindow`. Those units are still in stock and in the totals.
+- **Weekly email (not built).** The data is ready at `GET /api/internal/reports/expiry-alerts`; see `docs/phase-3-expiry-alerts-contract.md`.
+
+---
+
 ## Privileges (`pharmacy_app`)
 
 - Migration 012 grants only:
   - `pending_supplier_returns`: SELECT, INSERT, and UPDATE on the workflow columns only (`status`, `supplier_return_id`, `sent_at`, `sent_by`, `supplier_credit_id`, `resolution_reason`, `resolved_at`, `resolved_by`);
   - `supplier_return_credits` and `customer_opening_balance_imports`: SELECT and INSERT.
   New columns on existing tables (`batches.pack_price`, `sale_items.gross_amount`, …) are covered by those tables' existing grants.
+- Migration 014 grants SELECT and INSERT on `supplier_credit_notes`, `supplier_credit_note_allocations` and `supplier_return_write_offs`, and nothing else. Its new columns on `suppliers`, `supplier_returns` and `supplier_return_credits` are covered by those tables' existing grants.
 - **Proof.** `npm run test:grants` resets `pharmacy_test` with **only** the migration grants, without the broad grants that the normal test reset adds.
-  - It runs `apps/api/test-grants/` as `pharmacy_app`, covering every Step 8c flow: settings update, product and CSV import with `is_taxable`, supplier terms, GRN with pack MRP and due date, opening-stock import with `pack_mrp`, a loose + pack sale with bill discount and VAT, a hold bill, an in-window return, late returns, the pending list and count, send, credit, write-off (pending and refused), the opening-balance dry run and commit, supplier dues and the reports.
+  - It runs `apps/api/test-grants/` as `pharmacy_app`, covering every Step 8c flow: settings update, product and CSV import with `is_taxable`, supplier terms, GRN with pack MRP and due date, opening-stock import with `pack_mrp`, a loose + pack sale with bill discount and VAT, a hold bill, an in-window return, late returns, the pending list and count, send, credit, write-off (pending and refused), the opening-balance dry run and commit, supplier dues and the reports. For Step 8d it also covers a credit note, a return from stock with its credit and write-off, and the near-expiry endpoints.
   - It checks that `pharmacy_app` cannot UPDATE or DELETE the append-only tables.
   - At the end it resets `pharmacy_test` again with the usual grants.
 - **Append-only protection, as measured by that test:**
-  - DELETE is refused by privilege on every append-only table: stock movements, both ledgers, audit logs, payments, return items, supplier return credits and opening-balance imports.
+  - DELETE is refused by privilege on every append-only table: stock movements, both ledgers, audit logs, payments, return items, supplier return credits, supplier credit notes and their allocations, supplier return write-offs, and opening-balance imports.
   - UPDATE is refused:
     - by privilege on the Step 8c tables (`supplier_return_credits`, `customer_opening_balance_imports`, and the non-workflow columns of `pending_supplier_returns`);
     - by the existing immutability triggers on the older tables, where migrations 004/005 granted table-wide UPDATE.
@@ -270,4 +378,6 @@ Sending and crediting are two separate steps, because a supplier may credit less
 2. **Loose rounding.** Is "round up to the next Rs. 0.50" right, or should it be Rs. 1.00, or no rounding? Should it apply to every product, or are some loose prices set by hand?
 3. **Late returns.** Will suppliers accept returned medicines that a customer has had for over 7 days? If not, those items will mostly be written off.
 4. ~~**MRP per tablet has 2 decimals.**~~ Resolved in the fix pass: the pack MRP is stored as entered, so 12 tablets at Rs. 25.00 sell for 25.00.
-5. **Supplier credits.** One credit note per shipment is assumed. Does a supplier ever settle one shipment with several credit notes, or several shipments with one note?
+5. **Supplier credits.** Several shipments on one note: done in Step 8d (part F). Still open: does a supplier ever settle **one** shipment with several credit notes? That is not supported.
+6. ~~**Near-expiry returns.**~~ Resolved: returns from stock wait for the supplier's credit, like late customer returns (part F).
+7. **Selling on the expiry date.** The till still sells a batch on the day it expires. Should it stop on that day, or some days earlier?

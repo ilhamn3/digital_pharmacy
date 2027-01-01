@@ -15,10 +15,9 @@ describe('Security, Integrity & Hardening Tests (Pre-Step 3 Fixes)', () => {
   let ownerToken: string;
   let cashierToken: string;
 
-  // Dedicated pool connecting as non-owner pharmacy_app role
-  const appRolePool = new Pool({
-    connectionString: 'postgres://pharmacy_app:pharmacy_app_pass@localhost:5433/pharmacy_pos'
-  });
+  // Dedicated pool connecting as non-owner pharmacy_app role, on the test database (test/setup.ts
+  // guarantees DATABASE_URL ends with _test): this suite writes, so never the development database.
+  const appRolePool = new Pool({ connectionString: process.env.DATABASE_URL });
 
   function getCookieValue(res: globalThis.Response, cookieName: string): string | null {
     const rawCookies = res.headers.get('set-cookie');

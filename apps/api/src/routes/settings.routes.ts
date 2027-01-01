@@ -6,6 +6,7 @@ import { requireRoles } from '../middleware/rbac.js';
 import { AuthenticatedRequest } from '../types/auth.js';
 import { logAudit } from '../services/audit.service.js';
 import { loadBusinessSettings, SETTING_VALUE_SCHEMAS } from '../services/business-settings.service.js';
+import { isReturnWindowKey, lockAndApplyReturnWindowChange, validateReturnWindow } from '../services/expiry-returns.service.js';
 
 const router = Router();
 
@@ -111,6 +112,13 @@ router.put('/:key', requireRoles('owner'), async (req: AuthenticatedRequest, res
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    if (isReturnWindowKey(key)) {
+      const invalid = validateReturnWindow(await lockAndApplyReturnWindowChange(client, key, (value as { days: number }).days));
+      if (invalid) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: 'INVALID_RETURN_WINDOW', message: invalid });
+      }
+    }
     const existing = await client.query('SELECT key, value, description FROM settings WHERE key = $1 FOR UPDATE', [key]);
     if (existing.rows.length === 0) {
       await client.query('ROLLBACK');

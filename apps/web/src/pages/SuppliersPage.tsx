@@ -6,15 +6,24 @@ import { getFriendlyErrorMessage } from '../utils/errors.js';
 import { Search, Plus, Edit2, Power, BookOpen, CreditCard, X, Loader2, AlertTriangle, CheckCircle2, CalendarClock } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.js';
 
+/** Returns the supplier has not credited yet, at cost. Shown apart: the payable balance does not include it. */
+interface AwaitingCredit {
+  returnCount: number;
+  valueAtCost: string;
+}
+
 interface SupplierRow {
   id: string;
   name: string;
   phone: string | null;
   address: string | null;
   outstandingBalance: string;
+  awaitingCredit?: AwaitingCredit;
   isActive: boolean;
   creditDays?: number;
   creditLimit?: string | null;
+  returnDeadlineDays?: number | null;
+  returnWindowStartDays?: number | null;
 }
 
 export interface SupplierInvoiceDue {
@@ -46,6 +55,8 @@ interface LedgerEntry {
   amount: string;
   balanceAfter: string;
   refType: string;
+  creditReference?: string | null;
+  creditNoteDate?: string | null;
   createdAt: string;
 }
 
@@ -54,6 +65,8 @@ export const SuppliersPage: React.FC = () => {
   const isOwner = user?.role === 'owner';
   const [formCreditDays, setFormCreditDays] = useState('0');
   const [formCreditLimit, setFormCreditLimit] = useState('');
+  const [formReturnDeadline, setFormReturnDeadline] = useState('');
+  const [formReturnStart, setFormReturnStart] = useState('');
 
   // Dues modal
   const [duesSupplier, setDuesSupplier] = useState<SupplierRow | null>(null);
@@ -96,6 +109,7 @@ export const SuppliersPage: React.FC = () => {
   const [ledgerSupplier, setLedgerSupplier] = useState<SupplierRow | null>(null);
   const [ledgerEntries, setLedgerEntries] = useState<LedgerEntry[]>([]);
   const [ledgerTotal, setLedgerTotal] = useState(0);
+  const [ledgerAwaiting, setLedgerAwaiting] = useState<AwaitingCredit | null>(null);
   const [ledgerOffset, setLedgerOffset] = useState(0);
   const [isLoadingLedger, setIsLoadingLedger] = useState(false);
 
@@ -142,6 +156,10 @@ export const SuppliersPage: React.FC = () => {
         setFormError('Credit limit must be an amount with at most 2 decimals (leave empty for no limit).');
         return;
       }
+      if ([formReturnDeadline, formReturnStart].some((v) => v.trim() && (!/^\d+$/.test(v.trim()) || Number(v) < 1 || Number(v) > 730))) {
+        setFormError('Return window days must be whole numbers from 1 to 730 (leave empty for the standard window).');
+        return;
+      }
     }
     setIsSaving(true);
     setFormError(null);
@@ -155,6 +173,11 @@ export const SuppliersPage: React.FC = () => {
       if (isOwner) {
         payload.creditDays = Number(formCreditDays);
         payload.creditLimit = formCreditLimit.trim() || null;
+        const deadline = formReturnDeadline.trim() ? Number(formReturnDeadline) : null;
+        const start = formReturnStart.trim() ? Number(formReturnStart) : null;
+        // Only sent when changed, so other edits are not refused because of the global window.
+        if (deadline !== (editing?.returnDeadlineDays ?? null)) payload.returnDeadlineDays = deadline;
+        if (start !== (editing?.returnWindowStartDays ?? null)) payload.returnWindowStartDays = start;
       }
       if (editing) {
         await api.put(`/suppliers/${editing.id}`, payload);
@@ -188,11 +211,12 @@ export const SuppliersPage: React.FC = () => {
     setLedgerOffset(nextOffset);
     setIsLoadingLedger(true);
     try {
-      const res = await api.get<{ total: number; ledger: LedgerEntry[] }>(
+      const res = await api.get<{ total: number; ledger: LedgerEntry[]; awaitingCredit?: AwaitingCredit }>(
         `/suppliers/${s.id}/ledger?limit=20&offset=${nextOffset}`
       );
       setLedgerEntries(res.ledger || []);
       setLedgerTotal(res.total ?? 0);
+      setLedgerAwaiting(res.awaitingCredit ?? null);
     } catch (err) {
       setError(getFriendlyErrorMessage(err, 'Failed to load supplier ledger'));
     } finally {
@@ -266,6 +290,8 @@ export const SuppliersPage: React.FC = () => {
             setFormAddress('');
             setFormCreditDays('0');
             setFormCreditLimit('');
+            setFormReturnDeadline('');
+            setFormReturnStart('');
             setFormError(null);
             setIsFormOpen(true);
           }}
@@ -297,6 +323,9 @@ export const SuppliersPage: React.FC = () => {
               <th className="px-4 py-2.5">Supplier</th>
               <th className="px-3 py-2.5">Phone</th>
               <th className="px-3 py-2.5 text-right">Outstanding Balance</th>
+              <th className="px-3 py-2.5 text-right" title="Returns the supplier has not credited yet, at cost. Not deducted from the balance.">
+                Awaiting credit
+              </th>
               <th className="px-3 py-2.5 text-center">Status</th>
               <th className="px-4 py-2.5 text-right">Actions</th>
             </tr>
@@ -304,14 +333,14 @@ export const SuppliersPage: React.FC = () => {
           <tbody className="divide-y divide-slate-100">
             {isLoading ? (
               <tr>
-                <td colSpan={5} className="px-4 py-8 text-center text-slate-400">
+                <td colSpan={6} className="px-4 py-8 text-center text-slate-400">
                   <Loader2 className="w-4 h-4 animate-spin inline mr-2" />
                   Loading suppliers...
                 </td>
               </tr>
             ) : suppliers.length === 0 ? (
               <tr>
-                <td colSpan={5} className="px-4 py-8 text-center text-slate-400">
+                <td colSpan={6} className="px-4 py-8 text-center text-slate-400">
                   No suppliers found.
                 </td>
               </tr>
@@ -329,6 +358,16 @@ export const SuppliersPage: React.FC = () => {
                       {s.creditDays ?? 0} days credit
                       {s.creditLimit ? ` · limit ${formatMoney(s.creditLimit)}` : ''}
                     </div>
+                  </td>
+                  <td className="px-3 py-2.5 text-right" data-testid="awaiting-credit-cell">
+                    {s.awaitingCredit && s.awaitingCredit.returnCount > 0 ? (
+                      <>
+                        <span className="font-semibold text-amber-800">{formatMoney(s.awaitingCredit.valueAtCost)}</span>
+                        <div className="text-[10px] text-slate-500">{s.awaitingCredit.returnCount} return(s), not deducted</div>
+                      </>
+                    ) : (
+                      '—'
+                    )}
                   </td>
                   <td className="px-3 py-2.5 text-center">
                     <span
@@ -381,6 +420,8 @@ export const SuppliersPage: React.FC = () => {
                         setFormAddress(s.address || '');
                         setFormCreditDays(String(s.creditDays ?? 0));
                         setFormCreditLimit(s.creditLimit ?? '');
+                        setFormReturnDeadline(s.returnDeadlineDays ? String(s.returnDeadlineDays) : '');
+                        setFormReturnStart(s.returnWindowStartDays ? String(s.returnWindowStartDays) : '');
                         setFormError(null);
                         setIsFormOpen(true);
                       }}
@@ -463,6 +504,30 @@ export const SuppliersPage: React.FC = () => {
                       placeholder="No limit"
                       value={formCreditLimit}
                       onChange={(e) => setFormCreditLimit(e.target.value)}
+                      className="w-full px-3 py-1.5 border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="supplier-return-start" className="block font-semibold text-slate-700 mb-1">Returns from (days before expiry)</label>
+                    <input
+                      id="supplier-return-start"
+                      type="text"
+                      inputMode="numeric"
+                      placeholder="Standard"
+                      value={formReturnStart}
+                      onChange={(e) => setFormReturnStart(e.target.value)}
+                      className="w-full px-3 py-1.5 border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="supplier-return-deadline" className="block font-semibold text-slate-700 mb-1">Return deadline (days before expiry)</label>
+                    <input
+                      id="supplier-return-deadline"
+                      type="text"
+                      inputMode="numeric"
+                      placeholder="Standard"
+                      value={formReturnDeadline}
+                      onChange={(e) => setFormReturnDeadline(e.target.value)}
                       className="w-full px-3 py-1.5 border border-slate-300 rounded-lg"
                     />
                   </div>
@@ -550,6 +615,12 @@ export const SuppliersPage: React.FC = () => {
               </button>
             </div>
             <div className="p-4 overflow-y-auto text-xs space-y-3">
+              {!isLoadingLedger && ledgerAwaiting && ledgerAwaiting.returnCount > 0 && (
+                <p data-testid="ledger-awaiting-credit" className="text-amber-900 bg-amber-50 border border-amber-300 rounded px-3 py-2">
+                  Awaiting credit: <strong>{formatMoney(ledgerAwaiting.valueAtCost)}</strong> at cost for {ledgerAwaiting.returnCount} return(s).
+                  Not deducted from the balance until the credit note is recorded.
+                </p>
+              )}
               {isLoadingLedger ? (
                 <div className="py-6 text-center text-slate-400">Loading ledger...</div>
               ) : ledgerEntries.length === 0 ? (
@@ -569,7 +640,15 @@ export const SuppliersPage: React.FC = () => {
                       {ledgerEntries.map((l) => (
                         <tr key={l.id}>
                           <td className="px-3 py-2">{new Date(l.createdAt).toLocaleString()}</td>
-                          <td className="px-3 py-2 font-mono">{l.entryType}</td>
+                          <td className="px-3 py-2 font-mono">
+                            {l.entryType}
+                            {l.creditReference && (
+                              <div className="font-sans text-slate-500">
+                                Credit note {l.creditReference}
+                                {l.creditNoteDate ? ` (${l.creditNoteDate})` : ''}
+                              </div>
+                            )}
+                          </td>
                           <td className="px-3 py-2 text-right font-semibold">{formatMoney(l.amount)}</td>
                           <td className="px-3 py-2 text-right font-bold">{formatMoney(l.balanceAfter)}</td>
                         </tr>

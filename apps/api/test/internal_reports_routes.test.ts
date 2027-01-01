@@ -288,6 +288,67 @@ describe('Internal report route /api/internal/reports/monthly', () => {
     });
   });
 
+  describe('frozen contract', () => {
+    // The agent parses this payload with extra="forbid" (apps/agent/app/schemas/report.py), so one new,
+    // missing or renamed key breaks the monthly email. Order is part of it: the JSON must not change.
+    // See docs/phase-3-report-contract.md. New data goes in a NEW endpoint, never here.
+    const period = ['from', 'to'];
+    const summary = { period, keys: 'grossSales returns netSales cogs cogsBeforeReturns returnedCogs grossProfit marginPercent billCount averageBill taxCollected taxRefunded netTaxCollected' };
+    const change = ['current', 'previous', 'change', 'changePercent'];
+    const bucket = ['batchCount', 'quantity', 'valueAtCost'];
+    const ageing = ['0_30', '31_60', '61_90', 'over_90'];
+    const product = 'productId name genericName category quantitySold quantityReturned netQuantity grossSales returns netSales cogs grossProfit marginPercent billCount'.split(' ');
+    const under = (path: string, keys: string[]) => keys.map((k) => `${path}.${k}`);
+    const nested = (path: string, keys: string[], inner: string[]) => keys.flatMap((k) => [`${path}.${k}`, ...under(`${path}.${k}`, inner)]);
+    const summaryAt = (path: string) => [path, `${path}.period`, ...under(`${path}.period`, summary.period), ...under(path, summary.keys.split(' '))];
+    const EXPECTED = [
+      'month', 'previousMonth', 'period', ...under('period', period), 'previousPeriod', ...under('previousPeriod', period),
+      'isCurrentMonth', 'currency', 'timezone',
+      'sales', ...summaryAt('sales.current'), ...summaryAt('sales.previous'),
+      'sales.change', ...nested('sales.change', 'grossSales returns netSales cogs grossProfit taxCollected billCount averageBill marginPercent'.split(' '), change),
+      'topProducts', 'topProducts.limit', 'topProducts.byQuantity', ...under('topProducts.byQuantity[]', product), 'topProducts.byProfit', ...under('topProducts.byProfit[]', product),
+      'categories', 'categories.categories',
+      ...under('categories.categories[]', 'category productCount grossSales returns netSales cogs grossProfit marginPercent sharePercent'.split(' ')),
+      'categories.totals', ...under('categories.totals', 'grossSales returns netSales cogs grossProfit marginPercent'.split(' ')),
+      'inventoryRisk', 'inventoryRisk.asOf',
+      'inventoryRisk.expiring', ...nested('inventoryRisk.expiring', ['days0to30', 'days31to60', 'days61to90'], bucket),
+      'inventoryRisk.cumulative', ...nested('inventoryRisk.cumulative', ['within30', 'within60', 'within90'], bucket),
+      'inventoryRisk.expired', ...under('inventoryRisk.expired', bucket),
+      'inventoryRisk.lowStock', ...under('inventoryRisk.lowStock', ['productCount', 'outOfStockCount', 'valueAtCost']),
+      'slowMovers', ...under('slowMovers', ['asOf', 'days', 'slowCoverDays', 'deadCount', 'slowCount', 'deadValueAtCost', 'slowValueAtCost']),
+      'creditOutstanding', ...under('creditOutstanding', ['asOf', 'customerCount', 'overLimitCount', 'balance', 'ageing']),
+      ...under('creditOutstanding.ageing', ageing), 'creditOutstanding.unappliedCredit',
+      'supplierDues', ...under('supplierDues', ['asOf', 'supplierCount', 'outstandingBalance', 'ageing']),
+      ...under('supplierDues.ageing', ageing), ...under('supplierDues', ['unappliedCredit', 'overdueAmount', 'dueIn7DaysAmount'])
+    ];
+    /** Every key path in serialized order; list items are collapsed to `[]`. */
+    function keyPaths(value: unknown, path = '', out: string[] = []): string[] {
+      if (Array.isArray(value)) value.forEach((v) => keyPaths(v, `${path}[]`, out));
+      else if (value && typeof value === 'object') {
+        for (const [k, v] of Object.entries(value)) {
+          const p = path ? `${path}.${k}` : k;
+          if (!out.includes(p)) out.push(p);
+          keyPaths(v, p, out);
+        }
+      }
+      return out;
+    }
+
+    it('the monthly payload has exactly the documented keys, in the documented order', async () => {
+      const c = await pool.connect();
+      try {
+        await c.query('BEGIN');
+        await createReportFixture(c);
+        const report = await buildMonthlyReport('2024-02', c);
+        expect(report.topProducts.byProfit.length).toBeGreaterThan(0);
+        expect(keyPaths(JSON.parse(JSON.stringify(report)))).toEqual(EXPECTED);
+      } finally {
+        await c.query('ROLLBACK');
+        c.release();
+      }
+    });
+  });
+
   describe('audit', () => {
     it('writes an INTERNAL_REPORT_ACCESSED entry with no user and no token', async () => {
       const marker = new Date();

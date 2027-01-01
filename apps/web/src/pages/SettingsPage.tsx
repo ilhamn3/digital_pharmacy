@@ -29,8 +29,48 @@ export const STRUCTURED_KEYS = [
   'customer_return_window_days',
   'block_over_supplier_limit',
   'shop_details',
-  'receipt_settings'
+  'receipt_settings',
+  'supplier_return_window_start_days',
+  'supplier_return_urgent_days',
+  'supplier_return_deadline_days'
 ] as const;
+
+export interface ReturnWindowForm {
+  start: string;
+  urgent: string;
+  deadline: string;
+}
+
+/** start > urgent >= deadline >= 1, whole days. */
+export function validateReturnWindowForm(f: ReturnWindowForm): string | null {
+  const values = [f.start, f.urgent, f.deadline].map((v) => v.trim());
+  if (values.some((v) => !/^\d+$/.test(v) || Number(v) < 1 || Number(v) > 730)) {
+    return 'Supplier return days must be whole numbers from 1 to 730.';
+  }
+  const [start, urgent, deadline] = values.map(Number);
+  if (urgent < deadline) return 'Urgent days cannot be less than the supplier return deadline.';
+  if (start <= urgent) return 'The supplier return window must start earlier (more days) than urgent days.';
+  return null;
+}
+
+/**
+ * The server checks the rule on every single save, so the three keys are sent in an order that is
+ * valid at each step: widen the window first, then move urgent, then narrow it.
+ */
+export function orderReturnWindowUpdates(from: ReturnWindowForm, to: ReturnWindowForm): Array<[string, { days: number }]> {
+  const start: [string, { days: number }] = ['supplier_return_window_start_days', { days: Number(to.start) }];
+  const urgent: [string, { days: number }] = ['supplier_return_urgent_days', { days: Number(to.urgent) }];
+  const deadline: [string, { days: number }] = ['supplier_return_deadline_days', { days: Number(to.deadline) }];
+  const widenStart = Number(to.start) >= Number(from.start);
+  const widenDeadline = Number(to.deadline) <= Number(from.deadline);
+  return [
+    ...(widenStart ? [start] : []),
+    ...(widenDeadline ? [deadline] : []),
+    urgent,
+    ...(widenStart ? [] : [start]),
+    ...(widenDeadline ? [] : [deadline])
+  ];
+}
 
 interface BusinessForm {
   taxRate: string;
@@ -71,7 +111,17 @@ function formFromSettings(list: SettingItem[]): BusinessForm {
   };
 }
 
+function returnWindowFromSettings(list: SettingItem[]): ReturnWindowForm {
+  const days = (k: string, fallback: number) => String(list.find((s) => s.key === k)?.value?.days ?? fallback);
+  return {
+    start: days('supplier_return_window_start_days', 90),
+    urgent: days('supplier_return_urgent_days', 70),
+    deadline: days('supplier_return_deadline_days', 60)
+  };
+}
+
 export const SettingsPage: React.FC = () => {
+  const [returnWindow, setReturnWindow] = useState<ReturnWindowForm>({ start: '90', urgent: '70', deadline: '60' });
   const [form, setForm] = useState<BusinessForm | null>(null);
   const [isSavingForm, setIsSavingForm] = useState(false);
   const [settings, setSettings] = useState<SettingItem[]>([]);
@@ -94,6 +144,7 @@ export const SettingsPage: React.FC = () => {
       }
       setDrafts(initialDrafts);
       setForm(formFromSettings(list));
+      setReturnWindow(returnWindowFromSettings(list));
     } catch (err) {
       setError(getFriendlyErrorMessage(err, 'Failed to load settings'));
     } finally {
@@ -146,7 +197,7 @@ export const SettingsPage: React.FC = () => {
     if (!form) return;
     setError(null);
     setStatusMessage(null);
-    const invalid = validateBusinessForm(form);
+    const invalid = validateBusinessForm(form) ?? validateReturnWindowForm(returnWindow);
     if (invalid) {
       setError(invalid);
       return;
@@ -168,7 +219,8 @@ export const SettingsPage: React.FC = () => {
           vat_registration_no: form.vatRegistrationNo
         }
       ],
-      ['receipt_settings', { ...current('receipt_settings'), footer: form.receiptFooter }]
+      ['receipt_settings', { ...current('receipt_settings'), footer: form.receiptFooter }],
+      ...orderReturnWindowUpdates(returnWindowFromSettings(settings), returnWindow)
     ];
     // Only send keys that exist and actually changed (each PUT is its own audited change).
     const changed = updates.filter(
@@ -269,6 +321,33 @@ export const SettingsPage: React.FC = () => {
               {field('Loose price rounding (Rs.)', 'looseStep', { inputMode: 'decimal' })}
               {field('Customer return window (days)', 'returnWindowDays', { inputMode: 'numeric' })}
             </div>
+            <fieldset className="border border-slate-200 rounded p-3 space-y-2">
+              <legend className="px-1 text-[11px] font-bold text-slate-700">Near-expiry returns to suppliers (days before expiry)</legend>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {(
+                  [
+                    ['Start listing at', 'start'],
+                    ['Urgent from', 'urgent'],
+                    ['Supplier deadline', 'deadline']
+                  ] as const
+                ).map(([label, key]) => (
+                  <label key={key} className="block text-[11px] font-semibold text-slate-600">
+                    {label}
+                    <input
+                      aria-label={label}
+                      inputMode="numeric"
+                      value={returnWindow[key]}
+                      onChange={(e) => setReturnWindow((w) => ({ ...w, [key]: e.target.value }))}
+                      className="mt-1 w-full px-2 py-1.5 border border-slate-300 rounded text-xs font-normal text-slate-900"
+                    />
+                  </label>
+                ))}
+              </div>
+              <p className="text-[11px] text-slate-500">
+                Start must be more than urgent, and urgent at least the deadline. A supplier can have its own window on the Suppliers page.
+                This only lists stock; it never blocks selling.
+              </p>
+            </fieldset>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {toggle('Prices include VAT', 'pricesIncludeTax', 'On: shelf prices already contain VAT (VAT is shown inside the total). Off: VAT is added on top.')}
               {toggle('Block purchases over supplier credit limit', 'blockOverSupplierLimit', 'Off: a GRN over the limit is saved with a warning. On: it is refused.')}

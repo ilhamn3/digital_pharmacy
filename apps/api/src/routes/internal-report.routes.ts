@@ -5,6 +5,7 @@ import { pool } from '../db/pool.js';
 import { requireAgentToken, requireInternalNetwork } from '../middleware/internal-auth.js';
 import { getClientIp } from '../middleware/auth.js';
 import { logAudit } from '../services/audit.service.js';
+import { ExpiringStockReport, ExpiryGroupTotal, getExpiringStock } from '../services/expiry-returns.service.js';
 import {
   CategoryReport,
   CreditOutstandingReport,
@@ -35,6 +36,8 @@ import {
  * Responses carry aggregated figures only. Each section is built from an explicit field list, so a
  * field added to a report service later does not reach the agent until it is added here: no
  * customer or supplier rows, names or phones, and no prescription patient or doctor names.
+ * Exception (Step 8d): /expiry-alerts lists batches with the supplier NAME, because the alert tells
+ * the owner which supplier to send them to. Still no customer data, ids, phones or balances.
  */
 const router = Router();
 
@@ -241,6 +244,65 @@ router.get('/monthly', async (req: Request, res: Response) => {
     // Never log the token, query values or row data.
     console.error('Internal monthly report failed:', error instanceof Error ? error.message : error);
     return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to build the monthly report' });
+  }
+});
+
+/** How many batches the expiry alert lists; `groups` always counts all of them. */
+export const EXPIRY_ALERT_ITEM_LIMIT = 50;
+
+const pickGroup = (g: ExpiryGroupTotal) => ({ batchCount: g.batchCount, quantity: g.quantity, valueAtCost: g.valueAtCost });
+
+const pickExpiryAlerts = (r: ExpiringStockReport) => ({
+  asOf: r.asOf,
+  currency: 'LKR',
+  timezone: 'Asia/Colombo',
+  settings: { startDays: r.settings.startDays, urgentDays: r.settings.urgentDays, deadlineDays: r.settings.deadlineDays },
+  groups: {
+    returnWindow: pickGroup(r.groups.return_window),
+    urgent: pickGroup(r.groups.urgent),
+    pastDeadline: pickGroup(r.groups.past_deadline),
+    expired: pickGroup(r.groups.expired)
+  },
+  itemLimit: r.limit,
+  totalItems: r.total,
+  items: r.items.map((i) => ({
+    group: i.group,
+    productName: i.productName,
+    batchNo: i.batchNo,
+    expiryDate: i.expiryDate,
+    daysToExpiry: i.daysToExpiry,
+    daysToReturnDeadline: i.daysToReturnDeadline,
+    quantity: i.quantity,
+    valueAtCost: i.valueAtCost,
+    supplierName: i.supplierName,
+    supplierReturnOpen: i.supplierReturnOpen
+  }))
+});
+
+/**
+ * GET /api/internal/reports/expiry-alerts  (Step 8d, for the future weekly alert email)
+ * Takes no parameters. Contract: docs/phase-3-expiry-alerts-contract.md.
+ */
+router.get('/expiry-alerts', async (req: Request, res: Response) => {
+  if (Object.keys(req.query).length > 0) {
+    return res.status(400).json({ error: 'VALIDATION_ERROR', message: 'This report takes no parameters' });
+  }
+  try {
+    const report = pickExpiryAlerts(await getExpiringStock({ order: 'urgency', limit: EXPIRY_ALERT_ITEM_LIMIT }));
+    // Fail closed: no audit row, no data.
+    await logAudit({
+      userId: null,
+      action: 'INTERNAL_REPORT_ACCESSED',
+      entity: 'report',
+      entityId: 'expiry-alerts',
+      afterState: { report: 'expiry-alerts', asOf: report.asOf, caller: 'agent-service' },
+      ipAddress: getClientIp(req)
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json(report);
+  } catch (error) {
+    console.error('Internal expiry alerts report failed:', error instanceof Error ? error.message : error);
+    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to build the expiry alerts report' });
   }
 });
 
