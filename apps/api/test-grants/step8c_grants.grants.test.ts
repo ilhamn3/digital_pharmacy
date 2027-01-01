@@ -11,7 +11,7 @@ import * as dateUtils from '../src/utils/date.js';
  * Step 8c fix pass: REAL ROLE GRANT TEST.
  *
  * Runs only via `npm run test:grants`, which resets pharmacy_test with ONLY the privileges that
- * migrations 001-012 grant (no broad test GRANTs), exactly like production. The API connects as
+ * the migrations (001-014) grant (no broad test GRANTs), exactly like production. The API connects as
  * pharmacy_app and every Step 8c flow is exercised through HTTP. Test fixtures that the app itself
  * never writes (a sale dated 15 days ago) are inserted with the admin connection, so a missing
  * grant can only be hidden by the app's own code paths, never by the test.
@@ -297,6 +297,90 @@ describe('Step 8c grants: pharmacy_app with migration grants only', () => {
     ok(await api('GET', '/api/v1/supplier-returns/pending?status=all', 'owner'), 200);
   });
 
+  it('Step 8d: settings, supplier window, credit note over two shipments, expiring list, internal alerts', async () => {
+    ok(await api('PUT', '/api/v1/settings/supplier_return_urgent_days', 'owner', { value: { days: 75 } }), 200);
+    ok(await api('PUT', '/api/v1/settings/supplier_return_urgent_days', 'owner', { value: { days: 70 } }), 200);
+    ok(await api('PUT', `/api/v1/suppliers/${supplierId}`, 'owner', { returnDeadlineDays: 50, returnWindowStartDays: 100 }), 200);
+
+    const shipments: string[] = [];
+    for (const qty of [2, 1]) {
+      const { saleId, saleItemId } = await oldSale(qty, '1.5000');
+      const r = await api('POST', `/api/v1/sales/${saleId}/returns`, 'owner', {
+        idempotencyKey: randomUUID(), refundMethod: 'cash', reason: 'Customer return', lateReturnReason: 'Late', items: [{ saleItemId, quantity: qty }]
+      });
+      ok(r, 201);
+      const row = await pool.query(`SELECT id FROM pending_supplier_returns WHERE sales_return_item_id = $1`, [r.body.salesReturn.items[0].id]);
+      const sent = await api('POST', '/api/v1/supplier-returns/pending/send', 'pharmacist', {
+        pendingIds: [row.rows[0].id], supplierId, reason: 'Late', idempotencyKey: randomUUID()
+      });
+      ok(sent, 201);
+      shipments.push(sent.body.supplierReturn.id);
+    }
+    const creditable = await api('GET', `/api/v1/supplier-returns/creditable?supplierId=${supplierId}`, 'pharmacist');
+    ok(creditable, 200);
+    expect(creditable.body.totalValueAtCost).toBe('4.50');
+    const note = await api('POST', '/api/v1/supplier-credit-notes', 'pharmacist', {
+      supplierId, creditNoteNumber: `CN-8D-${uniq()}`, creditNoteDate: today(), totalAmount: '4.50', idempotencyKey: randomUUID(),
+      allocations: [{ supplierReturnId: shipments[0], amount: '3.00' }, { supplierReturnId: shipments[1], amount: '1.50' }]
+    });
+    ok(note, 201);
+    ok(await api('GET', '/api/v1/supplier-credit-notes', 'owner'), 200);
+
+    // Returns from stock: created, credited with a different amount, written off.
+    const stockReturn = async () => {
+      const b = await pool.query(`SELECT id FROM batches WHERE current_quantity >= 1 AND is_active LIMIT 1`);
+      const r = await api('POST', '/api/v1/supplier-returns', 'pharmacist', {
+        supplierId, reason: 'Near expiry', items: [{ batchId: b.rows[0].id, quantity: 1, unitCost: 2 }], idempotencyKey: randomUUID()
+      });
+      ok(r, 201);
+      return r.body.supplierReturn.id as string;
+    };
+    const payable = async () => (await pool.query(`SELECT outstanding_balance::text AS b FROM suppliers WHERE id = $1`, [supplierId])).rows[0].b as string;
+    const before = await payable();
+    const [credited, refused] = [await stockReturn(), await stockReturn()];
+    expect(await payable()).toBe(before);
+    ok(await api('POST', '/api/v1/supplier-returns/pending/credit', 'pharmacist', { supplierReturnId: credited, amount: '1.75', reference: 'CN-GS', idempotencyKey: randomUUID() }), 201);
+    expect(await payable()).toBe(new Decimal(before).minus('1.75').toFixed(2));
+    ok(await api('POST', `/api/v1/supplier-returns/${refused}/write-off`, 'owner', { reason: 'Supplier refused' }), 200);
+    ok(await api('GET', '/api/v1/supplier-returns', 'owner'), 200);
+    ok(await api('GET', '/api/v1/suppliers', 'pharmacist'), 200);
+    ok(await api('GET', `/api/v1/supplier-credit-notes/${note.body.creditNote.id}`, 'owner'), 200);
+    ok(await api('GET', `/api/v1/suppliers/${supplierId}/ledger`, 'owner'), 200);
+    ok(await api('GET', '/api/v1/supplier-returns/expiring', 'pharmacist'), 200);
+    ok(await api('GET', '/api/v1/supplier-returns/expiring/summary', 'pharmacist'), 200);
+
+    const saved = process.env.AGENT_SERVICE_TOKEN;
+    process.env.AGENT_SERVICE_TOKEN = `grants-test-${randomUUID()}`;
+    try {
+      const res = await fetch(`${baseUrl}/api/internal/reports/expiry-alerts`, { headers: { Authorization: `Bearer ${process.env.AGENT_SERVICE_TOKEN}` } });
+      expect(res.status).toBe(200);
+    } finally {
+      if (saved === undefined) delete process.env.AGENT_SERVICE_TOKEN;
+      else process.env.AGENT_SERVICE_TOKEN = saved;
+    }
+  });
+
+  it('Step 8d: the triggers stop even the table owner from changing a credit note', async () => {
+    for (const table of ['supplier_credit_notes', 'supplier_credit_note_allocations', 'supplier_return_write_offs']) {
+      const id = (await admin.query(`SELECT id FROM ${table} LIMIT 1`)).rows[0].id;
+      for (const sql of [`UPDATE ${table} SET id = id WHERE id = '${id}'`, `DELETE FROM ${table} WHERE id = '${id}'`, `TRUNCATE ${table} CASCADE`]) {
+        const err = await admin.query(sql).then(() => null, (e) => e);
+        expect(err?.code, sql).toBe('P0001'); // RAISE EXCEPTION, not a privilege or FK error
+      }
+      const agent = await admin.query(`SELECT has_table_privilege('pharmacy_agent', $1, 'SELECT') AS p`, [table]);
+      expect(agent.rows[0].p).toBe(false);
+    }
+    // The commit-time check, for an allocation added later.
+    const note = (await admin.query(`SELECT id, supplier_id FROM supplier_credit_notes LIMIT 1`)).rows[0];
+    const other = (await admin.query(
+      `SELECT r.id FROM supplier_returns r WHERE NOT EXISTS (SELECT 1 FROM supplier_credit_note_allocations a WHERE a.supplier_return_id = r.id) LIMIT 1`
+    )).rows[0];
+    const err = await admin
+      .query(`INSERT INTO supplier_credit_note_allocations (credit_note_id, supplier_return_id, allocated_amount, value_at_cost) VALUES ($1, $2, 1, 1)`, [note.id, other.id])
+      .then(() => null, (e) => e);
+    expect(err?.message).toMatch(/do not equal the total/);
+  });
+
   it('customer opening balances import: dry run and commit (owner)', async () => {
     const phone = `07${Math.floor(10000000 + Math.random() * 89999999)}`;
     const csv = `customer_name,phone,opening_balance,as_of_date,credit_limit\r\nGR Customer ${uniq()},${phone},1250.50,${today()},2000\r\n`;
@@ -345,6 +429,9 @@ describe('Step 8c grants: pharmacy_app with migration grants only', () => {
     'sales_return_items',
     'supplier_return_items',
     'supplier_return_credits',
+    'supplier_credit_notes',
+    'supplier_credit_note_allocations',
+    'supplier_return_write_offs',
     'customer_opening_balance_imports'
   ];
 
@@ -377,7 +464,7 @@ describe('Step 8c grants: pharmacy_app with migration grants only', () => {
       }
     }
     // Step 8c tables are protected by privilege, not only by triggers.
-    for (const table of ['supplier_return_credits', 'customer_opening_balance_imports']) {
+    for (const table of ['supplier_return_credits', 'supplier_credit_notes', 'supplier_credit_note_allocations', 'customer_opening_balance_imports']) {
       for (const priv of ['UPDATE', 'DELETE', 'TRUNCATE']) {
         const r = await admin.query(`SELECT has_table_privilege('pharmacy_app', $1, $2) AS p`, [table, priv]);
         expect(r.rows[0].p, `${priv} on ${table}`).toBe(false);

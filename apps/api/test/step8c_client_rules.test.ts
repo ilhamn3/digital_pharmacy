@@ -560,13 +560,7 @@ describe('Step 8c: client business rules', () => {
       expect(c2.body.supplierReturn.credit).toMatchObject({ amount: '5.50', valueAtCost: '4.00', difference: '1.50' });
       expect(await supplierBalance(supplierId)).toBe('476.50');
 
-      // Only queue shipments take a credit here.
-      const direct = await pool.query(`SELECT id FROM supplier_returns WHERE source IS DISTINCT FROM 'pending_queue' LIMIT 1`);
-      if (direct.rows.length > 0) {
-        const r = await credit('owner', direct.rows[0].id, '1.00');
-        expect(r.status).toBe(400);
-        expect(r.body.error).toBe('NOT_A_QUEUE_RETURN');
-      }
+      // Returns from stock take a credit here too since Step 8d: see step8d_credit_notes_expiry.test.ts.
     });
 
     it('supplier refused: write-off from "sent to supplier" (owner only), no ledger entry; partial write-off then credit', async () => {

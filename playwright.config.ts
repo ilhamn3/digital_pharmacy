@@ -24,7 +24,7 @@ export default defineConfig({
       env: {
         NODE_ENV: 'test',
         PLAYWRIGHT: 'true',
-        DATABASE_URL: 'postgres://pharmacy_app:pharmacy_app_pass@localhost:5433/pharmacy_test'
+        DATABASE_URL: process.env.E2E_DATABASE_URL || 'postgres://pharmacy_app:pharmacy_app_pass@localhost:5433/pharmacy_test'
       }
     },
     {

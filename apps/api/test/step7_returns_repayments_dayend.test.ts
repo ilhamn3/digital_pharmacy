@@ -631,7 +631,7 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
       expect(cashierRes.status).toBe(403);
     });
 
-    it('reduces stock via supplier_return movement and updates supplier_ledger return_debit, enforcing stock limits', async () => {
+    it('reduces stock via supplier_return movement and leaves the supplier ledger for the credit, enforcing stock limits', async () => {
       const supplier = await createTestSupplier({ outstandingBalance: '1000.00' });
       const prodId = await createTestProduct();
       const batchId = await createTestBatch(prodId, { initialQty: 15, costPrice: 50.00 });
@@ -677,19 +677,15 @@ describe('Step 7: Returns, Customer Repayments, Day-End Close & Invariant Tests'
       expect(movCheck.rows[0].movement_type).toBe('supplier_return');
       expect(parseFloat(movCheck.rows[0].qty_change)).toBe(-10);
 
-      // Verify supplier ledger row: return_debit of -500 reduces outstanding balance from 1000 to 500
+      // Step 8d: no ledger row and no balance change until the supplier's credit is recorded
       const suppLedger = await pool.query(
         `SELECT * FROM supplier_ledger WHERE supplier_id = $1 AND ref_id = $2`,
         [supplier.id, retData.supplierReturn.id]
       );
-      expect(suppLedger.rows.length).toBe(1);
-      expect(suppLedger.rows[0].entry_type).toBe('return_debit');
-      expect(parseFloat(suppLedger.rows[0].amount)).toBe(-500.00);
-      expect(parseFloat(suppLedger.rows[0].balance_after)).toBe(500.00);
-
-      // Verify supplier outstanding_balance was updated to 500.00
+      expect(suppLedger.rows.length).toBe(0);
+      expect(retData.supplierReturn.creditStatus).toBe('awaiting_credit');
       const suppCheck = await pool.query('SELECT outstanding_balance FROM suppliers WHERE id = $1', [supplier.id]);
-      expect(parseFloat(suppCheck.rows[0].outstanding_balance)).toBe(500.00);
+      expect(parseFloat(suppCheck.rows[0].outstanding_balance)).toBe(1000.00);
     });
   });
 
