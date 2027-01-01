@@ -686,7 +686,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
         {
           productId: multiBatchProductId,
           batchNo: b1No,
-          expiryDate: '2027-01-01',
+          expiryDate: '2098-01-01',
           packsReceived: 3,
           packCost: 5.00,
           packSize: 1,
@@ -695,7 +695,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
         {
           productId: multiBatchProductId,
           batchNo: b2No,
-          expiryDate: '2027-02-01',
+          expiryDate: '2098-02-01',
           packsReceived: 4,
           packCost: 6.00,
           packSize: 1,
@@ -704,7 +704,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
         {
           productId: multiBatchProductId,
           batchNo: b3No,
-          expiryDate: '2027-03-01',
+          expiryDate: '2098-03-01',
           packsReceived: 5,
           packCost: 7.00,
           packSize: 1,
@@ -1714,7 +1714,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
       await createGrn([{
         productId: prod,
         batchNo: `PCP-B1-${Date.now()}`,
-        expiryDate: '2027-12-31',
+        expiryDate: '2099-12-31',
         packsReceived: 10,
         packCost: 25.00,
         packSize: 1,
@@ -1738,7 +1738,7 @@ describe('Step 5: Core POS Billing Backend Integration Tests', () => {
       await createGrn([{
         productId: prod,
         batchNo: `PCP-B2-${Date.now()}`,
-        expiryDate: '2026-12-31', // Earlier expiry -> FEFO selects this first!
+        expiryDate: '2099-06-30', // Earlier expiry -> FEFO selects this first!
         packsReceived: 15,
         packCost: 35.00,
         packSize: 1,

@@ -216,7 +216,7 @@ describe('Report routes /api/v1/reports', () => {
 
       const risk = (await csvOf('/inventory-risk/export.csv')).text;
       expect(risk).toContain(TAMIL_PRODUCT);
-      expect(risk).toContain('Expiring 0-30 days');
+      expect(risk).toContain('Expiring 1-30 days');
     });
 
     it('stock valuation CSV totals row matches the JSON totals', async () => {

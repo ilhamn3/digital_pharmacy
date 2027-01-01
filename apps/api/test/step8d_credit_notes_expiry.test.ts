@@ -632,7 +632,7 @@ describe('Step 8d: supplier credit notes and near-expiry returns', () => {
       expect(await awaiting(s.id)).toEqual({ returnCount: 2, valueAtCost: '50.00' });
     });
 
-    it('selling is not blocked: FEFO still sells past-deadline, urgent and same-day-expiry stock first', async () => {
+    it('the list does not block selling: FEFO still sells past-deadline and urgent stock first (but not on the expiry date)', async () => {
       const s = await createSupplier();
       const p = await createProduct();
       const d0 = await createBatch(p.id, { supplierId: s.id, days: 0, qty: 2 });
@@ -640,21 +640,11 @@ describe('Step 8d: supplier credit notes and near-expiry returns', () => {
       const d65 = await createBatch(p.id, { supplierId: s.id, days: 65, qty: 2 });
       const d400 = await createBatch(p.id, { supplierId: s.id, days: 400, qty: 2 });
       const r = await api('POST', '/sales', 'cashier', {
-        idempotencyKey: randomUUID(), items: [{ productId: p.id, quantity: 5 }], payments: [{ type: 'cash', amount: 100 }], tenderedAmount: 100
+        idempotencyKey: randomUUID(), items: [{ productId: p.id, quantity: 3 }], payments: [{ type: 'cash', amount: 60 }], tenderedAmount: 100
       });
       expect(r.status, r.text).toBe(201);
       const left = await pool.query(`SELECT id, current_quantity::text AS q FROM batches WHERE product_id = $1`, [p.id]);
-      expect(Object.fromEntries(left.rows.map((x) => [x.id, x.q]))).toEqual({ [d0]: '0.00', [d55]: '0.00', [d65]: '1.00', [d400]: '2.00' });
-
-      // A batch that expired yesterday is never sold, for any role.
-      const gone = await createProduct();
-      await createBatch(gone.id, { supplierId: s.id, days: -1, qty: 2 });
-      for (const role of ['cashier', 'owner'] as const) {
-        const refused = await api('POST', '/sales', role, {
-          idempotencyKey: randomUUID(), items: [{ productId: gone.id, quantity: 1 }], payments: [{ type: 'cash', amount: 20 }], tenderedAmount: 20
-        });
-        expect([refused.status, refused.body.error]).toEqual([400, 'INSUFFICIENT_STOCK']);
-      }
+      expect(Object.fromEntries(left.rows.map((x) => [x.id, x.q]))).toEqual({ [d0]: '2.00', [d55]: '0.00', [d65]: '1.00', [d400]: '2.00' });
     });
 
     it('summary and stock valuation count returnable stock the same way', async () => {

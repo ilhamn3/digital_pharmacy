@@ -188,7 +188,7 @@ describe('Sales history seed generator (dev only)', () => {
           WHERE ${rangeSales})
         SELECT count(*)::int AS violations
         FROM x JOIN batches o ON o.product_id = x.product_id AND o.id <> x.batch_id
-          AND o.created_at <= x.t AND o.expiry_date >= x.d
+          AND o.created_at <= x.t AND o.expiry_date > x.d
           AND (o.expiry_date < x.e OR (o.expiry_date = x.e AND o.id < x.batch_id))
         WHERE NOT EXISTS (SELECT 1 FROM sale_items s2 WHERE s2.sale_id = x.sale_id AND s2.batch_id = o.id)
           AND (SELECT COALESCE(sum(qty_change), 0) FROM stock_movements m WHERE m.batch_id = o.id AND m.created_at < x.t) > 0`);
