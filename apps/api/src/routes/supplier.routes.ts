@@ -6,6 +6,8 @@ import { requireRoles } from '../middleware/rbac.js';
 import { logAudit, logAuditWithClient } from '../services/audit.service.js';
 import { AuthenticatedRequest } from '../types/auth.js';
 import { getColomboDateFormatted } from '../utils/date.js';
+import { loadReturnWindow } from '../services/expiry-returns.service.js';
+import { getAwaitingCredit, NO_AWAITING_CREDIT } from '../services/supplier-return-credit.service.js';
 import { getSupplierInvoicesDue, ReportParamsError } from '../services/reports/index.js';
 
 const router = Router();
@@ -25,13 +27,38 @@ const TERMS_OWNER_ONLY = {
   message: 'Only the owner can set supplier credit terms (credit days and credit limit).'
 };
 
+// Step 8d: the supplier's own return window (days before expiry); null = use the global settings.
+const returnDaysSchema = (min: number) => z.number().int('Must be a whole number of days').min(min).max(730);
+
+const RETURN_WINDOW_OWNER_ONLY = {
+  error: 'FORBIDDEN',
+  message: 'Only the owner can set how long before expiry a supplier accepts returns.'
+};
+
+/** The supplier's window after falling back to the global settings must still open before it closes. */
+async function returnWindowError(
+  db: Parameters<typeof loadReturnWindow>[0],
+  deadlineDays: number | null,
+  startDays: number | null
+): Promise<string | null> {
+  if (deadlineDays === null && startDays === null) return null;
+  const global = await loadReturnWindow(db);
+  const deadline = deadlineDays ?? global.deadlineDays;
+  const start = startDays ?? global.startDays;
+  return start > deadline
+    ? null
+    : `The return window must start (${start} days before expiry) earlier than the supplier's deadline (${deadline} days before expiry).`;
+}
+
 const createSupplierSchema = z.object({
   name: z.string().min(1, 'Supplier name is required'),
   phone: z.string().optional().nullable(),
   address: z.string().optional().nullable(),
   outstandingBalance: z.number().min(0, 'Outstanding balance cannot be negative').default(0),
   creditDays: creditDaysSchema.optional(),
-  creditLimit: creditLimitSchema.optional().nullable()
+  creditLimit: creditLimitSchema.optional().nullable(),
+  returnDeadlineDays: returnDaysSchema(1).optional().nullable(),
+  returnWindowStartDays: returnDaysSchema(2).optional().nullable()
 });
 
 const updateSupplierSchema = z.object({
@@ -40,8 +67,22 @@ const updateSupplierSchema = z.object({
   address: z.string().optional().nullable(),
   isActive: z.boolean().optional(),
   creditDays: creditDaysSchema.optional(),
-  creditLimit: creditLimitSchema.optional().nullable()
+  creditLimit: creditLimitSchema.optional().nullable(),
+  returnDeadlineDays: returnDaysSchema(1).optional().nullable(),
+  returnWindowStartDays: returnDaysSchema(2).optional().nullable()
 });
+
+/**
+ * Supplier credit behind a ledger entry (Step 8d note, or Step 8c single credit). Ends with the
+ * ledger's FROM clause: put it last in the SELECT list.
+ */
+const LEDGER_REFERENCE = `
+       COALESCE(scn.credit_note_number, src.reference) AS credit_reference,
+       scn.credit_note_date::text AS credit_note_date
+       FROM supplier_ledger sl
+       LEFT JOIN supplier_credit_notes scn ON sl.ref_type = 'supplier_credit_note' AND scn.id = sl.ref_id
+       LEFT JOIN supplier_return_credits src ON sl.ref_type = 'supplier_return_credit' AND src.id = sl.ref_id`;
+const ledgerReference = (l: any) => ({ creditReference: l.credit_reference, creditNoteDate: l.credit_note_date });
 
 /**
  * GET /api/v1/suppliers
@@ -85,6 +126,8 @@ router.get('/', async (req: AuthenticatedRequest, res: Response) => {
         outstanding_balance,
         credit_days,
         credit_limit,
+        return_deadline_days,
+        return_window_start_days,
         is_active,
         created_at,
         updated_at
@@ -96,6 +139,7 @@ router.get('/', async (req: AuthenticatedRequest, res: Response) => {
 
     values.push(limit, offset);
     const result = await pool.query(query, values);
+    const awaiting = await getAwaitingCredit(result.rows.map((s) => s.id));
 
     return res.json({
       total,
@@ -107,8 +151,12 @@ router.get('/', async (req: AuthenticatedRequest, res: Response) => {
         phone: s.phone,
         address: s.address,
         outstandingBalance: s.outstanding_balance,
+        // Returns the supplier has not credited yet, at cost. Not taken off outstandingBalance.
+        awaitingCredit: awaiting.get(s.id) ?? NO_AWAITING_CREDIT,
         creditDays: s.credit_days,
         creditLimit: s.credit_limit,
+        returnDeadlineDays: s.return_deadline_days,
+        returnWindowStartDays: s.return_window_start_days,
         isActive: s.is_active,
         createdAt: s.created_at,
         updatedAt: s.updated_at
@@ -136,10 +184,9 @@ router.get('/:id', async (req: AuthenticatedRequest, res: Response) => {
 
     // Fetch recent ledger entries
     const ledgerRes = await pool.query(
-      `SELECT id, entry_type, amount, balance_after, ref_type, ref_id, created_at
-       FROM supplier_ledger
-       WHERE supplier_id = $1
-       ORDER BY created_at DESC
+      `SELECT sl.id, sl.entry_type, sl.amount, sl.balance_after, sl.ref_type, sl.ref_id, sl.created_at, ${LEDGER_REFERENCE}
+       WHERE sl.supplier_id = $1
+       ORDER BY sl.created_at DESC
        LIMIT 20`,
       [supplierId]
     );
@@ -151,8 +198,11 @@ router.get('/:id', async (req: AuthenticatedRequest, res: Response) => {
         phone: supplier.phone,
         address: supplier.address,
         outstandingBalance: supplier.outstanding_balance,
+        awaitingCredit: (await getAwaitingCredit([supplier.id])).get(supplier.id) ?? NO_AWAITING_CREDIT,
         creditDays: supplier.credit_days,
         creditLimit: supplier.credit_limit,
+        returnDeadlineDays: supplier.return_deadline_days,
+        returnWindowStartDays: supplier.return_window_start_days,
         isActive: supplier.is_active,
         createdAt: supplier.created_at,
         updatedAt: supplier.updated_at,
@@ -163,6 +213,7 @@ router.get('/:id', async (req: AuthenticatedRequest, res: Response) => {
           balanceAfter: l.balance_after,
           refType: l.ref_type,
           refId: l.ref_id,
+          ...ledgerReference(l),
           createdAt: l.created_at
         }))
       }
@@ -243,8 +294,7 @@ router.get('/:id/ledger', async (req: AuthenticatedRequest, res: Response) => {
 
     const ledgerRes = await pool.query(
       `SELECT sl.id, sl.entry_type, sl.amount, sl.balance_after, sl.ref_type, sl.ref_id, sl.created_at,
-              u.username as created_by_username
-       FROM supplier_ledger sl
+              u.username as created_by_username, ${LEDGER_REFERENCE}
        LEFT JOIN users u ON sl.created_by = u.id
        ${whereClause}
        ORDER BY sl.created_at DESC
@@ -256,6 +306,7 @@ router.get('/:id/ledger', async (req: AuthenticatedRequest, res: Response) => {
       total,
       limit,
       offset,
+      awaitingCredit: (await getAwaitingCredit([supRes.rows[0].id])).get(supRes.rows[0].id) ?? NO_AWAITING_CREDIT,
       ledger: ledgerRes.rows.map((l) => ({
         id: l.id,
         entryType: l.entry_type,
@@ -263,6 +314,7 @@ router.get('/:id/ledger', async (req: AuthenticatedRequest, res: Response) => {
         balanceAfter: String(l.balance_after),
         refType: l.ref_type,
         refId: l.ref_id,
+        ...ledgerReference(l),
         createdBy: l.created_by_username,
         createdAt: l.created_at
       }))
@@ -289,19 +341,31 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
   }
 
   const { name, phone, address, outstandingBalance, creditDays, creditLimit } = parseResult.data;
+  const returnDeadlineDays = parseResult.data.returnDeadlineDays ?? null;
+  const returnWindowStartDays = parseResult.data.returnWindowStartDays ?? null;
 
   if ((creditDays !== undefined && creditDays !== 0) || (creditLimit !== undefined && creditLimit !== null)) {
     if (req.user!.role !== 'owner') return res.status(403).json(TERMS_OWNER_ONLY);
+  }
+  if ((returnDeadlineDays !== null || returnWindowStartDays !== null) && req.user!.role !== 'owner') {
+    return res.status(403).json(RETURN_WINDOW_OWNER_ONLY);
   }
 
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    const windowError = await returnWindowError(client, returnDeadlineDays, returnWindowStartDays);
+    if (windowError) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'INVALID_RETURN_WINDOW', message: windowError });
+    }
     const insertRes = await client.query(
-      `INSERT INTO suppliers (name, phone, address, outstanding_balance, is_active, credit_days, credit_limit)
-       VALUES ($1, $2, $3, $4, true, $5, $6)
+      `INSERT INTO suppliers (name, phone, address, outstanding_balance, is_active, credit_days, credit_limit,
+                              return_deadline_days, return_window_start_days)
+       VALUES ($1, $2, $3, $4, true, $5, $6, $7, $8)
        RETURNING *`,
-      [name, phone || null, address || null, outstandingBalance, creditDays ?? 0, creditLimit ?? null]
+      [name, phone || null, address || null, outstandingBalance, creditDays ?? 0, creditLimit ?? null,
+       returnDeadlineDays, returnWindowStartDays]
     );
 
     const newSupplier = insertRes.rows[0];
@@ -351,6 +415,9 @@ router.put('/:id', async (req: AuthenticatedRequest, res: Response) => {
   if ((data.creditDays !== undefined || data.creditLimit !== undefined) && req.user!.role !== 'owner') {
     return res.status(403).json(TERMS_OWNER_ONLY);
   }
+  if ((data.returnDeadlineDays !== undefined || data.returnWindowStartDays !== undefined) && req.user!.role !== 'owner') {
+    return res.status(403).json(RETURN_WINDOW_OWNER_ONLY);
+  }
 
   const client = await pool.connect();
   try {
@@ -362,6 +429,18 @@ router.put('/:id', async (req: AuthenticatedRequest, res: Response) => {
     }
     const beforeSupplier = existing.rows[0];
 
+    if (data.returnDeadlineDays !== undefined || data.returnWindowStartDays !== undefined) {
+      const windowError = await returnWindowError(
+        client,
+        data.returnDeadlineDays !== undefined ? data.returnDeadlineDays : beforeSupplier.return_deadline_days,
+        data.returnWindowStartDays !== undefined ? data.returnWindowStartDays : beforeSupplier.return_window_start_days
+      );
+      if (windowError) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: 'INVALID_RETURN_WINDOW', message: windowError });
+      }
+    }
+
     const updates: string[] = [];
     const values: any[] = [];
     let idx = 1;
@@ -372,6 +451,8 @@ router.put('/:id', async (req: AuthenticatedRequest, res: Response) => {
     if (data.isActive !== undefined) { updates.push(`is_active = $${idx++}`); values.push(data.isActive); }
     if (data.creditDays !== undefined) { updates.push(`credit_days = $${idx++}`); values.push(data.creditDays); }
     if (data.creditLimit !== undefined) { updates.push(`credit_limit = $${idx++}`); values.push(data.creditLimit); }
+    if (data.returnDeadlineDays !== undefined) { updates.push(`return_deadline_days = $${idx++}`); values.push(data.returnDeadlineDays); }
+    if (data.returnWindowStartDays !== undefined) { updates.push(`return_window_start_days = $${idx++}`); values.push(data.returnWindowStartDays); }
 
     if (updates.length === 0) {
       await client.query('ROLLBACK');

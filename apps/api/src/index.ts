@@ -19,6 +19,7 @@ import { settingsRouter } from './routes/settings.routes.js';
 import { saleRouter } from './routes/sale.routes.js';
 import { holdBillRouter } from './routes/hold-bill.routes.js';
 import { supplierReturnRouter } from './routes/supplier-return.routes.js';
+import { supplierCreditNoteRouter } from './routes/supplier-credit-note.routes.js';
 import { dayEndRouter } from './routes/day-end.routes.js';
 import { internalReportRouter } from './routes/internal-report.routes.js';
 import { internalAuditRouter } from './routes/internal-audit.routes.js';
@@ -100,6 +101,7 @@ app.use('/api/v1/settings', settingsRouter);
 app.use('/api/v1/sales', saleRouter);
 app.use('/api/v1/hold-bills', holdBillRouter);
 app.use('/api/v1/supplier-returns', supplierReturnRouter);
+app.use('/api/v1/supplier-credit-notes', supplierCreditNoteRouter);
 app.use('/api/v1/day-end', dayEndRouter);
 
 // Service-to-service routes for the Phase 3 agent: AGENT_SERVICE_TOKEN + internal network only,
