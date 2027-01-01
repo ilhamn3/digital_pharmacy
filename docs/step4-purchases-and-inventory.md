@@ -33,7 +33,7 @@ Executed within a single database transaction:
 
 ### 2.2 Validation Rules
 - **Duplicate Invoice**: `(supplier_id, lower(invoice_no))` uniqueness enforced; returns `409 Conflict`.
-- **Expiry Date**: Expiry date must be in the future. Batches already expired are rejected (`400 Bad Request`) unless overridden by an `owner` with a documented reason (`overrideExpiry = true`, `overrideReason = '...'`). Expiry under 90 days returns an advisory warning in the response payload.
+- **Expiry Date**: Expiry date must be in the future (Colombo date; the expiry date itself counts as expired). A month such as `2026-12` or `12/2026` is stored as its last day. Batches already expired are rejected (`400 Bad Request`) unless overridden by an `owner` with a documented reason (`overrideExpiry = true`, `overrideReason = '...'`). Expiry under 90 days returns an advisory warning in the response payload.
 - **MRP Below Cost**: Flags an advisory warning in the response payload without blocking procurement.
 
 ### 2.3 Correction by Voiding (`POST /api/v1/purchases/:id/void`)
@@ -62,7 +62,7 @@ Executed within a single database transaction:
   6. Writes audit log.
 
 ### 3.2 Inventory Lists
-- `GET /api/v1/stock/low-stock`: Products where active non-expired stock $\le$ `reorder_level`, with total `value_at_cost`.
+- `GET /api/v1/stock/low-stock`: Products where sellable stock $\le$ `reorder_level`, with total `value_at_cost`.
 - `GET /api/v1/stock/expiring`: Batches expiring within 30, 60, or 90 days, with `value_at_cost`.
 - `GET /api/v1/stock/expired`: Expired batches with positive remaining stock (write-off candidates), with `value_at_cost`.
 - `GET /api/v1/stock/reconcile/:batchId`: Reconciles $\text{batches.current\_quantity} = \sum \text{stock\_movements.qty\_change}$.
