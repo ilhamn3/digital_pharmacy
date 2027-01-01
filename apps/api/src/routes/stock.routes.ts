@@ -9,6 +9,8 @@ import { AuthenticatedRequest } from '../types/auth.js';
 import { logAuditWithClient } from '../services/audit.service.js';
 import { parseCsv, sanitizeCsvFormula, CSV_MAX_FILE_SIZE_BYTES, CSV_MAX_ROW_COUNT } from '../utils/csv.js';
 import { getColomboDateFormatted } from '../utils/date.js';
+import { EXPIRY_FORMATS_HINT, parseExpiryDate } from '../utils/expiry-date.js';
+import { colomboDateSql, expiredSql, sellableSql } from '../services/sellable-stock.service.js';
 
 const router = Router();
 
@@ -56,7 +58,7 @@ router.post('/adjustments', async (req: AuthenticatedRequest, res: Response) => 
 
     // 1. Lock the target batch
     const batchRes = await client.query(
-      `SELECT b.*, p.name as product_name
+      `SELECT b.*, b.expiry_date::text AS expiry_date, ${expiredSql('b')} AS is_expired, p.name as product_name
        FROM batches b
        JOIN products p ON b.product_id = p.id
        WHERE b.id = $1
@@ -82,15 +84,13 @@ router.post('/adjustments', async (req: AuthenticatedRequest, res: Response) => 
       });
     }
 
-    // 3. Expiry verification for expired_write_off: batch must actually be expired
-    const todayStr = new Date().toISOString().split('T')[0];
-    const expiryDateStr = new Date(batch.expiry_date).toISOString().split('T')[0];
-    const isExpired = expiryDateStr < todayStr;
-    if (adjustmentType === 'expired_write_off' && !isExpired) {
+    // 3. An expired write-off needs an expired batch. Same rule as selling, so on its expiry date a
+    //    batch can no longer be sold but can already be written off.
+    if (adjustmentType === 'expired_write_off' && !batch.is_expired) {
       await client.query('ROLLBACK');
       return res.status(400).json({
         error: 'BATCH_NOT_EXPIRED',
-        message: `Cannot perform expired write-off: batch '${batch.batch_no}' has not expired yet (expiry date: ${expiryDateStr}).`
+        message: `Cannot perform expired write-off: batch '${batch.batch_no}' has not expired yet (expiry date: ${batch.expiry_date}).`
       });
     }
 
@@ -304,7 +304,7 @@ router.get('/adjustments', async (req: AuthenticatedRequest, res: Response) => {
 
 /**
  * GET /api/v1/stock/low-stock
- * List products where non-expired active stock <= reorder_level, with value-at-cost
+ * List products where sellable stock <= reorder_level, with value-at-cost
  */
 router.get('/low-stock', async (_req: AuthenticatedRequest, res: Response) => {
   try {
@@ -318,15 +318,15 @@ router.get('/low-stock', async (_req: AuthenticatedRequest, res: Response) => {
         p.unit,
         p.pack_size,
         p.reorder_level,
-        COALESCE(SUM(b.current_quantity) FILTER (WHERE b.expiry_date >= CURRENT_DATE AND b.is_active = true), 0)::NUMERIC(12,2) AS current_stock,
-        COALESCE(ROUND(SUM(b.current_quantity * b.cost_price) FILTER (WHERE b.expiry_date >= CURRENT_DATE AND b.is_active = true), 2), 0.00)::NUMERIC(12,2) AS value_at_cost,
-        COUNT(b.id) FILTER (WHERE b.current_quantity > 0 AND b.expiry_date >= CURRENT_DATE AND b.is_active = true)::INT AS active_batch_count
+        COALESCE(SUM(b.current_quantity) FILTER (WHERE ${sellableSql('b')}), 0)::NUMERIC(12,2) AS current_stock,
+        COALESCE(ROUND(SUM(b.current_quantity * b.cost_price) FILTER (WHERE ${sellableSql('b')}), 2), 0.00)::NUMERIC(12,2) AS value_at_cost,
+        COUNT(b.id) FILTER (WHERE ${sellableSql('b')})::INT AS active_batch_count
       FROM products p
       LEFT JOIN batches b ON p.id = b.product_id
       WHERE p.is_active = true
       GROUP BY p.id
-      HAVING COALESCE(SUM(b.current_quantity) FILTER (WHERE b.expiry_date >= CURRENT_DATE AND b.is_active = true), 0) <= p.reorder_level
-      ORDER BY (COALESCE(SUM(b.current_quantity) FILTER (WHERE b.expiry_date >= CURRENT_DATE AND b.is_active = true), 0) - p.reorder_level) ASC, p.name ASC
+      HAVING COALESCE(SUM(b.current_quantity) FILTER (WHERE ${sellableSql('b')}), 0) <= p.reorder_level
+      ORDER BY (COALESCE(SUM(b.current_quantity) FILTER (WHERE ${sellableSql('b')}), 0) - p.reorder_level) ASC, p.name ASC
     `;
 
     const result = await pool.query(query);
@@ -366,8 +366,8 @@ router.get('/expiring', async (req: AuthenticatedRequest, res: Response) => {
       SELECT 
         b.id as batch_id,
         b.batch_no,
-        b.expiry_date,
-        (b.expiry_date - CURRENT_DATE)::INT as days_until_expiry,
+        b.expiry_date::text AS expiry_date,
+        (b.expiry_date - ${colomboDateSql()})::INT as days_until_expiry,
         b.current_quantity,
         b.cost_price,
         b.mrp,
@@ -382,8 +382,8 @@ router.get('/expiring', async (req: AuthenticatedRequest, res: Response) => {
       LEFT JOIN suppliers s ON b.supplier_id = s.id
       WHERE b.is_active = true
         AND b.current_quantity > 0
-        AND b.expiry_date >= CURRENT_DATE
-        AND b.expiry_date <= CURRENT_DATE + ($1 * INTERVAL '1 day')
+        AND NOT ${expiredSql('b')}
+        AND b.expiry_date <= ${colomboDateSql()} + $1::int
       ORDER BY b.expiry_date ASC, b.current_quantity DESC
     `;
 
@@ -421,7 +421,7 @@ router.get('/expiring', async (req: AuthenticatedRequest, res: Response) => {
 
 /**
  * GET /api/v1/stock/expired
- * List already expired batches that still have positive stock (candidates for write-off), with value-at-cost
+ * List expired batches (from the expiry date itself) that still have positive stock (candidates for write-off), with value-at-cost
  */
 router.get('/expired', async (_req: AuthenticatedRequest, res: Response) => {
   try {
@@ -429,8 +429,8 @@ router.get('/expired', async (_req: AuthenticatedRequest, res: Response) => {
       SELECT 
         b.id as batch_id,
         b.batch_no,
-        b.expiry_date,
-        (CURRENT_DATE - b.expiry_date)::INT as days_expired,
+        b.expiry_date::text AS expiry_date,
+        (${colomboDateSql()} - b.expiry_date)::INT as days_expired,
         b.current_quantity,
         b.cost_price,
         b.mrp,
@@ -445,7 +445,7 @@ router.get('/expired', async (_req: AuthenticatedRequest, res: Response) => {
       LEFT JOIN suppliers s ON b.supplier_id = s.id
       WHERE b.is_active = true
         AND b.current_quantity > 0
-        AND b.expiry_date < CURRENT_DATE
+        AND ${expiredSql('b')}
       ORDER BY b.expiry_date ASC, b.current_quantity DESC
     `;
 
@@ -531,13 +531,6 @@ function extractMultipartCsv(rawBody: string, contentType: string): { csvText: s
     }
   }
   return { csvText: rawBody };
-}
-
-function isValidIsoCalendarDate(dateStr: string): boolean {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
-  const [y, m, d] = dateStr.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d));
-  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
 }
 
 /**
@@ -684,10 +677,11 @@ router.post(
         rowErrors.push('batch_no is required');
       }
 
-      if (!isValidIsoCalendarDate(rawExpiry)) {
-        rowErrors.push(sanitizeCsvFormula(`Invalid expiry_date '${rawExpiry}' (expected YYYY-MM-DD)`));
-      } else if (rawExpiry <= todayColombo) {
-        const msg = sanitizeCsvFormula(`Batch '${rawBatchNo}' is already expired (${rawExpiry})`);
+      const expiryDate = parseExpiryDate(rawExpiry);
+      if (!expiryDate) {
+        rowErrors.push(sanitizeCsvFormula(`Invalid expiry_date '${rawExpiry}'. ${EXPIRY_FORMATS_HINT}`));
+      } else if (expiryDate <= todayColombo) {
+        const msg = sanitizeCsvFormula(`Batch '${rawBatchNo}' is already expired (${expiryDate})`);
         rowWarnings.push(msg);
         warnings.push({ rowNumber, batchNo: sanitizeCsvFormula(rawBatchNo), message: msg });
       }
@@ -751,13 +745,13 @@ router.post(
           identifier: sanitizeCsvFormula(rawBarcode || rawProdId || rawBatchNo || `row-${rowNumber}`),
           errors: rowErrors
         });
-      } else if (product && qtyDec && unitCostDec && mrpDec) {
+      } else if (product && expiryDate && qtyDec && unitCostDec && mrpDec) {
         validRows.push({
           rowNumber,
           productId: product.id,
           productName: product.name,
           batchNo: rawBatchNo,
-          expiryDate: rawExpiry,
+          expiryDate,
           quantity: qtyDec.toFixed(2),
           costPrice: unitCostDec.toFixed(4),
           mrp: mrpDec.toFixed(2),

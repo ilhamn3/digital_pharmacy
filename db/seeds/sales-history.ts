@@ -55,6 +55,7 @@ import { Pool } from 'pg';
 import Decimal from 'decimal.js';
 import dotenv from 'dotenv';
 import path from 'path';
+import { isSellableOn } from '../../apps/api/src/services/sellable-stock.service.js';
 
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
@@ -688,7 +689,7 @@ export async function generateSalesHistory(db: Queryable, options: SalesHistoryO
   };
   const sellableQty = (p: ProductState, date: string, at: Date) =>
     batchesByProduct.get(p.id)!
-      .filter((b) => b.receivedAt <= at && b.expiry >= addDays(date, minShelfLife) && b.qty.gt(0))
+      .filter((b) => b.receivedAt <= at && isSellableOn(b.expiry, date, minShelfLife) && b.qty.gt(0))
       .reduce((a, b) => a.plus(b.qty), ZERO);
 
   // -- Goods received note for one supplier
@@ -787,7 +788,7 @@ export async function generateSalesHistory(db: Queryable, options: SalesHistoryO
         const disc = withDiscounts ? c.discount : ZERO;
         let remaining = total;
         const batches = batchesByProduct.get(productId)!
-          .filter((b) => b.receivedAt <= at && b.expiry >= addDays(date, minShelfLife) && b.qty.gt(0))
+          .filter((b) => b.receivedAt <= at && isSellableOn(b.expiry, date, minShelfLife) && b.qty.gt(0))
           .sort((a, b) => (a.expiry < b.expiry ? -1 : a.expiry > b.expiry ? 1 : a.id < b.id ? -1 : 1));
         for (const b of batches) {
           if (remaining.lte(0)) break;

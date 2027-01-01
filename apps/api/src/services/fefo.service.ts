@@ -1,5 +1,6 @@
 import { Pool, PoolClient } from 'pg';
 import Decimal from 'decimal.js';
+import { sellableSql } from './sellable-stock.service.js';
 
 export interface BatchAllocation {
   batchId: string;
@@ -34,26 +35,23 @@ export interface BatchCandidate {
 
 /**
  * FEFO (First-Expired, First-Out) Allocation Engine
- * Selects sellable stock from active, non-expired batches ordered by nearest expiry date.
+ * Selects sellable stock (the shared rule in sellable-stock.service.ts) ordered by nearest expiry date.
  * Splits a line item across multiple batches if a single batch cannot fulfill the requested quantity.
- * Uses make_interval(days => $2::int) for interval arithmetic and Decimal for allocation math.
+ * Uses Decimal for allocation math.
  */
 export async function allocateFefo(
   db: Pool | PoolClient,
   productId: string,
   requestedQuantity: string | number,
-  options: { forUpdate?: boolean; minShelfLifeDays?: number } = {}
+  options: { forUpdate?: boolean } = {}
 ): Promise<FefoAllocationResult> {
   const reqQty = new Decimal(requestedQuantity);
   if (reqQty.lte(0)) {
     throw new Error('Requested quantity must be greater than zero');
   }
 
-  const minShelfLife = Math.max(0, options.minShelfLifeDays || 0);
   const forUpdateClause = options.forUpdate ? 'FOR UPDATE' : '';
 
-  // Query sellable batches: strictly active, non-expired (with min shelf life), positive stock, ordered by expiry_date ASC, id ASC
-  // Uses make_interval(days => $2::int) instead of string concatenation
   const query = `
     SELECT 
       id,
@@ -62,16 +60,13 @@ export async function allocateFefo(
       cost_price::text,
       mrp::text,
       current_quantity::text
-    FROM batches
-    WHERE product_id = $1 
-      AND is_active = true 
-      AND current_quantity > 0
-      AND expiry_date >= CURRENT_DATE + make_interval(days => $2::int)
-    ORDER BY expiry_date ASC, id ASC
+    FROM batches b
+    WHERE b.product_id = $1 AND ${sellableSql('b')}
+    ORDER BY b.expiry_date ASC, b.id ASC
     ${forUpdateClause}
   `;
 
-  const result = await db.query(query, [productId, minShelfLife]);
+  const result = await db.query(query, [productId]);
   const candidates: BatchCandidate[] = result.rows;
 
   let totalAvailable = new Decimal(0);

@@ -8,6 +8,9 @@ import { requireRoles } from '../middleware/rbac.js';
 import { AuthenticatedRequest } from '../types/auth.js';
 import { logAuditWithClient } from '../services/audit.service.js';
 import { loadBusinessSettings } from '../services/business-settings.service.js';
+import { daysBetween } from '../services/sellable-stock.service.js';
+import { getColomboDateFormatted } from '../utils/date.js';
+import { EXPIRY_FORMATS_HINT, parseExpiryDate } from '../utils/expiry-date.js';
 
 const router = Router();
 
@@ -18,7 +21,13 @@ router.use(authenticate, requireRoles('owner', 'pharmacist'));
 const purchaseItemSchema = z.object({
   productId: z.string().uuid('Valid product ID is required'),
   batchNo: z.string().min(1, 'Batch number is required').trim(),
-  expiryDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Expiry date must be in YYYY-MM-DD format'),
+  /** A full date, or a month ("2026-12", "12/2026", "Dec 2026"), which is stored as its last day. */
+  expiryDate: z.string().transform((value, ctx) => {
+    const date = parseExpiryDate(value);
+    if (date) return date;
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Invalid expiry date. ${EXPIRY_FORMATS_HINT}` });
+    return z.NEVER;
+  }),
   packsReceived: z.number().positive('Packs received must be greater than 0'),
   packCost: z.number().min(0, 'Pack cost must be non-negative'),
   packSize: z.number().int().positive('Pack size must be at least 1').optional(),
@@ -189,13 +198,11 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
 
   // Expiry date and MRP validations
   const warnings: string[] = [];
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
+  const today = getColomboDateFormatted();
 
   for (let idx = 0; idx < items.length; idx++) {
     const item = items[idx];
-    const expiry = new Date(item.expiryDate);
-    const diffDays = Math.ceil((expiry.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+    const diffDays = daysBetween(today, item.expiryDate);
 
     if (diffDays <= 0) {
       if (userRole !== 'owner' || !item.overrideExpiry || !item.overrideReason) {
@@ -620,6 +627,7 @@ router.get('/:id', async (req: AuthenticatedRequest, res: Response) => {
     const itemsRes = await pool.query(
       `SELECT 
          pi.*,
+         pi.expiry_date::text AS expiry_date,
          pr.name as product_name,
          pr.unit as product_unit,
          b.current_quantity as batch_current_quantity

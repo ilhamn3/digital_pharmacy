@@ -127,7 +127,7 @@ const reports: Record<string, ReportDefinition<any>> = {
     run: () => getInventoryRisk(),
     params: (d) => ({ asOf: d.asOf }),
     csv: (d) => {
-      const risk = (days: number) => (days < 0 ? 'Expired' : days <= 30 ? 'Expiring 0-30 days' : days <= 60 ? 'Expiring 31-60 days' : 'Expiring 61-90 days');
+      const risk = (days: number) => (days <= 0 ? 'Expired' : days <= 30 ? 'Expiring 1-30 days' : days <= 60 ? 'Expiring 31-60 days' : 'Expiring 61-90 days');
       const batchRow = (b: any) => ({
         risk: risk(b.daysToExpiry), productName: b.productName, category: b.category, batchNo: b.batchNo,
         expiryDate: b.expiryDate, daysToExpiry: b.daysToExpiry, quantity: b.quantity, reorderLevel: '', valueAtCost: b.valueAtCost
