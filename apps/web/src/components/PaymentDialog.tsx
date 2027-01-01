@@ -33,6 +33,9 @@ interface ServerQuote {
   stockNotices?: { productId: string; message: string }[];
 }
 
+/** `followsTotal`: a default amount the cashier has not edited, so it still moves with the bill total. */
+type SplitRow = PaymentEntry & { followsTotal?: boolean };
+
 export const PaymentDialog: React.FC<PaymentDialogProps> = ({ isOpen, onClose, onSuccess }) => {
   const { items, customer, billDiscount, totals, doctorName, patientName, notes, getOrCreateIdempotencyKey, resetIdempotencyKey, clearCart } = usePos();
 
@@ -84,14 +87,20 @@ export const PaymentDialog: React.FC<PaymentDialogProps> = ({ isOpen, onClose, o
 
   // Single payment state
   const [singleMethod, setSingleMethod] = useState<'cash' | 'card' | 'bank_transfer' | 'credit'>('cash');
-  const [tenderedAmount, setTenderedAmount] = useState<number>(grandTotalNum);
+  // null = not edited by the cashier: the field shows the current bill total. An edited value is never
+  // replaced, so a server quote that arrives late cannot overwrite what was typed.
+  const [editedTendered, setEditedTendered] = useState<number | null>(null);
+  const tenderedAmount = editedTendered ?? grandTotalNum;
   const [cardRef, setCardRef] = useState<string>('');
 
   // Split payments state
-  const [splitPayments, setSplitPayments] = useState<PaymentEntry[]>([
-    { type: 'cash', amount: grandTotalNum }
-  ]);
-  const [splitTendered, setSplitTendered] = useState<number>(grandTotalNum);
+  const [splitRows, setSplitRows] = useState<SplitRow[]>([{ type: 'cash', amount: 0, followsTotal: true }]);
+  const splitPayments = useMemo<SplitRow[]>(
+    () => splitRows.map((p) => (p.followsTotal ? { ...p, amount: grandTotalNum } : p)),
+    [splitRows, grandTotalNum]
+  );
+  const updateSplitRow = (idx: number, change: Partial<SplitRow>) =>
+    setSplitRows((rows) => rows.map((p, i) => (i === idx ? { ...p, ...change } : p)));
 
   // Submission & Retry states
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
@@ -107,37 +116,21 @@ export const PaymentDialog: React.FC<PaymentDialogProps> = ({ isOpen, onClose, o
       setServerError(null);
       setIsRetryable(false);
       setIsConflict(false);
-      setTenderedAmount(grandTotalNum);
-      setSplitPayments([{ type: 'cash', amount: grandTotalNum }]);
-      setSplitTendered(grandTotalNum);
+      setEditedTendered(null);
+      setSplitRows([{ type: 'cash', amount: 0, followsTotal: true }]);
       getOrCreateIdempotencyKey();
     }
     if (!isOpen) setQuote(null);
     wasOpenRef.current = isOpen;
-  }, [isOpen, grandTotalNum, getOrCreateIdempotencyKey]);
-
-  // When the server total differs from the preview, move the default tender to it.
-  useEffect(() => {
-    if (!isOpen || !quote) return;
-    const total = Number(quote.totalAmount);
-    setTenderedAmount((t) => (t < total ? total : t));
-    setSplitPayments((p) => (p.length === 1 && p[0].type === 'cash' ? [{ type: 'cash', amount: total }] : p));
-    setSplitTendered((t) => (t < total ? total : t));
-  }, [isOpen, quote]);
+  }, [isOpen, getOrCreateIdempotencyKey]);
 
   // Change computation
   const cashChangePreview = useMemo(() => {
-    if (paymentMode === 'single') {
-      if (singleMethod === 'cash') {
-        return calculateCashChange(tenderedAmount, grandTotalNum);
-      }
-      return '0.00';
-    } else {
-      const cashEntry = splitPayments.find((p) => p.type === 'cash');
-      const cashApplied = cashEntry ? cashEntry.amount : 0;
-      return calculateCashChange(splitTendered, cashApplied);
+    if (paymentMode === 'single' && singleMethod === 'cash') {
+      return calculateCashChange(tenderedAmount, grandTotalNum);
     }
-  }, [paymentMode, singleMethod, tenderedAmount, grandTotalNum, splitPayments, splitTendered]);
+    return '0.00';
+  }, [paymentMode, singleMethod, tenderedAmount, grandTotalNum]);
 
   // Total applied across payments (excluding store credit which is never a payment tender)
   const totalApplied = useMemo(() => {
@@ -196,9 +189,9 @@ export const PaymentDialog: React.FC<PaymentDialogProps> = ({ isOpen, onClose, o
           amount: Number(p.amount),
           referenceNo: p.referenceNo?.trim() || undefined
         }));
-      const cashEntry = splitPayments.find((p) => p.type === 'cash');
-      const totalReal = finalPayments.reduce((s, p) => s + p.amount, 0);
-      finalTendered = cashEntry ? Number(splitTendered || cashEntry.amount || 0) : totalReal;
+      // The split form has no "cash tendered" field, so there is no change: tendered = what was paid.
+      // (Sending the bill total here recorded change on a part payment.)
+      finalTendered = finalPayments.reduce((s, p) => s.plus(p.amount), new Decimal(0)).toNumber();
     }
 
     const payload = {
@@ -388,7 +381,7 @@ export const PaymentDialog: React.FC<PaymentDialogProps> = ({ isOpen, onClose, o
                       step="50"
                       min={grandTotalNum}
                       value={tenderedAmount}
-                      onChange={(e) => setTenderedAmount(parseFloat(e.target.value) || 0)}
+                      onChange={(e) => setEditedTendered(parseFloat(e.target.value) || 0)}
                       className="w-32 px-3 py-1.5 text-right font-mono font-bold text-slate-900 text-sm border border-slate-300 rounded focus:border-emerald-500 focus:outline-none"
                     />
                   </div>
@@ -396,7 +389,7 @@ export const PaymentDialog: React.FC<PaymentDialogProps> = ({ isOpen, onClose, o
                   {/* Preset quick buttons */}
                   <div className="flex space-x-1.5">
                     {[
-                      { label: 'Exact', val: grandTotalNum },
+                      { label: 'Exact', val: null }, // follows the bill total
                       { label: '+100', val: Math.ceil(grandTotalNum / 100) * 100 },
                       { label: '+500', val: Math.ceil(grandTotalNum / 500) * 500 },
                       { label: '+1000', val: Math.ceil(grandTotalNum / 1000) * 1000 },
@@ -405,7 +398,7 @@ export const PaymentDialog: React.FC<PaymentDialogProps> = ({ isOpen, onClose, o
                       <button
                         key={i}
                         type="button"
-                        onClick={() => setTenderedAmount(Math.max(grandTotalNum, btn.val))}
+                        onClick={() => setEditedTendered(btn.val === null ? null : Math.max(grandTotalNum, btn.val))}
                         className="flex-1 py-1 text-[11px] font-mono font-medium bg-white hover:bg-slate-200 border border-slate-300 rounded text-slate-700 transition-colors"
                       >
                         {btn.label}
@@ -463,11 +456,7 @@ export const PaymentDialog: React.FC<PaymentDialogProps> = ({ isOpen, onClose, o
                   <select
                     value={p.type}
                     data-testid={`split-method-${idx}`}
-                    onChange={(e) => {
-                      const updated = [...splitPayments];
-                      updated[idx].type = e.target.value as any;
-                      setSplitPayments(updated);
-                    }}
+                    onChange={(e) => updateSplitRow(idx, { type: e.target.value as PaymentEntry['type'] })}
                     className="w-32 px-2 py-1.5 border border-slate-300 rounded bg-white"
                   >
                     <option value="cash">Cash</option>
@@ -484,18 +473,16 @@ export const PaymentDialog: React.FC<PaymentDialogProps> = ({ isOpen, onClose, o
                     step="50"
                     value={p.amount}
                     data-testid={`split-amount-${idx}`}
-                    onChange={(e) => {
-                      const updated = [...splitPayments];
-                      updated[idx].amount = parseFloat(e.target.value) || 0;
-                      setSplitPayments(updated);
-                    }}
+                    onChange={(e) =>
+                      updateSplitRow(idx, { amount: parseFloat(e.target.value) || 0, followsTotal: false })
+                    }
                     className="flex-1 px-2 py-1.5 font-mono text-right border border-slate-300 rounded bg-white"
                   />
 
                   {splitPayments.length > 1 && (
                     <button
                       type="button"
-                      onClick={() => setSplitPayments(splitPayments.filter((_, i) => i !== idx))}
+                      onClick={() => setSplitRows((rows) => rows.filter((_, i) => i !== idx))}
                       className="text-red-500 hover:text-red-700 px-1 text-sm font-bold"
                     >
                       ✕
@@ -506,7 +493,7 @@ export const PaymentDialog: React.FC<PaymentDialogProps> = ({ isOpen, onClose, o
 
               <button
                 type="button"
-                onClick={() => setSplitPayments([...splitPayments, { type: 'card', amount: 0 }])}
+                onClick={() => setSplitRows((rows) => [...rows, { type: 'card', amount: 0 }])}
                 className="text-[11px] font-bold text-emerald-700 hover:underline"
               >
                 + Add Another Payment Method
