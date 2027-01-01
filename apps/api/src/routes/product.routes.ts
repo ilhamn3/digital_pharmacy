@@ -9,8 +9,16 @@ import { parseCsv, generateCsv, CSV_MAX_FILE_SIZE_BYTES, CSV_MAX_ROW_COUNT } fro
 import Decimal from 'decimal.js';
 import { loadBusinessSettings } from '../services/business-settings.service.js';
 import { batchPackPrice, enteredUnitPrice } from '../services/pricing.service.js';
+import { expiredSql, loadSkippedBatches, sellableSql, stockNotice } from '../services/sellable-stock.service.js';
+import { EXPIRY_FORMATS_HINT, parseExpiryDate } from '../utils/expiry-date.js';
 
 const router = Router();
+
+/** Stock on hand in three parts that never overlap: sellable, expired, and under the minimum shelf life. */
+const STOCK_SPLIT = `
+        COALESCE(SUM(b.current_quantity) FILTER (WHERE ${sellableSql('b')}), 0)::NUMERIC(12,2) AS total_stock,
+        COALESCE(SUM(b.current_quantity) FILTER (WHERE ${expiredSql('b')}), 0)::NUMERIC(12,2) AS expired_quantity,
+        COALESCE(SUM(b.current_quantity) FILTER (WHERE NOT ${sellableSql('b')} AND NOT ${expiredSql('b')}), 0)::NUMERIC(12,2) AS short_shelf_life_quantity`;
 
 // Validation Schemas
 // Optional per-product loose (single unit) price override. Money as a string or number,
@@ -93,8 +101,8 @@ router.get('/', authenticate, async (req: AuthenticatedRequest, res: Response) =
     );
     const total = parseInt(countRes.rows[0].count, 10);
 
-    // Stock is strictly derived by summing non-expired active batches.current_quantity
-    // Expired batches are calculated and reported separately
+    // total_stock is what can be sold (shared rule). Expired stock, and stock under the minimum shelf
+    // life, are on the shelf but reported separately.
     const query = `
       SELECT 
         p.id,
@@ -111,11 +119,10 @@ router.get('/', authenticate, async (req: AuthenticatedRequest, res: Response) =
         p.loose_price,
         p.created_at,
         p.updated_at,
-        COALESCE(SUM(b.current_quantity) FILTER (WHERE b.expiry_date >= CURRENT_DATE), 0)::NUMERIC(12,2) AS total_stock,
-        COALESCE(SUM(b.current_quantity) FILTER (WHERE b.expiry_date < CURRENT_DATE), 0)::NUMERIC(12,2) AS expired_quantity,
-        COUNT(b.id) FILTER (WHERE b.current_quantity > 0 AND b.expiry_date >= CURRENT_DATE)::INT AS active_batch_count,
-        MIN(b.mrp) FILTER (WHERE b.current_quantity > 0 AND b.expiry_date >= CURRENT_DATE) AS min_mrp,
-        MAX(b.mrp) FILTER (WHERE b.current_quantity > 0 AND b.expiry_date >= CURRENT_DATE) AS max_mrp
+        ${STOCK_SPLIT},
+        COUNT(b.id) FILTER (WHERE ${sellableSql('b')})::INT AS active_batch_count,
+        MIN(b.mrp) FILTER (WHERE ${sellableSql('b')}) AS min_mrp,
+        MAX(b.mrp) FILTER (WHERE ${sellableSql('b')}) AS max_mrp
       FROM products p
       LEFT JOIN batches b ON p.id = b.product_id AND b.is_active = true
       ${whereClause}
@@ -147,6 +154,7 @@ router.get('/', authenticate, async (req: AuthenticatedRequest, res: Response) =
         totalStock: p.total_stock,
         expiredQuantity: p.expired_quantity,
         expiredStock: p.expired_quantity,
+        shortShelfLifeQuantity: p.short_shelf_life_quantity,
         activeBatchCount: p.active_batch_count,
         mrp: p.min_mrp ? (p.min_mrp === p.max_mrp ? p.min_mrp : `${p.min_mrp} - ${p.max_mrp}`) : null,
         createdAt: p.created_at,
@@ -177,7 +185,7 @@ router.get('/export-csv', authenticate, requireRoles('owner', 'pharmacist'), asy
         p.reorder_level,
         p.is_taxable,
         p.is_active,
-        COALESCE(SUM(b.current_quantity), 0)::NUMERIC(12,2) AS total_stock
+        ${STOCK_SPLIT}
       FROM products p
       LEFT JOIN batches b ON p.id = b.product_id AND b.is_active = true
       GROUP BY p.id
@@ -195,6 +203,8 @@ router.get('/export-csv', authenticate, requireRoles('owner', 'pharmacist'), asy
       { key: 'reorder_level', label: 'Reorder Level' },
       { key: 'is_taxable', label: 'Taxable' },
       { key: 'total_stock', label: 'Total Stock' },
+      { key: 'expired_quantity', label: 'Expired Stock' },
+      { key: 'short_shelf_life_quantity', label: 'Short Shelf Life Stock' },
       { key: 'is_active', label: 'Is Active' }
     ];
 
@@ -220,8 +230,7 @@ router.get('/:id', authenticate, async (req: AuthenticatedRequest, res: Response
     const prodRes = await pool.query(
       `SELECT 
          p.*,
-         COALESCE(SUM(b.current_quantity) FILTER (WHERE b.expiry_date >= CURRENT_DATE), 0)::NUMERIC(12,2) AS total_stock,
-         COALESCE(SUM(b.current_quantity) FILTER (WHERE b.expiry_date < CURRENT_DATE), 0)::NUMERIC(12,2) AS expired_quantity
+         ${STOCK_SPLIT}
        FROM products p
        LEFT JOIN batches b ON p.id = b.product_id AND b.is_active = true
        WHERE p.id = $1
@@ -242,21 +251,22 @@ router.get('/:id', authenticate, async (req: AuthenticatedRequest, res: Response
       ? `SELECT 
            b.id,
            b.batch_no,
-           b.expiry_date,
+           b.expiry_date::text AS expiry_date,
            b.mrp,
            b.pack_price::text AS pack_price,
            b.pack_size AS batch_pack_size,
            b.initial_quantity,
            b.current_quantity,
            b.is_active,
-           (b.expiry_date < CURRENT_DATE) as is_expired
+           ${expiredSql('b')} AS is_expired,
+           ${sellableSql('b')} AS is_sellable
          FROM batches b
          WHERE b.product_id = $1 AND b.is_active = true
-         ORDER BY b.expiry_date ASC, b.created_at ASC`
+         ORDER BY b.expiry_date ASC, b.id ASC`
       : `SELECT 
            b.id,
            b.batch_no,
-           b.expiry_date,
+           b.expiry_date::text AS expiry_date,
            b.cost_price,
            b.mrp,
            b.pack_price::text AS pack_price,
@@ -265,14 +275,17 @@ router.get('/:id', authenticate, async (req: AuthenticatedRequest, res: Response
            b.current_quantity,
            b.is_active,
            s.name as supplier_name,
-           (b.expiry_date < CURRENT_DATE) as is_expired
+           ${expiredSql('b')} AS is_expired,
+           ${sellableSql('b')} AS is_sellable
          FROM batches b
          LEFT JOIN suppliers s ON b.supplier_id = s.id
          WHERE b.product_id = $1 AND b.is_active = true
-         ORDER BY b.expiry_date ASC, b.created_at ASC`;
+         ORDER BY b.expiry_date ASC, b.id ASC`;
 
     const batchRes = await pool.query(batchQuery, [productId]);
     const settings = await loadBusinessSettings(pool);
+    const skipped = (await loadSkippedBatches(pool, [productId])).get(productId) ?? [];
+    const nextBatch = batchRes.rows.filter((b) => b.is_sellable).slice(0, 1).map((b) => ({ batchNo: b.batch_no, expiryDate: b.expiry_date }));
     const batchPack = (b: any) =>
       batchPackPrice({ mrp: b.mrp, packPrice: b.pack_price, packSize: b.batch_pack_size }, Number(product.pack_size) || 1);
 
@@ -294,6 +307,8 @@ router.get('/:id', authenticate, async (req: AuthenticatedRequest, res: Response
         totalStock: product.total_stock,
         expiredQuantity: product.expired_quantity,
         expiredStock: product.expired_quantity,
+        shortShelfLifeQuantity: product.short_shelf_life_quantity,
+        stockNotice: stockNotice(product.name, skipped, nextBatch),
         batches: batchRes.rows.map((b) => {
           const item: Record<string, any> = {
             id: b.id,
@@ -314,7 +329,8 @@ router.get('/:id', authenticate, async (req: AuthenticatedRequest, res: Response
                 : null,
             initialQuantity: b.initial_quantity,
             currentQuantity: b.current_quantity,
-            isExpired: b.is_expired
+            isExpired: b.is_expired,
+            isSellable: b.is_sellable
           };
           if (!isCashier) {
             item.costPrice = b.cost_price;
@@ -755,23 +771,10 @@ router.post('/import-csv', authenticate, requireRoles('owner', 'pharmacist'), as
     if (!productName) errors.push('Product name is required');
     if (!batchNo) errors.push('Batch number is required');
 
-    // Date parsing: accept YYYY-MM-DD, or MM/YYYY, or MM-YYYY
-    let parsedExpiry: string | null = null;
-    if (expiryRaw) {
-      if (/^\d{4}-\d{2}-\d{2}$/.test(expiryRaw)) {
-        parsedExpiry = expiryRaw;
-      } else if (/^(\d{1,2})[\/-](\d{4})$/.test(expiryRaw)) {
-        const [, mm, yyyy] = expiryRaw.match(/^(\d{1,2})[\/-](\d{4})$/)!;
-        const m = parseInt(mm, 10);
-        const lastDay = new Date(parseInt(yyyy, 10), m, 0).getDate();
-        parsedExpiry = `${yyyy}-${String(m).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
-      } else if (!isNaN(Date.parse(expiryRaw))) {
-        parsedExpiry = new Date(expiryRaw).toISOString().split('T')[0];
-      }
-    }
-
+    // A month on its own is stored as its last day; ambiguous formats are refused, never guessed.
+    const parsedExpiry = parseExpiryDate(expiryRaw);
     if (!parsedExpiry) {
-      errors.push(`Invalid expiry date format: '${expiryRaw}'. Expected YYYY-MM-DD or MM/YYYY`);
+      errors.push(`Invalid expiry date format: '${expiryRaw}'. ${EXPIRY_FORMATS_HINT}.`);
     }
 
     // Barcode duplicate in CSV check & conflict check against existing DB

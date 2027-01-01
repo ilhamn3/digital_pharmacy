@@ -2,13 +2,15 @@ import Decimal from 'decimal.js';
 import { pool } from '../db/pool.js';
 import { getColomboDateFormatted } from '../utils/date.js';
 import { Queryable } from './business-settings.service.js';
+import { expiredSql } from './sellable-stock.service.js';
 import { AWAITING_CREDIT_FROM } from './supplier-return-credit.service.js';
 
 /**
  * Step 8d: near-expiry stock that must go back to the supplier.
  *
  * Suppliers accept returns only until `deadline` days before expiry, so stock is listed from
- * `start` days before expiry. This is a list only: nothing here blocks or changes selling.
+ * `start` days before expiry. This is a list only: nothing here changes selling. "Expired" is the
+ * shared rule that also stops the sale (sellable-stock.service.ts).
  *
  *   return_window : urgent   <  days <= start
  *   urgent        : deadline <= days <= urgent
@@ -107,7 +109,7 @@ const CLASSIFIED = `
   ),
   classified AS (
     SELECT windowed.*,
-           CASE WHEN days <= 0 THEN 'expired'
+           CASE WHEN ${expiredSql('windowed', '$1::date')} THEN 'expired'
                 WHEN days < deadline_days THEN 'past_deadline'
                 WHEN days <= urgent_days THEN 'urgent'
                 ELSE 'return_window' END AS grp

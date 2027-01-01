@@ -108,7 +108,7 @@ test.describe('POS Billing Step 6 Hardened End-to-End Test Suite', () => {
 
     // 3. Verify Cart table populated
     await expect(page.locator('tbody tr')).toHaveCount(1);
-    await expect(page.getByText('Panadol 500mg')).toBeVisible();
+    await expect(page.getByText('Panadol 500mg', { exact: true })).toBeVisible();
     await expect(page.getByText('Total Amount')).toBeVisible();
 
     // 4. Trigger Payment Dialog (F9)
@@ -544,7 +544,7 @@ test.describe('POS Billing Step 6 Hardened End-to-End Test Suite', () => {
     await page.reload();
 
     // Verify cart was restored from sessionStorage
-    await expect(page.getByText('Panadol 500mg')).toBeVisible();
+    await expect(page.getByText('Panadol 500mg', { exact: true })).toBeVisible();
 
     // Extract idempotency key after reload
     const keyAfter = await page.evaluate(() => {

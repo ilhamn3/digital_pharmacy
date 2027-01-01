@@ -10,6 +10,7 @@ import { requireRoles } from '../middleware/rbac.js';
 import { logAudit, logAuditWithClient } from '../services/audit.service.js';
 import { getColomboDateStr, getColomboDateFormatted, getColomboTimestamp } from '../utils/date.js';
 import { loadBusinessSettings } from '../services/business-settings.service.js';
+import { loadSkippedBatches, sellableSql, stockNotice } from '../services/sellable-stock.service.js';
 import {
   allocateBillDiscount,
   compareIds,
@@ -327,7 +328,7 @@ async function fetchSaleDto(
        p.generic_name,
        p.unit,
        b.batch_no,
-       b.expiry_date
+       b.expiry_date::text AS expiry_date
      FROM sale_items si
      JOIN products p ON si.product_id = p.id
      JOIN batches b ON si.batch_id = b.id
@@ -468,13 +469,11 @@ async function computeCheckout(
   const { items, billDiscount, doctorName, patientName } = input;
 
   const settingsRes = await client.query(
-    `SELECT key, value FROM settings WHERE key IN ('role_discount_limits', 'rx_settings', 'inventory_settings')`
+    `SELECT key, value FROM settings WHERE key IN ('role_discount_limits', 'rx_settings')`
   );
   const settingsMap = new Map<string, any>(settingsRes.rows.map((r) => [r.key, r.value]));
   const roleLimits = settingsMap.get('role_discount_limits') || { cashier: 5.0, pharmacist: 15.0, owner: 100.0 };
   const rxSettings = settingsMap.get('rx_settings') || { rx_requires_pharmacist: true };
-  const invSettings = settingsMap.get('inventory_settings') || { min_sellable_shelf_life_days: 0 };
-  const minShelfLife = Math.max(0, invSettings.min_sellable_shelf_life_days || 0);
   const business = await loadBusinessSettings(client);
 
   // Deterministic product order (UUID) for locking, to avoid cross-transaction deadlocks
@@ -553,20 +552,23 @@ async function computeCheckout(
     const batchRes = await client.query(
       `SELECT id, batch_no, expiry_date::text, cost_price::text, mrp::text, pack_price::text, pack_size,
               current_quantity::text
-       FROM batches
-       WHERE product_id = $1
-         AND is_active = true
-         AND current_quantity > 0
-         AND expiry_date >= CURRENT_DATE + make_interval(days => $2::int)
-       ORDER BY expiry_date ASC, id ASC
+       FROM batches b
+       WHERE b.product_id = $1 AND ${sellableSql('b')}
+       ORDER BY b.expiry_date ASC, b.id ASC
        ${lock ? 'FOR UPDATE' : ''}`,
-      [productId, minShelfLife]
+      [productId]
     );
     const available = batchRes.rows.reduce((sum, b) => sum.plus(new Decimal(b.current_quantity)), new Decimal(0));
     if (available.lt(totalBaseQty)) {
+      const skipped = (await loadSkippedBatches(client, [productId])).get(productId) ?? [];
+      const shortage = `Insufficient sellable stock for '${prod.name}'. Requested ${totalBaseQty.toFixed(2)}, but only ${available.toFixed(2)} can be sold.`;
+      const sellable = batchRes.rows.map((b) => ({ batchNo: b.batch_no, expiryDate: b.expiry_date }));
+      const notice = stockNotice(prod.name, skipped, sellable);
       return fail(400, {
         error: 'INSUFFICIENT_STOCK',
-        message: `Insufficient sellable stock for '${prod.name}'. Requested ${totalBaseQty.toFixed(2)}, but only ${available.toFixed(2)} available across active non-expired batches.`,
+        // Nothing sellable left: say which batches are on the shelf and why they are refused.
+        message: !notice ? shortage : sellable.length === 0 ? notice : `${shortage} ${notice}`,
+        skippedBatches: skipped,
         productId,
         productName: prod.name,
         requestedQuantity: totalBaseQty.toNumber(),
@@ -729,6 +731,12 @@ const quoteSchema = z.object({
   patientName: z.string().max(100).optional().nullable()
 });
 
+/** One entry per batch, in FEFO order (several lines can take from the same batch). */
+const uniqueBatches = (slices: SliceAllocation[]) =>
+  [...new Map(slices.map((s) => [s.batchId, { batchNo: s.batchNo, expiryDate: s.expiryDate }])).values()].sort((a, b) =>
+    a.expiryDate < b.expiryDate ? -1 : a.expiryDate > b.expiryDate ? 1 : 0
+  );
+
 saleRouter.post('/quote', async (req: AuthenticatedRequest, res: Response) => {
   const parsed = quoteSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -741,6 +749,11 @@ saleRouter.post('/quote', async (req: AuthenticatedRequest, res: Response) => {
     await client.query('ROLLBACK');
     if (!result.ok) return res.status(result.status).json(result.body);
     const q = result.value;
+    const skipped = await loadSkippedBatches(client, [...new Set(q.slices.map((s) => s.productId))]);
+    const stockNotices = [...skipped].map(([productId, batches]) => {
+      const used = q.slices.filter((s) => s.productId === productId);
+      return { productId, message: stockNotice(used[0].productName, batches, uniqueBatches(used)), skippedBatches: batches };
+    });
     const lines = new Map<number, any>();
     for (const s of q.slices) {
       const line = lines.get(s.lineNo) ?? {
@@ -776,7 +789,9 @@ saleRouter.post('/quote', async (req: AuthenticatedRequest, res: Response) => {
             baseQuantity: l.baseQuantity.toFixed(2),
             lineTotal: l.lineTotal.toFixed(2),
             taxAmount: l.taxAmount.toFixed(2)
-          }))
+          })),
+        /** Batches FEFO passed over (expired, or under the minimum shelf life) and what is used instead. */
+        stockNotices
       }
     });
   } catch (error: any) {

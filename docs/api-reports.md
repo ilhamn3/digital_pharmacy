@@ -151,7 +151,7 @@ Per category, sorted by net sales. Products without a category are grouped as `U
 
 ### 2.5 `GET /slow-movers`
 
-Active products with non-expired stock on hand that are not selling:
+Active products with sellable stock on hand (`docs/business-rules.md`, part H) that are not selling:
 
 - `dead`: no sale in the last `days` days.
 - `slow`: some sales, but more than 180 days of stock cover (`stockCoverDays` = stock on hand ÷ average daily sales over the window).
@@ -179,7 +179,8 @@ Active batches with stock:
 
 - `expiring`: value at cost expiring in 0–30, 31–60 and 61–90 days; `cumulative` adds them up (within 30, 60, 90).
 - `expired`: batches past expiry (`expiry_date < today`) still on hand.
-- `lowStock`: active products whose non-expired stock is at or below `reorder_level` (same rule as `GET /api/v1/stock/low-stock`).
+- A batch is `expired` from its expiry date itself, so `days0to30` covers 1 to 30 days. The field names are unchanged.
+- `lowStock`: active products whose sellable stock is at or below `reorder_level` (same rule as `GET /api/v1/stock/low-stock`).
 
 ```json
 {

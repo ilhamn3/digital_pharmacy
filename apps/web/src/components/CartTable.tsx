@@ -3,6 +3,7 @@ import { usePos } from '../context/PosContext.js';
 import { useAuth } from '../context/AuthContext.js';
 import { Trash2, AlertCircle, Calendar, Layers, ChevronDown, ChevronRight, Plus, Minus } from 'lucide-react';
 import { baseUnitsOf, formatMoney } from '../utils/cartMath.js';
+import { daysToExpiry } from '../utils/expiry.js';
 
 export const CartTable: React.FC = () => {
   const { items, updateItemQty, updateItemDiscount, removeItem, setItemSellMode } = usePos();
@@ -27,46 +28,40 @@ export const CartTable: React.FC = () => {
   const getExpiryBadge = (expiryDateStr?: string | null) => {
     if (!expiryDateStr) return null;
 
-    try {
-      const expDate = new Date(expiryDateStr);
-      const today = new Date();
-      const diffMs = expDate.getTime() - today.getTime();
-      const diffDays = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+    const diffDays = daysToExpiry(expiryDateStr);
+    if (diffDays === null) return null;
 
-      if (diffDays <= 0) {
-        return (
-          <span className="inline-flex items-center space-x-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-red-100 text-red-800 border border-red-300">
-            <AlertCircle className="w-3 h-3 text-red-600" />
-            <span>EXPIRED ({expiryDateStr})</span>
-          </span>
-        );
-      }
-      if (diffDays <= 30) {
-        return (
-          <span className="inline-flex items-center space-x-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-red-50 text-red-700 border border-red-200">
-            <AlertCircle className="w-3 h-3 text-red-600" />
-            <span>Exp: {expiryDateStr} ({diffDays}d)</span>
-          </span>
-        );
-      }
-      if (diffDays <= 90) {
-        return (
-          <span className="inline-flex items-center space-x-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">
-            <Calendar className="w-3 h-3 text-amber-600" />
-            <span>Exp: {expiryDateStr} ({diffDays}d)</span>
-          </span>
-        );
-      }
-
+    if (diffDays <= 0) {
       return (
-        <span className="inline-flex items-center space-x-1 text-[11px] text-slate-500">
-          <Calendar className="w-3 h-3 text-slate-400" />
-          <span>Exp: {expiryDateStr}</span>
+        <span className="inline-flex items-center space-x-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-red-100 text-red-800 border border-red-300">
+          <AlertCircle className="w-3 h-3 text-red-600" />
+          <span>EXPIRED ({expiryDateStr})</span>
         </span>
       );
-    } catch {
-      return null;
     }
+    if (diffDays <= 30) {
+      return (
+        <span className="inline-flex items-center space-x-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-red-50 text-red-700 border border-red-200">
+          <AlertCircle className="w-3 h-3 text-red-600" />
+          <span>Exp: {expiryDateStr} ({diffDays}d)</span>
+        </span>
+      );
+    }
+    if (diffDays <= 90) {
+      return (
+        <span className="inline-flex items-center space-x-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">
+          <Calendar className="w-3 h-3 text-amber-600" />
+          <span>Exp: {expiryDateStr} ({diffDays}d)</span>
+        </span>
+      );
+    }
+
+    return (
+      <span className="inline-flex items-center space-x-1 text-[11px] text-slate-500">
+        <Calendar className="w-3 h-3 text-slate-400" />
+        <span>Exp: {expiryDateStr}</span>
+      </span>
+    );
   };
 
   if (items.length === 0) {
@@ -88,6 +83,16 @@ export const CartTable: React.FC = () => {
       <div className="overflow-x-auto flex-1">
         {modeError && (
           <div role="alert" className="mx-3 my-1 text-xs text-red-600">{modeError}</div>
+        )}
+        {items.some((i) => i.stockNotice) && (
+          <div role="status" className="m-2 p-2 space-y-1 rounded border border-amber-300 bg-amber-50 text-xs font-medium text-amber-900">
+            {items.filter((i) => i.stockNotice).map((i) => (
+              <p key={i.productId} className="flex items-start space-x-1.5">
+                <AlertCircle className="w-3.5 h-3.5 mt-px text-amber-600 shrink-0" />
+                <span>{i.stockNotice}</span>
+              </p>
+            ))}
+          </div>
         )}
         <table className="w-full text-left text-xs border-collapse">
           <thead>
@@ -301,8 +306,8 @@ export const CartTable: React.FC = () => {
                                 </div>
                                 <div className="flex justify-between text-slate-500 mt-0.5">
                                   <span>Exp: {b.expiryDate}</span>
-                                  <span className="font-medium text-emerald-700">
-                                    Stock: {b.currentQuantity}
+                                  <span className={`font-medium ${b.isSellable === false ? 'text-red-700' : 'text-emerald-700'}`}>
+                                    {b.isSellable === false ? 'Not for sale' : 'Stock'}: {b.currentQuantity}
                                   </span>
                                 </div>
                               </div>

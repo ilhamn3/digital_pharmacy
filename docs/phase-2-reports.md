@@ -47,7 +47,7 @@ All reports use **completed** sales unless stated. Dates are bucketed by **Asia/
 | Gross profit | Net sales minus net COGS |
 | Margin % | Gross profit divided by net sales, shown to 2 decimals, `null` if net sales is 0 |
 | Dead stock | Product with stock on hand and **no sale in N days** (N configurable, default 90) |
-| Expiry loss risk | Value at cost of non-expired stock expiring within 30, 60 or 90 days |
+| Expiry loss risk | Value at cost of non-expired stock (a batch is expired from its expiry date) expiring within 30, 60 or 90 days |
 | Customer outstanding | `customers.credit_balance`, plus ledger history |
 | Supplier dues | `suppliers.outstanding_balance`, plus ledger history |
 

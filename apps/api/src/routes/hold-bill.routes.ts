@@ -7,6 +7,7 @@ import { AuthenticatedRequest } from '../types/auth.js';
 import { logAudit, logAuditWithClient } from '../services/audit.service.js';
 import { loadBusinessSettings } from '../services/business-settings.service.js';
 import { enteredUnitPrice, toBaseQuantity } from '../services/pricing.service.js';
+import { loadSkippedBatches, sellableSql, stockNotice } from '../services/sellable-stock.service.js';
 
 export const holdBillRouter = Router();
 
@@ -137,7 +138,7 @@ holdBillRouter.post('/', async (req: AuthenticatedRequest, res: Response) => {
     );
     const holdBill = holdRes.rows[0];
 
-    // 4. Insert hold_bill_items (estimated price per ENTERED unit from the earliest active batch, no stock deduction)
+    // 4. Insert hold_bill_items (estimated price per ENTERED unit from the earliest sellable batch, no stock deduction)
     const business = await loadBusinessSettings(client);
     const insertedItems = [];
     for (const item of items) {
@@ -152,9 +153,9 @@ holdBillRouter.post('/', async (req: AuthenticatedRequest, res: Response) => {
         });
       }
       const batchRes = await client.query(
-        `SELECT mrp, pack_price::text, pack_size FROM batches
-         WHERE product_id = $1 AND is_active = true AND current_quantity > 0 AND expiry_date >= CURRENT_DATE 
-         ORDER BY expiry_date ASC LIMIT 1`,
+        `SELECT b.mrp, b.pack_price::text, b.pack_size FROM batches b
+         WHERE b.product_id = $1 AND ${sellableSql('b')}
+         ORDER BY b.expiry_date ASC, b.id ASC LIMIT 1`,
         [item.productId]
       );
       const estUnitPrice = batchRes.rows[0]?.mrp
@@ -309,6 +310,7 @@ holdBillRouter.get('/:id/resume', async (req: AuthenticatedRequest, res: Respons
 
     // Re-price (per entered unit) and check current stock availability (base units) for each item
     const business = await loadBusinessSettings(client);
+    const skippedByProduct = await loadSkippedBatches(client, [...new Set(itemsRes.rows.map((i) => i.product_id as string))]);
     const repricedItems = [];
     let allAvailable = true;
 
@@ -317,13 +319,10 @@ holdBillRouter.get('/:id/resume', async (req: AuthenticatedRequest, res: Respons
 
       // Query available batches
       const batchRes = await client.query(
-        `SELECT id, batch_no, mrp, pack_price::text, pack_size, current_quantity, expiry_date
-         FROM batches
-         WHERE product_id = $1 
-           AND is_active = true 
-           AND current_quantity > 0 
-           AND expiry_date >= CURRENT_DATE
-         ORDER BY expiry_date ASC`,
+        `SELECT id, batch_no, mrp, pack_price::text, pack_size, current_quantity, expiry_date::text AS expiry_date
+         FROM batches b
+         WHERE b.product_id = $1 AND ${sellableSql('b')}
+         ORDER BY b.expiry_date ASC, b.id ASC`,
         [item.product_id]
       );
 
@@ -352,6 +351,8 @@ holdBillRouter.get('/:id/resume', async (req: AuthenticatedRequest, res: Respons
 
       const heldPriceDec = new Decimal(item.unit_price);
       const isPriceChanged = !currentMrpDec.equals(heldPriceDec);
+      const skippedBatches = skippedByProduct.get(item.product_id) ?? [];
+      const nextBatch = batchRes.rows.slice(0, 1).map((b) => ({ batchNo: b.batch_no, expiryDate: b.expiry_date }));
 
       repricedItems.push({
         id: item.id,
@@ -367,7 +368,9 @@ holdBillRouter.get('/:id/resume', async (req: AuthenticatedRequest, res: Respons
         heldPrice: heldPriceDec.toFixed(2),
         priceChanged: isPriceChanged,
         availableStock: availableStockDec.toFixed(2),
-        isAvailable: isSufficient
+        isAvailable: isSufficient,
+        skippedBatches,
+        stockNotice: stockNotice(item.product_name, skippedBatches, nextBatch)
       });
     }
 

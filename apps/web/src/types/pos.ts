@@ -6,6 +6,8 @@ export interface BatchDetail {
   initialQuantity: string | number;
   currentQuantity: string | number;
   isExpired?: boolean;
+  /** The server's selling rule: in stock, not expired (the expiry date counts as expired), minimum shelf life met. */
+  isSellable?: boolean;
   /** Step 8c: price of one pack from the server: the batch pack price as entered (else MRP per unit x pack size). */
   packPrice?: string | null;
   /** Step 8c: server-computed price of one loose unit (null when pack size is 1). */
@@ -58,6 +60,8 @@ export interface CartItem {
   lineTotal: string; // Gross minus discount
   availableStock: number;
   nearestExpiryDate?: string | null;
+  /** From the server: names stock that was passed over (expired) and the batch used instead. */
+  stockNotice?: string | null;
   batches?: BatchDetail[];
 }
 
@@ -105,6 +109,7 @@ export interface HoldBillItem {
   heldPrice?: number | string;
   availableStock: number | string;
   isStockAvailable: boolean;
+  stockNotice?: string | null;
   priceChanged?: boolean;
 }
 

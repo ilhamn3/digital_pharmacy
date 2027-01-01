@@ -29,6 +29,8 @@ interface ServerQuote {
   taxInclusive: boolean;
   subtotal: string;
   billDiscount: string;
+  /** Stock FEFO passed over (expired) and the batches used instead. */
+  stockNotices?: { productId: string; message: string }[];
 }
 
 export const PaymentDialog: React.FC<PaymentDialogProps> = ({ isOpen, onClose, onSuccess }) => {
@@ -268,6 +270,14 @@ export const PaymentDialog: React.FC<PaymentDialogProps> = ({ isOpen, onClose, o
             <X className="w-4 h-4" />
           </button>
         </div>
+
+        {quote?.stockNotices && quote.stockNotices.length > 0 && (
+          <div role="status" className="m-4 mb-0 p-3 bg-amber-50 border border-amber-300 rounded-lg text-amber-900 text-xs space-y-1">
+            {quote.stockNotices.map((n) => (
+              <p key={n.productId}>{n.message}</p>
+            ))}
+          </div>
+        )}
 
         {/* Server Error / Retry Banner */}
         {serverError && (

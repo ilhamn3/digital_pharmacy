@@ -2,6 +2,7 @@ import Decimal from 'decimal.js';
 import { z } from 'zod';
 import { pool } from '../../db/pool.js';
 import { getExpirySummary } from '../expiry-returns.service.js';
+import { expiredSql, sellableSql } from '../sellable-stock.service.js';
 import { money } from './money.js';
 import { colomboDateSchema, ReportParamsError } from './params.js';
 import { Money, Quantity, Queryable } from './types.js';
@@ -12,7 +13,8 @@ import { Money, Quantity, Queryable } from './types.js';
  * These are **as-of-now** reports (project lead's decision): they read current batch
  * quantities and ignore any `from`/`to` filter. Conventions shared with the stock routes:
  * - only active batches (`batches.is_active`) with `current_quantity > 0` are stock;
- * - a batch is expired when `expiry_date < today` (Colombo date), so it is sellable on its expiry date;
+ * - a batch is expired from its expiry date (Colombo date), and "stock on hand" of slow movers and low
+ *   stock means sellable stock: both come from sellable-stock.service.ts. Stock value includes expired stock;
  * - stock is valued with the batch's own `cost_price` and `mrp`.
  * Values are rounded once per aggregate (bucket, category); per-batch and per-product rows are
  * rounded individually, so a list of rows can differ from its bucket total by a few cents.
@@ -44,7 +46,7 @@ export interface SlowMover {
   category: string;
   /** 'dead': stock on hand and no sale in `days` days. 'slow': stock cover over 180 days. */
   status: 'dead' | 'slow';
-  /** Non-expired stock on hand. */
+  /** Sellable stock on hand. */
   stockOnHand: Quantity;
   stockValueAtCost: Money;
   /** Units sold on completed sales in the look-back window. */
@@ -100,7 +102,7 @@ export interface LowStockProduct {
 
 export interface InventoryRiskReport {
   asOf: string;
-  /** Non-expired stock by days until expiry: 0-30, 31-60, 61-90. */
+  /** Non-expired stock by days until expiry: 1-30 (named days0to30), 31-60, 61-90. */
   expiring: { days0to30: StockBucket; days31to60: StockBucket; days61to90: StockBucket };
   /** Running totals of the buckets above (within 30, 60, 90 days); they add up exactly. */
   cumulative: { within30: StockBucket; within60: StockBucket; within90: StockBucket };
@@ -194,7 +196,7 @@ export async function getSlowMovers(options: SlowMoversOptions = {}, db: Queryab
     stock AS (
       SELECT b.product_id, sum(b.current_quantity) AS qty, sum(b.current_quantity * b.cost_price) AS cost
       FROM batches b CROSS JOIN w
-      WHERE b.is_active AND b.current_quantity > 0 AND b.expiry_date >= w.today
+      WHERE ${sellableSql('b', 'w.today')}
       GROUP BY b.product_id
     ),
     sold AS (
@@ -284,7 +286,7 @@ const bucket = (a: BucketAcc): StockBucket => ({
 });
 
 /**
- * Expiry loss risk (value at cost expiring in 0-30 / 31-60 / 61-90 days, plus cumulative),
+ * Expiry loss risk (value at cost expiring in 1-30 / 31-60 / 61-90 days, plus cumulative),
  * expired stock still on hand, and low-stock products.
  *
  * @param options `{ today? }`
@@ -299,6 +301,7 @@ export async function getInventoryRisk(options: AsOfOptions = {}, db: Queryable 
     SELECT b.id, b.batch_no, b.product_id, p.name, ${CATEGORY} AS category,
            b.expiry_date::text                         AS expiry,
            (b.expiry_date - $1::date)                  AS days_left,
+           ${expiredSql('b', '$1::date')}              AS expired,
            b.current_quantity::text                    AS qty,
            (b.current_quantity * b.cost_price)::text   AS cost
     FROM batches b
@@ -314,7 +317,7 @@ export async function getInventoryRisk(options: AsOfOptions = {}, db: Queryable 
   const expiredBatches: RiskBatch[] = [];
   for (const r of batchRes.rows) {
     const daysLeft = Number(r.days_left);
-    const target = daysLeft < 0 ? acc.expired : daysLeft <= 30 ? acc.d30 : daysLeft <= 60 ? acc.d60 : acc.d90;
+    const target = r.expired ? acc.expired : daysLeft <= 30 ? acc.d30 : daysLeft <= 60 ? acc.d60 : acc.d90;
     target.batchCount++;
     target.quantity = target.quantity.plus(r.qty);
     target.cost = target.cost.plus(r.cost);
@@ -329,7 +332,7 @@ export async function getInventoryRisk(options: AsOfOptions = {}, db: Queryable 
       quantity: qty(D(r.qty)),
       valueAtCost: money(D(r.cost).toDecimalPlaces(2, Decimal.ROUND_HALF_UP))
     };
-    (daysLeft < 0 ? expiredBatches : expiringBatches).push(row);
+    (r.expired ? expiredBatches : expiringBatches).push(row);
   }
 
   const b30 = bucket(acc.d30);
@@ -345,14 +348,14 @@ export async function getInventoryRisk(options: AsOfOptions = {}, db: Queryable 
   const lowRes = await db.query(
     `
     SELECT p.id, p.name, ${CATEGORY} AS category, p.reorder_level::text AS reorder_level,
-           COALESCE(sum(b.current_quantity) FILTER (WHERE b.expiry_date >= $1::date), 0)::text AS stock,
-           ROUND(COALESCE(sum(b.current_quantity * b.cost_price) FILTER (WHERE b.expiry_date >= $1::date), 0), 2)::text AS value
+           COALESCE(sum(b.current_quantity) FILTER (WHERE ${sellableSql('b', '$1::date')}), 0)::text AS stock,
+           ROUND(COALESCE(sum(b.current_quantity * b.cost_price) FILTER (WHERE ${sellableSql('b', '$1::date')}), 0), 2)::text AS value
     FROM products p
     LEFT JOIN batches b ON b.product_id = p.id AND b.is_active
     WHERE p.is_active
     GROUP BY p.id
-    HAVING COALESCE(sum(b.current_quantity) FILTER (WHERE b.expiry_date >= $1::date), 0) <= p.reorder_level
-    ORDER BY COALESCE(sum(b.current_quantity) FILTER (WHERE b.expiry_date >= $1::date), 0) - p.reorder_level, p.name
+    HAVING COALESCE(sum(b.current_quantity) FILTER (WHERE ${sellableSql('b', '$1::date')}), 0) <= p.reorder_level
+    ORDER BY COALESCE(sum(b.current_quantity) FILTER (WHERE ${sellableSql('b', '$1::date')}), 0) - p.reorder_level, p.name
     `,
     [asOf]
   );
@@ -399,7 +402,7 @@ export async function getStockValuation(options: AsOfOptions = {}, db: Queryable
            sum(b.current_quantity)::text                            AS qty,
            ROUND(sum(b.current_quantity * b.cost_price), 2)::text   AS cost,
            ROUND(sum(b.current_quantity * b.mrp), 2)::text          AS mrp,
-           ROUND(COALESCE(sum(b.current_quantity * b.cost_price) FILTER (WHERE b.expiry_date < $1::date), 0), 2)::text AS expired
+           ROUND(COALESCE(sum(b.current_quantity * b.cost_price) FILTER (WHERE ${expiredSql('b', '$1::date')}), 0), 2)::text AS expired
     FROM batches b
     JOIN products p ON p.id = b.product_id
     WHERE b.is_active AND b.current_quantity > 0

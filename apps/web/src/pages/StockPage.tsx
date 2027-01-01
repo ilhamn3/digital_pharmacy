@@ -245,7 +245,7 @@ export const StockPage: React.FC = () => {
               <div>
                 <h3 className="font-bold text-sm text-slate-900">Opening Stock Batch Import (Owner Only)</h3>
                 <p className="text-slate-500">
-                  Columns: <code>barcode</code> or <code>product_id</code>, <code>batch_no</code>, <code>expiry_date</code> (YYYY-MM-DD),{' '}
+                  Columns: <code>barcode</code> or <code>product_id</code>, <code>batch_no</code>, <code>expiry_date</code> (YYYY-MM-DD, or a month such as 12/2026, stored as its last day),{' '}
                   <code>quantity</code>, <code>cost_price</code> (or <code>pack_cost</code> + <code>pack_size</code>), <code>mrp</code>. Max 5,000 rows.
                 </p>
               </div>

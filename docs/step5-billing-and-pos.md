@@ -53,7 +53,7 @@ Implemented in [apps/api/src/routes/sale.routes.ts](file:///d:/Desktop/dp/apps/a
    - Product IDs sorted in ascending order prior to batch queries to ensure deterministic row lock acquisition.
    - Built-in transaction retry wrapper (up to 3 retries) on PostgreSQL error codes `40P01` (deadlock) or `40001` (serialization failure).
 4. **FEFO Allocation & Line Calculations**:
-   - Queries active, non-expired batches ordered by `expiry_date ASC, id ASC FOR UPDATE`.
+   - Queries sellable batches (never on or after the expiry date; `docs/business-rules.md`, part H) ordered by `expiry_date ASC, id ASC FOR UPDATE`.
    - Slices line items across multiple batches if necessary.
    - Proportional discount allocation per slice.
    - `sale_items.line_total = ROUND((quantity * unit_selling_price) - discount_amount, 2)`.

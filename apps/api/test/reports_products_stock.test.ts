@@ -299,11 +299,11 @@ describe('getSlowMovers', () => {
         daysSinceLastSale: 24
       });
       expect(mine.get(f.products.box)).toMatchObject({ status: 'slow', stockOnHand: '989.00', stockCoverDays: 6847, lastSaleDate: '2024-02-20', daysSinceLastSale: 19 });
-      // RISK: never sold; only non-expired stock counts (E1 expired yesterday).
+      // RISK: never sold; only sellable stock counts (E1 expired yesterday, E2 expires today).
       expect(mine.get(s.products.risk)).toMatchObject({
         status: 'dead',
-        stockOnHand: '23.00',
-        stockValueAtCost: '61.19',
+        stockOnHand: '20.00',
+        stockValueAtCost: '51.20',
         quantitySoldInWindow: '0.00',
         stockCoverDays: null,
         lastSaleDate: null,
@@ -361,7 +361,7 @@ describe('getInventoryRisk', () => {
     expired: minus(after.expired, before.expired)
   });
 
-  it('buckets stock by days to expiry (0-30, 31-60, 61-90), with expired stock separate', async () => {
+  it('buckets stock by days to expiry (1-30, 31-60, 61-90), with expired stock separate', async () => {
     await inRolledBackTx(async (c) => {
       const f = await createReportFixture(c);
       const before = await getInventoryRisk({ today: STOCK_FIXTURE_TODAY }, c);
@@ -370,13 +370,13 @@ describe('getInventoryRisk', () => {
       expect(after.asOf).toBe('2024-03-10');
 
       expect(deltas(after, before)).toEqual({
-        d30: { batchCount: 2, quantity: '7.00', valueAtCost: '19.99' }, // E2 (0 days) + E3 (30 days)
+        d30: { batchCount: 1, quantity: '4.00', valueAtCost: '10.00' }, // E3 (30 days)
         d60: { batchCount: 1, quantity: '7.00', valueAtCost: '14.00' }, // E4 (31 days)
         d90: { batchCount: 1, quantity: '4.00', valueAtCost: '22.20' }, // E5 (90 days); E6 (91) excluded
-        c30: { batchCount: 2, quantity: '7.00', valueAtCost: '19.99' },
-        c60: { batchCount: 3, quantity: '14.00', valueAtCost: '33.99' },
-        c90: { batchCount: 4, quantity: '18.00', valueAtCost: '56.19' },
-        expired: { batchCount: 1, quantity: '10.00', valueAtCost: '10.00' } // E1, expired yesterday
+        c30: { batchCount: 1, quantity: '4.00', valueAtCost: '10.00' },
+        c60: { batchCount: 2, quantity: '11.00', valueAtCost: '24.00' },
+        c90: { batchCount: 3, quantity: '15.00', valueAtCost: '46.20' },
+        expired: { batchCount: 2, quantity: '13.00', valueAtCost: '19.99' } // E1 (yesterday) + E2 (today)
       });
 
       const days = new Map([...after.expiringBatches, ...after.expiredBatches].map((b) => [b.batchId, b.daysToExpiry]));
@@ -405,9 +405,9 @@ describe('getInventoryRisk', () => {
         productId: s.products.risk,
         name: 'Report Fixture RISK',
         category: 'Fixture Risk',
-        stockOnHand: '23.00', // expired E1 excluded
+        stockOnHand: '20.00', // E1 (expired) and E2 (expires today) excluded
         reorderLevel: '50.00',
-        valueAtCost: '61.19'
+        valueAtCost: '51.20'
       });
       expect(low.get(s.products.out)).toMatchObject({ stockOnHand: '0.00', valueAtCost: '0.00' });
       expect(low.get(s.products.fast)).toMatchObject({ stockOnHand: '5.00', reorderLevel: '5.00' }); // at the level counts
@@ -441,7 +441,7 @@ describe('getStockValuation', () => {
         quantity: '33.00',
         valueAtCost: '71.19',
         valueAtMrp: '114.00',
-        expiredValueAtCost: '10.00'
+        expiredValueAtCost: '19.99' // E1 + E2; still part of valueAtCost
       });
       // B1 985 x 2.5000 + B2 994 x 3.1234 = 5567.1596, rounded once per category.
       expect(cat.get('Fixture Analgesics')).toMatchObject({ batchCount: 2, quantity: '1979.00', valueAtCost: '5567.16', valueAtMrp: '9895.00', expiredValueAtCost: '0.00' });

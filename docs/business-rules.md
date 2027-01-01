@@ -326,8 +326,8 @@ Days left = expiry date − today's Asia/Colombo date. With the default settings
 | Expired | 0 or less | Write off in Stock & Expiry |
 
 - Only active batches with stock are listed.
-- **Selling is not affected.** The list blocks nothing at the till.
-- **The expiry date itself (day 0)** counts as expired here, because it is too late to return. The till and the Phase 2 stock reports treat a batch as sellable on its expiry date (Colombo date) and as expired from the next day, when nobody can sell it. On that one day the counts can differ.
+- **Selling is not affected** by the return window. Only the last group, Expired, cannot be sold (part H).
+- **The expiry date itself (day 0)** counts as expired here, at the till and in every report: they all use the rule in part H.
 
 ### Settings
 - The owner sets the three numbers in **Settings**. They must satisfy start > urgent ≥ deadline ≥ 1, otherwise `400 INVALID_RETURN_WINDOW`. Each change is audited.
@@ -349,6 +349,46 @@ Days left = expiry date − today's Asia/Colombo date. With the default settings
 - **Banner** after login when there are urgent batches. It can be dismissed until the next login, and comes back earlier if more batches become urgent.
 - **Stock valuation** has `expiryReturnWindow`. Those units are still in stock and in the totals.
 - **Weekly email (not built).** The data is ready at `GET /api/internal/reports/expiry-alerts`; see `docs/phase-3-expiry-alerts-contract.md`.
+
+---
+
+## H. What may be sold (expiry)
+
+### The rule
+- **A batch is not sold on its expiry date.** Its last selling day is the day before. This holds for every role; there is no override.
+- Stock may be sold or dispensed only when the batch is active, has stock, and `expiry date ≥ today + max(1, minimum shelf life)`.
+- "Today" is the Asia/Colombo date, whatever the server's time zone. The change happens at Colombo midnight.
+- The minimum shelf life is `inventory_settings.min_sellable_shelf_life_days` (default 0). For example, 30 means a batch needs at least 30 days left.
+- The rule is written once, in `apps/api/src/services/sellable-stock.service.ts`. Do not write an expiry comparison anywhere else. It is used by:
+  - sales and quotes, by the pack and loose;
+  - held bills, when held and when resumed;
+  - the stock shown as available: product list, product page, catalogue export, low stock, and the expiring and expired lists;
+  - the slow-mover, inventory-risk and stock-valuation reports, and the near-expiry list (part G);
+  - the development sales-history seed.
+
+### What the till shows
+- **FEFO skips a batch:** the cart and the payment dialog name the skipped batch and the later batch used instead.
+- **Only refused stock is left:** the till names the batch and why it cannot be sold, and adds nothing to the cart. The API returns `400 INSUFFICIENT_STOCK` with `skippedBatches`.
+- No cost or supplier data is in these messages, so a cashier may see them.
+
+### Stock counts and value
+- `totalStock` is what can be sold. `expiredQuantity` and `shortShelfLifeQuantity` (not expired, but under the minimum shelf life) are separate and never overlap with it.
+- Expired stock **stays in the stock value** until it is written off. Stock valuation shows it as `expiredValueAtCost`.
+- An **expired write-off** is accepted from the expiry date itself, so no batch is stuck unsellable and unwritable. Before that date it gets `400 BATCH_NOT_EXPIRED`.
+
+### Month-only expiry (EXP 12/2026)
+- A month is stored as its **last day**: 12/2026 becomes 2026-12-31.
+- So the **last selling day of a month-only batch is the day before the stored date**: 30 December 2026 in this example. This is an intentional safety margin, decided by the owner. The system does not record which batches were entered as a month.
+- The GRN screen, the GRN API, the product CSV and the opening-stock CSV all follow the same rule:
+
+| Accepted | Refused, with an error on that row |
+| --- | --- |
+| `2026-12-31` | `12/26`, `Dec 26` (two-digit year) |
+| `12/2026`, `12-2026`, `2026-12` | `01/12/2026`, `31/12/2026` (day and month order unclear) |
+| `Dec 2026`, `December 2026` | `2026-02-30`, `13/2026`, and anything else |
+
+- Years must be between 2000 and 2099. Nothing is guessed.
+- Before this rule the product CSV import guessed unknown formats: `12/26` became a date in 2001, and on a server set to Colombo time `Dec 2026` became 30 November 2026. Batches imported then may hold a wrong expiry date.
 
 ---
 
@@ -380,4 +420,4 @@ Days left = expiry date − today's Asia/Colombo date. With the default settings
 4. ~~**MRP per tablet has 2 decimals.**~~ Resolved in the fix pass: the pack MRP is stored as entered, so 12 tablets at Rs. 25.00 sell for 25.00.
 5. **Supplier credits.** Several shipments on one note: done in Step 8d (part F). Still open: does a supplier ever settle **one** shipment with several credit notes? That is not supported.
 6. ~~**Near-expiry returns.**~~ Resolved: returns from stock wait for the supplier's credit, like late customer returns (part F).
-7. **Selling on the expiry date.** The till still sells a batch on the day it expires. Should it stop on that day, or some days earlier?
+7. ~~**Selling on the expiry date.**~~ Resolved: a batch is not sold on its expiry date (part H).
