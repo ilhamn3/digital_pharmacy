@@ -30,6 +30,8 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
   PAYLOAD_TOO_LARGE: 'The CSV file exceeds the 5 MB size limit.',
   DUPLICATE_IMPORT_FILE: 'This exact file has already been imported. Duplicate opening stock imports are blocked.',
   IMPORT_VALIDATION_FAILED: 'Some rows in the import file failed validation. Please review the row errors below.',
+  ALREADY_CREDITED: 'One of these returns has already been credited.',
+  DUPLICATE_CREDIT_NOTE: 'This credit note number has already been recorded for this supplier.',
   INVALID_PAYLOAD: 'Invalid request payload.',
   IDEMPOTENCY_CONFLICT: 'This submission key was already used with different data. Please review and try again.'
 };
@@ -55,7 +57,9 @@ export function getFriendlyErrorMessage(err: unknown, fallback = 'Operation fail
           'BATCH_NOT_EXPIRED',
           'OVERPAYMENT_NOT_ALLOWED',
           'DAY_CLOSED',
-          'USERNAME_EXISTS'
+          'USERNAME_EXISTS',
+          'ALREADY_CREDITED',
+          'DUPLICATE_CREDIT_NOTE'
         ].includes(err.code) &&
         err.message
       ) {

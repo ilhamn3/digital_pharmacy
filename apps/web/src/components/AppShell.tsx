@@ -25,7 +25,9 @@ import {
   LayoutDashboard,
   Undo2,
   Upload,
-  Mail
+  Mail,
+  AlertTriangle,
+  X
 } from 'lucide-react';
 import { api } from '../utils/api.js';
 
@@ -80,6 +82,9 @@ export const AppShell: React.FC = () => {
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(false);
   const [isShortcutsOpen, setIsShortcutsOpen] = useState<boolean>(false);
   const [pendingReturnCount, setPendingReturnCount] = useState<number>(0);
+  const [expiry, setExpiry] = useState<{ badgeCount: number; urgentCount: number }>({ badgeCount: 0, urgentCount: 0 });
+  /** Urgent count when the banner was dismissed; it comes back if more batches become urgent, or after the next login. */
+  const [dismissedUrgent, setDismissedUrgent] = useState<number>(0);
   const canSeePendingReturns = user?.role === 'owner' || user?.role === 'pharmacist';
 
   // Nav badge: late customer returns waiting to go back to the supplier (owner + pharmacist only).
@@ -88,10 +93,18 @@ export const AppShell: React.FC = () => {
     let cancelled = false;
     const refresh = () => {
       Promise.resolve()
-        .then(() => api.get<{ pendingCount: number; awaitingCreditCount?: number }>('/supplier-returns/pending/count'))
+        .then(() => api.get<{ pendingCount: number; awaitingCreditCount?: number; stockReturnsAwaitingCredit?: number }>('/supplier-returns/pending/count'))
         .then((r) => {
-          // Items to send plus shipments' items still waiting for the supplier's credit.
-          if (!cancelled) setPendingReturnCount((Number(r?.pendingCount) || 0) + (Number(r?.awaitingCreditCount) || 0));
+          // Items to send, plus sent items and returns from stock still waiting for the supplier's credit.
+          const waiting = [r?.pendingCount, r?.awaitingCreditCount, r?.stockReturnsAwaitingCredit];
+          if (!cancelled) setPendingReturnCount(waiting.reduce<number>((sum, n) => sum + (Number(n) || 0), 0));
+        })
+        .catch(() => undefined);
+      // Near-expiry stock the supplier still takes back (badge), and how much of it is urgent (banner).
+      Promise.resolve()
+        .then(() => api.get<{ badgeCount: number; urgentCount: number }>('/supplier-returns/expiring/summary'))
+        .then((r) => {
+          if (!cancelled) setExpiry({ badgeCount: Number(r?.badgeCount) || 0, urgentCount: Number(r?.urgentCount) || 0 });
         })
         .catch(() => undefined);
     };
@@ -122,6 +135,14 @@ export const AppShell: React.FC = () => {
     }
     setCurrentPath(normalized);
   };
+
+  const openExpiringStock = () => {
+    window.history.pushState({}, '', '/supplier-returns?tab=expiring');
+    setCurrentPath('/supplier-returns');
+  };
+  // /pos is where everyone lands after login.
+  const showExpiryBanner =
+    canSeePendingReturns && expiry.urgentCount > dismissedUrgent && (currentPath === '/dashboard' || currentPath === '/pos');
 
   const allowedRoutes = ROUTE_REGISTRY.filter((r) => r.roles.includes(user.role));
   const matchedRoute = findRoute(currentPath);
@@ -162,9 +183,19 @@ export const AppShell: React.FC = () => {
                 <span
                   data-testid="pending-returns-badge"
                   aria-label={`${pendingReturnCount} awaiting supplier return`}
-                  className="ml-1 px-1.5 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[10px] font-bold"
+                  className="ml-1 shrink-0 whitespace-nowrap px-1.5 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[10px] font-bold"
                 >
                   {pendingReturnCount}
+                </span>
+              )}
+              {route.path === '/supplier-returns' && canSeePendingReturns && expiry.badgeCount > 0 && (
+                <span
+                  data-testid="expiring-returns-badge"
+                  aria-label={`${expiry.badgeCount} near-expiry batches to return to the supplier`}
+                  title={`${expiry.badgeCount} near-expiry batches to return to the supplier`}
+                  className="ml-1 shrink-0 whitespace-nowrap px-1.5 py-0.5 rounded-full bg-orange-700 text-white text-[10px] font-bold"
+                >
+                  {isSidebarCollapsed ? expiry.badgeCount : `${expiry.badgeCount} exp`}
                 </span>
               )}
               {!isSidebarCollapsed && route.shortcut && (
@@ -296,6 +327,30 @@ export const AppShell: React.FC = () => {
             </span>
           </div>
         </header>
+
+        {showExpiryBanner && (
+          <div
+            role="status"
+            data-testid="expiry-banner"
+            className="shrink-0 flex items-center gap-2 px-4 py-2 bg-orange-100 border-b border-orange-300 text-orange-900 text-xs"
+          >
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>
+              <strong>Urgent:</strong> {expiry.urgentCount} near-expiry batch(es) must go back to the supplier within days.
+            </span>
+            <button type="button" onClick={openExpiringStock} className="font-semibold underline">
+              View expiring stock
+            </button>
+            <button
+              type="button"
+              aria-label="Dismiss expiry warning"
+              onClick={() => setDismissedUrgent(expiry.urgentCount)}
+              className="ml-auto p-1 rounded hover:bg-orange-200"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
 
         <main className="flex-1 overflow-y-auto">
           {!matchedRoute ? (

@@ -4,6 +4,9 @@ import { api } from '../utils/api.js';
 import { useAuth } from '../context/AuthContext.js';
 import { formatMoney } from '../utils/cartMath.js';
 import { getFriendlyErrorMessage } from '../utils/errors.js';
+import { CreditNotesTab } from '../components/supplier-returns/CreditNotesTab.js';
+import { ExpiringSoonTab } from '../components/supplier-returns/ExpiringSoonTab.js';
+import { StockReturnsTab } from '../components/supplier-returns/StockReturnsTab.js';
 import { Loader2, Truck, Trash2, AlertTriangle, CheckCircle2, X, BadgeCheck } from 'lucide-react';
 
 export type PendingStatus = 'pending' | 'sent_to_supplier' | 'supplier_credited' | 'written_off';
@@ -91,13 +94,66 @@ export function validateCreditAmount(raw: string): string | null {
   return null;
 }
 
+type PageTab = 'late' | 'stock' | 'credit-notes' | 'expiring';
+const TABS: { id: PageTab; label: string }[] = [
+  { id: 'late', label: 'Late customer returns' },
+  { id: 'stock', label: 'Returns from stock' },
+  { id: 'credit-notes', label: 'Credit notes' },
+  { id: 'expiring', label: 'Expiring soon' }
+];
+
+/** Opens on the tab named in `?tab=` (the expiry banner links to `?tab=expiring`). */
+function initialTab(): PageTab {
+  const wanted = new URLSearchParams(window.location.search).get('tab');
+  return TABS.find((t) => t.id === wanted)?.id ?? 'late';
+}
+
+/** Owner and pharmacist only (route registry and API). */
+export const SupplierReturnsPage: React.FC = () => {
+  const [tab, setTab] = useState<PageTab>(initialTab);
+  const [suppliers, setSuppliers] = useState<SupplierOption[]>([]);
+
+  useEffect(() => {
+    api
+      .get<{ suppliers: SupplierOption[] }>('/suppliers?limit=200')
+      .then((res) => setSuppliers(res.suppliers || []))
+      .catch(() => setSuppliers([]));
+  }, []);
+
+  return (
+    <div className="max-w-[1440px] mx-auto p-4 space-y-4">
+      <div role="tablist" aria-label="Supplier returns" className="flex gap-1 border-b border-slate-300">
+        {TABS.map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            role="tab"
+            aria-selected={tab === t.id}
+            onClick={() => setTab(t.id)}
+            className={`px-4 py-2 text-xs font-semibold rounded-t-lg border border-b-0 ${
+              tab === t.id ? 'bg-white border-slate-300 text-emerald-700' : 'border-transparent text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+      {/* A credit note or a return can still belong to a supplier that is no longer active. */}
+      {tab === 'late' && <LateReturnsTab suppliers={suppliers.filter((s) => s.isActive)} />}
+      {tab === 'stock' && <StockReturnsTab />}
+      {tab === 'credit-notes' && <CreditNotesTab suppliers={suppliers} />}
+      {tab === 'expiring' && <ExpiringSoonTab suppliers={suppliers} />}
+    </div>
+  );
+};
+
 /**
  * "Return to supplier": late customer returns are refunded but never restocked. They wait here,
  * are sent back to the supplier (no stock and NO ledger change), and the supplier balance is
  * reduced only when the supplier's credit is recorded, for the amount the supplier confirmed.
  * Owner only: write off (pending, or sent and refused by the supplier) with a reason.
  */
-export const SupplierReturnsPage: React.FC = () => {
+const LateReturnsTab: React.FC<{ suppliers: SupplierOption[] }> = ({ suppliers }) => {
   const { user } = useAuth();
   const isOwner = user?.role === 'owner';
 
@@ -108,7 +164,6 @@ export const SupplierReturnsPage: React.FC = () => {
   const [message, setMessage] = useState<string | null>(null);
 
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [suppliers, setSuppliers] = useState<SupplierOption[]>([]);
   const [sendSupplierId, setSendSupplierId] = useState('');
   const [sendReason, setSendReason] = useState('');
   const [isSending, setIsSending] = useState(false);
@@ -144,13 +199,6 @@ export const SupplierReturnsPage: React.FC = () => {
   useEffect(() => {
     load();
   }, [load]);
-
-  useEffect(() => {
-    api
-      .get<{ suppliers: SupplierOption[] }>('/suppliers')
-      .then((res) => setSuppliers((res.suppliers || []).filter((s) => s.isActive)))
-      .catch(() => setSuppliers([]));
-  }, []);
 
   const items = data?.items || [];
   const shipments = useMemo(() => groupShipments(items), [items]);
@@ -277,7 +325,7 @@ export const SupplierReturnsPage: React.FC = () => {
   const canWriteOff = (i: PendingItem) => isOwner && (i.status === 'pending' || i.status === 'sent_to_supplier');
 
   return (
-    <div className="p-6 space-y-4">
+    <div className="p-6 space-y-4 bg-slate-950 rounded-lg">
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-xl font-bold text-slate-100">Return to Supplier</h1>
