@@ -55,7 +55,7 @@ Read-only sales, stock and money-owed reports for the owner and pharmacist, a CS
 | `/compare` | `month=YYYY-MM` (2000-01 or later) | month |
 | `/<name>/export.csv` | same as `/<name>` | CSV of the same data |
 
-Examples below come from the 6-month development seed (`docs/dev-sales-history-seed.md`). Lists are cut to one item. The Step 8c fields in these examples (`taxRefunded`, `netTaxCollected`, `overdueAmount`, `dueIn7DaysAmount`, `awaitingSupplierReturn`, `awaitingSupplierCredit` and the whole of section 2.11) are illustrative values, not regenerated from the seed.
+Examples below come from the 6-month development seed (`docs/dev-sales-history-seed.md`). Lists are cut to one item. The Step 8c fields in these examples (`taxRefunded`, `netTaxCollected`, `overdueAmount`, `dueIn7DaysAmount`, `awaitingSupplierReturn`, `awaitingSupplierCredit`, `expiryReturnWindow` and the whole of section 2.11) are illustrative values, not regenerated from the seed.
 
 ### 2.1 `GET /summary`
 
@@ -229,13 +229,16 @@ Current stock at cost and at MRP by category, covering all active batches with s
   "totals": { "productCount": 49, "batchCount": 100, "quantity": "145664.00",
     "valueAtCost": "1320845.54", "valueAtMrp": "1914534.00", "expiredValueAtCost": "12165.00" },
   "awaitingSupplierReturn": { "itemCount": 2, "quantity": "20.00", "valueAtCost": "60.00" },
-  "awaitingSupplierCredit": { "itemCount": 1, "quantity": "5.00", "valueAtCost": "15.00" }
+  "awaitingSupplierCredit": { "itemCount": 1, "quantity": "5.00", "valueAtCost": "15.00" },
+  "expiryReturnWindow": { "batchCount": 3, "urgentCount": 1, "valueAtCost": "150.00" }
 }
 ```
 
 `awaitingSupplierReturn` (Step 8c) covers late customer returns waiting to go back to the supplier (`pending_supplier_returns` with status `pending`), valued at their batch cost. It is **not** included in `totals` or the category rows, because those units are not in sellable stock. The CSV has an extra row after the total, "Awaiting supplier return (not in stock)".
 
-`awaitingSupplierCredit` (Step 8c fix pass) covers items already sent to the supplier whose credit the supplier has not yet confirmed (status `sent_to_supplier`), also at batch cost and also outside `totals`. The supplier balance does not change until the credit is recorded. The CSV ends with the row "Sent to supplier - credit not confirmed (not in stock)".
+`awaitingSupplierCredit` (Step 8c fix pass) covers items already sent to the supplier whose credit the supplier has not yet confirmed (status `sent_to_supplier`), also at batch cost and also outside `totals`. The supplier balance does not change until the credit is recorded. It does not include returns made from stock that await a credit; those are on the Suppliers page (`awaitingCredit`). The CSV ends with the row "Sent to supplier - credit not confirmed (not in stock)".
+
+`expiryReturnWindow` (Step 8d) counts the batches the supplier still takes back: return window plus urgent, with `urgentCount` on its own. These units **are** in stock and in `totals`. It is not in the CSV or in the monthly internal report. Rules: `docs/business-rules.md`, part G.
 
 ### 2.8 `GET /credit-outstanding`
 
@@ -583,6 +586,8 @@ If history ever grows far beyond two years, the next step would be to store each
 ---
 
 ## 8. Internal endpoint for the agent
+
+This section describes the monthly report. A second endpoint under the same path and guards, `GET /api/internal/reports/expiry-alerts` (Step 8d), is described in `docs/phase-3-expiry-alerts-contract.md`.
 
 `GET /api/internal/reports/monthly` gives the Phase 3 agent (`apps/agent`) one month's aggregated figures in a single call. It runs the same service functions as the user routes and returns totals only.
 

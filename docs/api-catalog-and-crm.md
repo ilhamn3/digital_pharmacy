@@ -49,6 +49,12 @@ Retail cashiers in Sri Lanka operate the billing counter and POS search. They mu
 | `PUT` | `/:id` | Owner, Pharmacist | Update supplier details. |
 | `PATCH`| `/:id/status` | Owner, Pharmacist | Soft activate / deactivate supplier. |
 
+Step 8d adds `returnDeadlineDays` (1–730) and `returnWindowStartDays` (2–730), both nullable, to the supplier responses and to `POST` / `PUT`. Only the owner may send them (`403 FORBIDDEN`). An inconsistent pair gets `400 INVALID_RETURN_WINDOW`. Ledger entries also carry `creditReference` (null unless the entry is a supplier credit) and `creditNoteDate` (set only for credit notes, not for single credits).
+
+The list, detail and ledger responses also carry `awaitingCredit: { returnCount, valueAtCost }`: returns sent to the supplier that are not credited yet, at cost. It is information only. The payable balance, dues and ageing do not include it.
+
+See `docs/api-supplier-returns.md` for credit notes and near-expiry stock.
+
 ---
 
 ### 3.3 Customers (`/api/v1/customers`)
