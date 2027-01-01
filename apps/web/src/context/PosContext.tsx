@@ -37,6 +37,9 @@ interface PosContextType {
 
 const PosContext = createContext<PosContextType | undefined>(undefined);
 
+/** The server decides; `isSellable` is missing only on an older server. */
+const canSell = (b: any) => b.isSellable ?? (!b.isExpired && Number(b.currentQuantity) > 0);
+
 export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const initial = useMemo(() => loadCartState(), []);
 
@@ -150,6 +153,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       let packPrice: string | null = null;
       let loosePrice: string | null = null;
       let isTaxable = true;
+      let stockNotice: string | null = null;
       const packSize = Math.max(1, Number(product.packSize || 1));
 
       try {
@@ -159,9 +163,10 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           allowFractionalQty = Boolean(p.allowFractionalQty || p.allow_fractional_qty);
           isTaxable = p.isTaxable !== false;
           batches = p.batches || [];
+          stockNotice = p.stockNotice || null;
 
-          // Nearest expiry among non-expired batches
-          const validBatches = batches.filter((b: any) => !b.isExpired && Number(b.currentQuantity) > 0);
+          // Nearest expiry among the batches that can be sold
+          const validBatches = batches.filter(canSell);
           if (validBatches.length > 0) {
             nearestExpiry = validBatches[0].expiryDate;
             unitPrice = String(validBatches[0].mrp);
@@ -216,6 +221,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         lineTotal: calculated.lineTotal,
         availableStock,
         nearestExpiryDate: nearestExpiry,
+        stockNotice,
         batches
       };
 
@@ -307,7 +313,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if ((mode === 'pack' && !packPrice) || (mode === 'loose' && !loosePrice)) {
         try {
           const res = await api.get<{ product: any }>(`/products/${productId}`);
-          const b = (res?.product?.batches || []).find((x: any) => !x.isExpired && Number(x.currentQuantity) > 0);
+          const b = (res?.product?.batches || []).find(canSell);
           packPrice = b?.packPrice != null ? String(b.packPrice) : packPrice;
           loosePrice = b?.loosePrice != null ? String(b.loosePrice) : loosePrice;
         } catch {
@@ -428,7 +434,8 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           discountValue: 0,
           discountAmount: calculated.discountAmount,
           lineTotal: calculated.lineTotal,
-          availableStock: Number(hi.availableStock || 0)
+          availableStock: Number(hi.availableStock || 0),
+          stockNotice: hi.stockNotice || null
         };
       });
 

@@ -3,6 +3,7 @@ import Decimal from 'decimal.js';
 import { api, getAccessToken } from '../utils/api.js';
 import { formatMoney, formatNumber } from '../utils/cartMath.js';
 import { getFriendlyErrorMessage } from '../utils/errors.js';
+import { daysToExpiry } from '../utils/expiry.js';
 import {
   Search,
   Plus,
@@ -34,6 +35,7 @@ interface ProductRow {
   isActive: boolean;
   totalStock: string;
   expiredQuantity: string;
+  shortShelfLifeQuantity?: string;
   activeBatchCount: number;
   mrp: string | null;
 }
@@ -53,10 +55,7 @@ interface BatchDetail {
 const PAGE_SIZE = 20;
 
 export function getExpiryBadge(expiryDateStr: string): { label: string; className: string } {
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const exp = new Date(expiryDateStr);
-  const diffDays = Math.ceil((exp.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+  const diffDays = daysToExpiry(expiryDateStr) ?? 0;
 
   if (diffDays <= 0) {
     return { label: 'Expired', className: 'bg-red-100 text-red-800 border-red-300' };
@@ -470,6 +469,11 @@ export const ProductsPage: React.FC = () => {
                         {new Decimal(p.expiredQuantity || '0').gt(0) && (
                           <div className="text-[10px] text-red-600">
                             +{formatNumber(p.expiredQuantity)} expired
+                          </div>
+                        )}
+                        {new Decimal(p.shortShelfLifeQuantity || '0').gt(0) && (
+                          <div className="text-[10px] text-amber-700">
+                            +{formatNumber(p.shortShelfLifeQuantity!)} under minimum shelf life
                           </div>
                         )}
                       </td>

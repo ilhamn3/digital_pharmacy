@@ -1,4 +1,5 @@
 import Decimal from 'decimal.js';
+import { daysToExpiry } from './expiry.js';
 
 export interface PurchaseLineMathInput {
   packsReceived: number | string;
@@ -68,10 +69,7 @@ export function calculatePurchaseLine(
   }
 
   if (line.expiryDate && /^\d{4}-\d{2}-\d{2}$/.test(line.expiryDate)) {
-    const today = new Date(referenceDate);
-    today.setHours(0, 0, 0, 0);
-    const exp = new Date(line.expiryDate);
-    const diffDays = Math.ceil((exp.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+    const diffDays = daysToExpiry(line.expiryDate, referenceDate) ?? 0;
     if (diffDays <= 0) {
       isExpired = true;
       warnings.push(`Batch${line.batchNo ? ` '${line.batchNo}'` : ''} is already expired (${line.expiryDate}).`);

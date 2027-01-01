@@ -106,7 +106,7 @@ export const InventoryRiskWidget: React.FC = () => {
           data && (
             <div className="space-y-4">
               <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
-                <RiskTile label="Expiring in 0–30 days" value={formatMoney(data.expiring.days0to30.valueAtCost)} detail={batches(data.expiring.days0to30)} tone="amber" icon={CalendarClock} />
+                <RiskTile label="Expiring in 1–30 days" value={formatMoney(data.expiring.days0to30.valueAtCost)} detail={batches(data.expiring.days0to30)} tone="amber" icon={CalendarClock} />
                 <RiskTile label="Expiring in 31–60 days" value={formatMoney(data.expiring.days31to60.valueAtCost)} detail={batches(data.expiring.days31to60)} tone="slate" icon={CalendarClock} />
                 <RiskTile label="Expiring in 61–90 days" value={formatMoney(data.expiring.days61to90.valueAtCost)} detail={batches(data.expiring.days61to90)} tone="slate" icon={CalendarClock} />
                 <RiskTile label="Expired, still on shelf" value={formatMoney(data.expired.valueAtCost)} detail={batches(data.expired)} tone="red" icon={AlertOctagon} />

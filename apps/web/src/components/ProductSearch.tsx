@@ -52,11 +52,17 @@ export const ProductSearch: React.FC<ProductSearchProps> = ({ onSelectProduct, i
     async (product: ProductSearchResult) => {
       const stock = Number(product.totalStock || 0);
       if (stock <= 0) {
-        setStatusMessage(`'${product.name}' is out of stock!`);
-        setTimeout(() => setStatusMessage(null), 3000);
+        // Nothing can be sold. If stock is still on the shelf, the server says which batch and why.
+        const detail = await api.get<{ product?: { stockNotice?: string | null } }>(`/products/${product.id}`).catch(() => null);
+        const notice = detail?.product?.stockNotice;
+        const message = notice || `'${product.name}' is out of stock!`;
+        setIsOpen(false); // the message opens where the result list is
+        setStatusMessage(message);
+        setTimeout(() => setStatusMessage((current) => (current === message ? null : current)), notice ? 10000 : 3000);
         return;
       }
 
+      setStatusMessage(null);
       await onSelectProduct(product);
       setQuery('');
       setResults([]);
@@ -192,7 +198,7 @@ export const ProductSearch: React.FC<ProductSearchProps> = ({ onSelectProduct, i
                 role="option"
                 aria-selected={isSelected}
                 onMouseDown={() => {
-                  if (!isOutOfStock) handleAddProduct(product);
+                  handleAddProduct(product);
                 }}
                 onMouseEnter={() => setSelectedIndex(idx)}
                 className={`p-3 cursor-pointer transition-colors flex items-center justify-between ${
@@ -235,7 +241,7 @@ export const ProductSearch: React.FC<ProductSearchProps> = ({ onSelectProduct, i
                   <div>
                     {isOutOfStock ? (
                       <span className="inline-block text-[10px] font-bold text-red-600 bg-red-50 border border-red-200 px-1.5 py-0.5 rounded">
-                        Out of stock
+                        {Number(product.expiredQuantity || 0) > 0 ? 'Only expired stock left' : 'Out of stock'}
                       </span>
                     ) : (
                       <span className="text-xs text-slate-600 font-medium">
