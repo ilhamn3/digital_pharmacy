@@ -28,10 +28,13 @@ export default defineConfig({
       }
     },
     {
-      command: 'npm --workspace=apps/web run dev -- --port 3005',
+      // The built app, as users get it. The dev server compiles each screen the first time a test opens
+      // it, which on a busy machine took longer than the test waits for the screen.
+      command:
+        'npm --workspace=apps/web run build && npm --workspace=apps/web run preview -- --port 3005 --strictPort',
       port: 3005,
       reuseExistingServer: false,
-      timeout: 45000
+      timeout: 120000 // includes the build
     }
   ],
   projects: [

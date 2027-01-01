@@ -1,6 +1,7 @@
-import { test, expect, Page } from '@playwright/test';
+import { test, expect, Locator, Page } from '@playwright/test';
 import * as fs from 'fs';
 import * as path from 'path';
+import { colomboDate } from './helpers.js';
 
 const DOCS_STEP8_DIR = path.resolve('docs/step8');
 
@@ -10,6 +11,15 @@ async function maybeScreenshot(page: Page, filename: string) {
     fs.mkdirSync(DOCS_STEP8_DIR, { recursive: true });
   }
   await page.screenshot({ path: path.join(DOCS_STEP8_DIR, filename) });
+}
+
+/**
+ * Opens a screen from the menu and waits until `ready` is there. Screens are loaded on first use and
+ * the page heading changes before the screen itself appears, so wait for something on the screen.
+ */
+async function openScreen(page: Page, menuLabel: string, ready: Locator) {
+  await page.getByRole('navigation').getByTitle(menuLabel, { exact: true }).click();
+  await expect(ready).toBeVisible();
 }
 
 async function loginAs(page: Page, username: string, password = 'password123') {
@@ -38,23 +48,27 @@ test.describe('Step 8 Back-Office UI End-to-End Suite', () => {
     await loginAs(page, 'admin');
 
     // 1. Navigate to Products & create product
-    await page.click('button:has-text("Products")');
-    await expect(page.getByRole('button', { name: /New Product/i })).toBeVisible();
-    await page.click('button:has-text("New Product")');
+    const newProduct = page.getByRole('button', { name: 'New Product' });
+    const productSearch = page.getByPlaceholder('Search name, generic name, or barcode...');
+    // The table row, not the "Created product ..." message, which contains the same name.
+    const productRow = page.getByRole('row').filter({ hasText: prodName });
+    await openScreen(page, 'Products', newProduct);
+    await newProduct.click();
     await page.fill('input[placeholder*="Panadol"]', prodName);
     await page.fill('input[placeholder="Unique barcode"]', barcode);
     await page.click('button:has-text("Save Product")');
     await expect(page.getByText(`Created product "${prodName}".`)).toBeVisible();
 
     // Filter to see product & capture screenshot
-    await page.fill('input[placeholder*="Search name"]', prodName);
-    await expect(page.getByText(prodName)).toBeVisible();
+    await productSearch.fill(prodName);
+    await expect(productRow).toHaveCount(1);
+    await expect(productRow).toBeVisible();
     await maybeScreenshot(page, 'products_page.png');
 
     // 2. Navigate to Purchases (GRN) & receive stock
-    await page.click('button:has-text("Purchases (GRN)")');
-    await expect(page.getByRole('button', { name: /New Purchase \(GRN\)/i })).toBeVisible();
-    await page.click('button:has-text("New Purchase (GRN)")');
+    const newPurchase = page.getByRole('button', { name: 'New Purchase (GRN)' });
+    await openScreen(page, 'Purchases (GRN)', newPurchase);
+    await newPurchase.click();
 
     const dialog = page.locator('div[role="dialog"]');
     await dialog.locator('input[placeholder*="INV-SUP"]').fill(invoiceNo);
@@ -66,7 +80,7 @@ test.describe('Step 8 Back-Office UI End-to-End Suite', () => {
 
     // Batch, expiry, packs=2, packCost=100, pack MRP=150
     await dialog.locator('input.font-mono').first().fill(batchNo);
-    await dialog.locator('input[title="Expiry date"]').first().fill('2028-12-31');
+    await dialog.locator('input[title="Expiry date"]').first().fill(colomboDate(730));
     await dialog.locator('input[title="Packs Received"]').fill('2');
     await dialog.locator('input[title="Pack Cost"]').fill('100');
     await dialog.locator('input[title="MRP per pack"]').fill('150');
@@ -76,21 +90,18 @@ test.describe('Step 8 Back-Office UI End-to-End Suite', () => {
     await expect(page.getByText(new RegExp(`Purchase GRN "${invoiceNo}" received`))).toBeVisible();
 
     // 3. Verify stock & batch in Products
-    await page.click('button:has-text("Products")');
-    await page.fill('input[placeholder*="Search name"]', prodName);
-    await expect(page.getByText(prodName)).toBeVisible();
-    await page.locator('button:has-text("Batches (1)")').first().click();
-    await expect(page.getByText(batchNo)).toBeVisible();
+    await openScreen(page, 'Products', productSearch);
+    await productSearch.fill(prodName);
+    await productRow.getByRole('button', { name: 'Batches (1)' }).click();
+    await expect(page.getByRole('dialog').getByRole('row').filter({ hasText: batchNo })).toBeVisible();
     await maybeScreenshot(page, 'product_batches_modal.png');
     await page.locator('div[role="dialog"] button').first().click();
 
     // 4. Sell it at POS
-    await page.click('button:has-text("POS Billing")');
-    const searchInput = page.locator('input[placeholder*="Scan barcode"]');
+    const searchInput = page.getByPlaceholder(/Scan barcode/);
+    await openScreen(page, 'POS Billing', searchInput);
     await searchInput.fill(prodName);
-    const option = page.locator('li[role="option"]').first();
-    await expect(option).toBeVisible();
-    await option.click();
+    await page.getByRole('option').filter({ hasText: prodName }).click();
     await expect(page.locator('tbody tr')).toHaveCount(1);
 
     await page.getByRole('button', { name: /Pay \/ Checkout/i }).click();
@@ -140,7 +151,7 @@ test.describe('Step 8 Back-Office UI End-to-End Suite', () => {
     await maybeScreenshot(page, 'stock_page.png');
 
     // Seed a high-value batch (100 units @ Rs. 100 cost) as owner so -60 units = Rs. 6,000 > Rs. 5,000 threshold
-    const highValueBatchId = await page.evaluate(async () => {
+    const highValueBatchId = await page.evaluate(async ({ purchaseDate, expiryDate }) => {
       const loginRes = await fetch('/api/v1/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -166,12 +177,12 @@ test.describe('Step 8 Back-Office UI End-to-End Suite', () => {
           idempotencyKey: crypto.randomUUID(),
           supplierId,
           invoiceNo: `HV-${Date.now()}`,
-          purchaseDate: new Date().toISOString().split('T')[0],
+          purchaseDate,
           items: [
             {
               productId,
               batchNo: `HVB-${Date.now()}`,
-              expiryDate: '2028-12-31',
+              expiryDate,
               packsReceived: 100,
               packSize: 1,
               packCost: 100,
@@ -182,7 +193,7 @@ test.describe('Step 8 Back-Office UI End-to-End Suite', () => {
       });
       const purData = await purRes.json();
       return purData.items[0].batchId;
-    });
+    }, { purchaseDate: colomboDate(), expiryDate: colomboDate(730) });
 
     await page.click('button:has-text("New Adjustment")');
     const dialog = page.locator('div[role="dialog"]');

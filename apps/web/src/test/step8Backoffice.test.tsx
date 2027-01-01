@@ -1,3 +1,4 @@
+import { expiryInYears } from './dates.js';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import {
@@ -53,8 +54,8 @@ describe('Step 8 Back-Office UI & Math Tests', () => {
       expect(line1.warnings).toEqual([]);
 
       const grandTotal = calculatePurchaseGrandTotal([
-        { packsReceived: 1, packSize: 30, packCost: 1000, mrp: 40, expiryDate: '2028-12-31' },
-        { packsReceived: 2, packSize: 10, packCost: 250.5, mrp: 30, expiryDate: '2028-12-31' }
+        { packsReceived: 1, packSize: 30, packCost: 1000, mrp: 40, expiryDate: expiryInYears(2) },
+        { packsReceived: 2, packSize: 10, packCost: 250.5, mrp: 30, expiryDate: expiryInYears(2) }
       ]);
       expect(grandTotal).toBe('1501.00');
     });

@@ -1,3 +1,4 @@
+import { expiryInYears } from './dates.js';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import * as AuthModule from '../context/AuthContext.js';
@@ -44,12 +45,12 @@ describe('Step 8c client business rules (web)', () => {
     });
 
     it('GRN line with pack MRP: per-unit MRP derived like the server, warning when the pack MRP is below pack cost', () => {
-      const ok = calculatePurchaseLine({ packsReceived: 2, packSize: 12, packCost: 20, packMrp: 25, expiryDate: '2029-12-31' });
+      const ok = calculatePurchaseLine({ packsReceived: 2, packSize: 12, packCost: 20, packMrp: 25, expiryDate: expiryInYears(3) });
       expect(ok).toMatchObject({ quantity: '24.00', unitCostPrice: '1.6667', lineTotal: '40.00', mrpPerUnit: '2.08', warnings: [] });
-      const low = calculatePurchaseLine({ packsReceived: 1, packSize: 12, packCost: 30, packMrp: 25, expiryDate: '2029-12-31' });
+      const low = calculatePurchaseLine({ packsReceived: 1, packSize: 12, packCost: 30, packMrp: 25, expiryDate: expiryInYears(3) });
       expect(low.warnings).toEqual(['Pack MRP (Rs. 25.00) is below pack cost (Rs. 30.00).']);
       // Older per-unit form unchanged.
-      expect(calculatePurchaseLine({ packsReceived: 1, packSize: 10, packCost: 100, mrp: 5, expiryDate: '2029-12-31' }).mrpPerUnit).toBeNull();
+      expect(calculatePurchaseLine({ packsReceived: 1, packSize: 10, packCost: 100, mrp: 5, expiryDate: expiryInYears(3) }).mrpPerUnit).toBeNull();
     });
 
     it('labels receipt quantities as loose units or packs', () => {
