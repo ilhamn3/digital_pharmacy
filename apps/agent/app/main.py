@@ -10,12 +10,17 @@ from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from app.agent.llm_client import GeminiLLMClient
+from app.agent.llm_client import create_llm_client
 from app.api.routes import router as api_router
 from app.config import Settings, get_settings
 from app.scheduler.monthly_scheduler import MonthlyReportScheduler
 from app.services.audit_client import HttpAuditClient
 from app.services.email_service import EmailDeliveryService, ResendProvider
+from app.services.expiry_alerts_service import (
+    ExpiryAlertsService,
+    FileExpiryAlertStateStore,
+    HttpExpiryAlertsDataSource,
+)
 from app.services.insight_generator import InsightGenerator
 from app.services.pdf_generator import ReportPdfGenerator
 from app.services.report_builder import ReportBuilder
@@ -55,8 +60,8 @@ def configure_logging(log_level: str) -> logging.Logger:
 
 def build_runtime_services(
     settings: Settings,
-) -> tuple[PostgresReportLogRepository, ReportService, MonthlyReportScheduler] | None:
-    """Build production ReportService and MonthlyReportScheduler when required env vars are set."""
+) -> tuple[PostgresReportLogRepository, ReportService, ExpiryAlertsService, MonthlyReportScheduler] | None:
+    """Build production services and scheduler when required env vars are set."""
     if not (settings.AGENT_DATABASE_URL and settings.node_api_configured):
         return None
 
@@ -67,16 +72,7 @@ def build_runtime_services(
     )
     builder = ReportBuilder(data_source)
 
-    llm_client = (
-        GeminiLLMClient(
-            api_key=settings.GEMINI_API_KEY,
-            model=settings.GEMINI_MODEL,
-            timeout_s=settings.LLM_TIMEOUT_S,
-            max_tokens=settings.LLM_MAX_TOKENS,
-        )
-        if settings.llm_configured
-        else None
-    )
+    llm_client = create_llm_client(settings)
     insight_generator = InsightGenerator(llm_client, llm_enabled=settings.LLM_ENABLED)
     pdf_generator = ReportPdfGenerator()
     audit_client = HttpAuditClient(
@@ -89,6 +85,8 @@ def build_runtime_services(
             settings.EMAIL_PROVIDER_KEY,
             settings.AGENT_SERVICE_TOKEN,
             settings.GEMINI_API_KEY,
+            settings.ANTHROPIC_API_KEY,
+            settings.LLM_API_KEY,
             settings.AGENT_DATABASE_URL,
         )
         if s
@@ -111,24 +109,42 @@ def build_runtime_services(
         audit_client=audit_client,
         secrets_to_redact=secrets,
     )
-    scheduler = MonthlyReportScheduler(report_service=report_service, repository=repo)
-    return repo, report_service, scheduler
+    expiry_alerts_service = ExpiryAlertsService(
+        data_source=HttpExpiryAlertsDataSource(
+            base_url=settings.NODE_API_INTERNAL_URL,
+            service_token=settings.AGENT_SERVICE_TOKEN,
+        ),
+        email_service=email_service,
+        repository=repo,
+        state_store=FileExpiryAlertStateStore(settings.REPORTS_DIR),
+        audit_client=audit_client,
+        secrets_to_redact=secrets,
+    )
+    scheduler = MonthlyReportScheduler(
+        report_service=report_service,
+        repository=repo,
+        email_service=email_service,
+        expiry_alerts_service=expiry_alerts_service,
+    )
+    return repo, report_service, expiry_alerts_service, scheduler
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Manage startup, missed-run detection, scheduler, and shutdown lifecycle."""
+    """Manage startup, production LLM safety gate, missed-run detection, scheduler, and shutdown."""
     settings = get_settings()
     logger = configure_logging(settings.LOG_LEVEL)
+    settings.validate_production_llm_safety()
     app.state.reports_dir = settings.REPORTS_DIR
 
     scheduler: MonthlyReportScheduler | None = None
     if getattr(app.state, "report_service", None) is None and settings.APP_ENV != "test":
         built = build_runtime_services(settings)
         if built is not None:
-            repo, report_service, scheduler = built
+            repo, report_service, expiry_alerts_service, scheduler = built
             app.state.report_repo = repo
             app.state.report_service = report_service
+            app.state.expiry_alerts_service = expiry_alerts_service
             app.state.scheduler = scheduler
 
     if scheduler is not None and settings.SCHEDULER_ENABLED:
@@ -140,12 +156,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     app.state.is_ready = True
     logger.info(
-        "Starting %s (env=%s, timezone=%s, llm_enabled=%s, model=%s, scheduler=%s)",
+        "Starting %s (env=%s, timezone=%s, llm_enabled=%s, provider=%s, model=%s, scheduler=%s)",
         settings.APP_NAME,
         settings.APP_ENV,
         settings.SHOP_TZ,
         settings.LLM_ENABLED,
-        settings.GEMINI_MODEL,
+        settings.LLM_PROVIDER,
+        settings.effective_llm_model,
         bool(scheduler is not None and settings.SCHEDULER_ENABLED),
     )
     try:
@@ -168,6 +185,7 @@ def create_app() -> FastAPI:
     app.state.is_ready = False
     app.state.report_service = None
     app.state.report_repo = None
+    app.state.expiry_alerts_service = None
     app.state.scheduler = None
     app.state.reports_dir = settings.REPORTS_DIR
 

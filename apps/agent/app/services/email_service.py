@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 import hashlib
+import html as html_lib
 import logging
 import re
 import time
@@ -694,6 +695,180 @@ class EmailDeliveryService:
             total_attempts,
         )
 
+        return EmailDeliveryResult(
+            provider=self._provider.provider_name,
+            recipients=validated_recipients,
+            send_mode=self._send_mode,
+            message_ids=message_ids,
+            total_attempts=total_attempts,
+            sent_at=sent_at,
+            outcomes=outcomes,
+        )
+
+    def send_failure_notice(
+        self,
+        *,
+        period_month: str,
+        shop_name: str,
+        recipients: Sequence[str],
+        error: str,
+        retry_days: int = 5,
+    ) -> EmailDeliveryResult:
+        """Send a short failure notice email to owners/partners after the final scheduled retry fails."""
+        validated_from = validate_from_address(self._from_address)
+        validated_recipients = validate_recipients(recipients)
+        safe_error = redact_secrets(error or "Unknown delivery/generation error.", self._secrets)
+        clean_shop = _HEADER_INJECTION_RE.sub(" ", shop_name).strip() or "Pharmacy"
+
+        if PERIOD_MONTH_RE.match(period_month):
+            year_s, month_s = period_month.split("-")
+            month_label = f"{_MONTH_NAMES[int(month_s)]} {year_s}"
+        else:
+            month_label = period_month.strip()
+
+        subject = f"Action Required: Monthly Business Report Failed ({month_label}), {clean_shop}"
+        html_body = (
+            "<!DOCTYPE html><html><body style=\"font-family:'Noto Sans',Arial,sans-serif;"
+            "color:#0f172a;line-height:1.5;max-width:600px;margin:0 auto;padding:16px;\">"
+            f"<h2 style=\"color:#b91c1c;margin-top:0;\">Monthly Business Report Failed — {html_lib.escape(month_label)}</h2>"
+            f"<p>The automated monthly business report for <strong>{html_lib.escape(clean_shop)}</strong> "
+            f"({html_lib.escape(period_month)}) could not be delivered after daily retries on days 1 to {retry_days}.</p>"
+            f"<p style=\"background:#fef2f2;border:1px solid #fecaca;border-radius:6px;padding:10px 12px;color:#991b1b;\">"
+            f"<strong>Last recorded error:</strong> {html_lib.escape(safe_error)}</p>"
+            "<p>Please sign in as an owner, open <strong>Monthly Reports</strong> in the POS web app, "
+            "review the failure banner, and click <strong>Retry</strong> once the issue is resolved.</p>"
+            "</body></html>"
+        )
+
+        message_ids: list[str] = []
+        total_attempts = 0
+        outcomes: list[RecipientDeliveryOutcome] = []
+        notice_key = f"failure-notice-{period_month}"
+
+        if self._send_mode == "individual":
+            for addr in validated_recipients:
+                msg = EmailMessage(
+                    from_address=validated_from,
+                    to=[addr],
+                    subject=subject,
+                    html_body=html_body,
+                    idempotency_key=build_idempotency_key(notice_key, [addr], html_body, b""),
+                )
+                msg_id, used = self._send_with_retries(msg)
+                message_ids.append(msg_id)
+                total_attempts += used
+                outcomes.append(RecipientDeliveryOutcome(recipient=addr, status="sent", message_id=msg_id, attempts=used))
+        else:
+            msg = EmailMessage(
+                from_address=validated_from,
+                to=[validated_recipients[0]],
+                cc=validated_recipients[1:],
+                subject=subject,
+                html_body=html_body,
+                idempotency_key=build_idempotency_key(notice_key, validated_recipients, html_body, b""),
+            )
+            msg_id, used = self._send_with_retries(msg)
+            message_ids.append(msg_id)
+            total_attempts += used
+            for addr in validated_recipients:
+                outcomes.append(RecipientDeliveryOutcome(recipient=addr, status="sent", message_id=msg_id, attempts=used))
+
+        sent_at = datetime.now(get_colombo_tz())
+        logger.warning(
+            "Sent final-retry failure notice for month=%s to %d recipient(s).",
+            period_month,
+            len(validated_recipients),
+        )
+        return EmailDeliveryResult(
+            provider=self._provider.provider_name,
+            recipients=validated_recipients,
+            send_mode=self._send_mode,
+            message_ids=message_ids,
+            total_attempts=total_attempts,
+            sent_at=sent_at,
+            outcomes=outcomes,
+        )
+
+    def send_expiry_alert_email(
+        self,
+        *,
+        alert_id: str,
+        as_of: str,
+        shop_name: str,
+        recipients: Sequence[str],
+        email_html: str,
+        total_items: int,
+    ) -> EmailDeliveryResult:
+        """Send a weekly expiry-alert HTML email (no PDF attachment, no LLM)."""
+        validated_from = validate_from_address(self._from_address)
+        validated_recipients = validate_recipients(recipients)
+        clean_shop = _HEADER_INJECTION_RE.sub(" ", shop_name).strip() or "Pharmacy"
+        subject = f"Weekly Expiry & Return Alert ({as_of} — {total_items} batch{'es' if total_items != 1 else ''}), {clean_shop}"
+
+        message_ids: list[str] = []
+        total_attempts = 0
+        outcomes: list[RecipientDeliveryOutcome] = []
+        failed_recipients: dict[str, str] = {}
+        delivered_recipients: list[str] = []
+
+        if self._send_mode == "individual":
+            for addr in validated_recipients:
+                msg = EmailMessage(
+                    from_address=validated_from,
+                    to=[addr],
+                    subject=subject,
+                    html_body=email_html,
+                    idempotency_key=build_idempotency_key(alert_id, [addr], email_html, b""),
+                )
+                try:
+                    msg_id, used = self._send_with_retries(msg)
+                    message_ids.append(msg_id)
+                    total_attempts += used
+                    delivered_recipients.append(addr)
+                    outcomes.append(
+                        RecipientDeliveryOutcome(recipient=addr, status="sent", message_id=msg_id, attempts=used)
+                    )
+                except EmailServiceError as exc:
+                    safe_err = redact_secrets(str(exc), self._secrets)
+                    failed_recipients[addr] = safe_err
+                    outcomes.append(RecipientDeliveryOutcome(recipient=addr, status="failed", error=safe_err))
+        else:
+            msg = EmailMessage(
+                from_address=validated_from,
+                to=[validated_recipients[0]],
+                cc=validated_recipients[1:],
+                subject=subject,
+                html_body=email_html,
+                idempotency_key=build_idempotency_key(alert_id, validated_recipients, email_html, b""),
+            )
+            try:
+                msg_id, used = self._send_with_retries(msg)
+                message_ids.append(msg_id)
+                total_attempts += used
+                for addr in validated_recipients:
+                    delivered_recipients.append(addr)
+                    outcomes.append(
+                        RecipientDeliveryOutcome(recipient=addr, status="sent", message_id=msg_id, attempts=used)
+                    )
+            except EmailServiceError as exc:
+                safe_err = redact_secrets(str(exc), self._secrets)
+                for addr in validated_recipients:
+                    failed_recipients[addr] = safe_err
+                    outcomes.append(RecipientDeliveryOutcome(recipient=addr, status="failed", error=safe_err))
+
+        if failed_recipients:
+            summary = "; ".join(f"{addr}: {err}" for addr, err in failed_recipients.items())
+            raise EmailDeliveryError(
+                redact_secrets(
+                    f"Failed to deliver expiry alert to {len(failed_recipients)}/{len(validated_recipients)} recipient(s): {summary}",
+                    self._secrets,
+                ),
+                retryable=False,
+                delivered_recipients=delivered_recipients,
+                failed_recipients=failed_recipients,
+            )
+
+        sent_at = datetime.now(get_colombo_tz())
         return EmailDeliveryResult(
             provider=self._provider.provider_name,
             recipients=validated_recipients,

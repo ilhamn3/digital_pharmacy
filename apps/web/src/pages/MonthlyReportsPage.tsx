@@ -54,6 +54,18 @@ export interface ReportLogsResponse {
   };
   latestFailed: FailedMonthSummary | null;
   failedMonths?: FailedMonthSummary[];
+  sentMonths?: string[];
+}
+
+export interface ExpiryAlertsJobRunResponse {
+  status: string;
+  week_key: string;
+  as_of?: string | null;
+  total_items?: number;
+  is_test?: boolean;
+  forced?: boolean;
+  recipient_count?: number;
+  error?: string | null;
 }
 
 export interface ReportJobRunResponse {
@@ -133,6 +145,7 @@ export const MonthlyReportsContent: React.FC = () => {
 
   const [selectedMonth, setSelectedMonth] = useState<string>(defaultMonth);
   const [forceResend, setForceResend] = useState<boolean>(false);
+  const [confirmForceResendOpen, setConfirmForceResendOpen] = useState<boolean>(false);
   const [page, setPage] = useState<number>(1);
 
   const [recipientsDraft, setRecipientsDraft] = useState<string[]>([]);
@@ -216,6 +229,52 @@ export const MonthlyReportsContent: React.FC = () => {
     }
   });
 
+  const sendExpiryNowMutation = useMutation({
+    mutationFn: (force: boolean) =>
+      api.post<ExpiryAlertsJobRunResponse>('/report-jobs/expiry-alerts/send-now', { force }),
+    onSuccess: (data) => {
+      if (data.status === 'skipped_empty') {
+        setActionMessage({
+          kind: 'success',
+          text: 'No near-expiry or expired batches require an alert right now (no email sent).'
+        });
+      } else if (data.status === 'skipped_already_sent') {
+        setActionMessage({
+          kind: 'success',
+          text: `Weekly expiry alert for ${data.week_key} was already sent.`
+        });
+      } else {
+        setActionMessage({
+          kind: 'success',
+          text: `Weekly expiry alert (${data.total_items ?? 0} batches) sent to saved recipients.`
+        });
+      }
+    },
+    onError: (err: Error) => {
+      setActionMessage({ kind: 'error', text: err.message || 'Failed to send expiry alert.' });
+    }
+  });
+
+  const sendExpiryTestMutation = useMutation({
+    mutationFn: () => api.post<ExpiryAlertsJobRunResponse>('/report-jobs/expiry-alerts/send-test', {}),
+    onSuccess: (data) => {
+      if (data.status === 'skipped_empty') {
+        setActionMessage({
+          kind: 'success',
+          text: 'No near-expiry or expired batches right now (no test alert email sent).'
+        });
+      } else {
+        setActionMessage({
+          kind: 'success',
+          text: `Test expiry alert (${data.total_items ?? 0} batches) sent to your owner email.`
+        });
+      }
+    },
+    onError: (err: Error) => {
+      setActionMessage({ kind: 'error', text: err.message || 'Failed to send test expiry alert.' });
+    }
+  });
+
   const handleAddRecipient = (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = newEmail.trim().toLowerCase();
@@ -259,6 +318,30 @@ export const MonthlyReportsContent: React.FC = () => {
   const logs = logsQuery.data?.logs ?? [];
   const pagination = logsQuery.data?.pagination;
   const canSendToRecipients = !recipientsDirty && savedRecipients.length > 0;
+  const sentMonthsSet = useMemo(() => {
+    const set = new Set<string>(logsQuery.data?.sentMonths ?? []);
+    for (const log of logs) {
+      if (log.status === 'sent' && !log.isTest) {
+        set.add(log.periodMonth);
+      }
+    }
+    return set;
+  }, [logsQuery.data?.sentMonths, logs]);
+  const isSelectedMonthAlreadySent = Boolean(selectedMonth && sentMonthsSet.has(selectedMonth));
+
+  const handleSendNowClick = () => {
+    if (!selectedMonth) return;
+    if (forceResend && isSelectedMonthAlreadySent) {
+      setConfirmForceResendOpen(true);
+      return;
+    }
+    sendNowMutation.mutate({ month: selectedMonth, force: forceResend });
+  };
+
+  const handleConfirmForceResend = () => {
+    setConfirmForceResendOpen(false);
+    sendNowMutation.mutate({ month: selectedMonth, force: true });
+  };
 
   return (
     <div className="p-6 max-w-6xl mx-auto space-y-6">
@@ -462,7 +545,7 @@ export const MonthlyReportsContent: React.FC = () => {
             <button
               type="button"
               disabled={!selectedMonth || !canSendToRecipients || sendNowMutation.isPending || sendTestMutation.isPending}
-              onClick={() => sendNowMutation.mutate({ month: selectedMonth, force: forceResend })}
+              onClick={handleSendNowClick}
               className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-teal-700 text-white hover:bg-teal-800 disabled:opacity-50"
             >
               {sendNowMutation.isPending ? (
@@ -487,8 +570,78 @@ export const MonthlyReportsContent: React.FC = () => {
               Send Test to Me
             </button>
           </div>
+
+          <div className="pt-4 border-t border-slate-200 space-y-2">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">Weekly Expiry &amp; Return Alerts</h3>
+              <p className="text-xs text-slate-500">
+                Runs Mondays at 08:00 Asia/Colombo (numbers &amp; table only; skips if zero batches need action).
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={!canSendToRecipients || sendExpiryNowMutation.isPending || sendExpiryTestMutation.isPending}
+                onClick={() => sendExpiryNowMutation.mutate(false)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-amber-700 text-white hover:bg-amber-800 disabled:opacity-50"
+              >
+                {sendExpiryNowMutation.isPending && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Send Expiry Alert Now
+              </button>
+              <button
+                type="button"
+                disabled={sendExpiryNowMutation.isPending || sendExpiryTestMutation.isPending}
+                onClick={() => sendExpiryTestMutation.mutate()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+              >
+                {sendExpiryTestMutation.isPending && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Send Expiry Test to Me
+              </button>
+            </div>
+          </div>
         </section>
       </div>
+
+      {/* Confirmation dialog before a forced re-send to recipients who already received that month */}
+      {confirmForceResendOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-force-resend-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+        >
+          <div className="bg-white rounded-xl border border-slate-200 shadow-xl max-w-md w-full p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 text-amber-600 mt-0.5 shrink-0" />
+              <div>
+                <h3 id="confirm-force-resend-title" className="text-base font-semibold text-slate-900">
+                  Confirm Forced Re-send ({selectedMonth})
+                </h3>
+                <p className="text-sm text-slate-600 mt-1">
+                  The monthly report for <strong>{selectedMonth}</strong> was already sent. Re-sending will email{' '}
+                  <strong>{savedRecipients.join(', ')}</strong> again.
+                </p>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setConfirmForceResendOpen(false)}
+                className="px-3 py-1.5 text-sm font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmForceResend}
+                className="px-3 py-1.5 text-sm font-medium rounded-lg bg-amber-700 text-white hover:bg-amber-800"
+              >
+                Confirm Re-send
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Report History Table */}
       <section className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">

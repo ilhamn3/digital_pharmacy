@@ -1,8 +1,8 @@
 # Phase 3 Runbook: AI Reporting Agent, PDF Reports, and Monthly Email
 
 > **Spec reference:** `docs/phase-3-agent-email.md` (§11, §12, §13, §15, §17)
-> **Related docs:** `docs/phase-3-report-contract.md`, `docs/phase-3-email-dns.md`
-> **Business defaults:** Currency `LKR`, Timezone `Asia/Colombo`, Schedule `1st of each month at 06:00 Asia/Colombo`
+> **Related docs:** `docs/phase-3-report-contract.md`, `docs/phase-3-expiry-alerts-contract.md`, `docs/phase-3-email-dns.md`
+> **Business defaults:** Currency `LKR`, Timezone `Asia/Colombo`, Monthly schedule `days 1–5 at 06:00 Asia/Colombo` (retry until sent), Weekly expiry alert `Mondays at 08:00 Asia/Colombo`
 
 ---
 
@@ -10,74 +10,91 @@
 
 Phase 3 runs as a dedicated Python FastAPI service (`apps/agent`) alongside the Node/Express API (`apps/api`), React frontend (`apps/web`), and PostgreSQL 16 (`db/migrations`).
 
-**Core invariant:** All financial and inventory figures are computed by Phase 2 SQL services in `apps/api`. Python never executes financial SQL. The LLM (Google Gemini) receives only sanitized, aggregated JSON and writes business commentary that is strictly validated against the source numbers before delivery.
+**Core invariant:** All financial and inventory figures are computed by Phase 2 SQL services in `apps/api`. Python never executes financial SQL. The configured LLM (`gemini` | `anthropic` | `openai_compatible`) receives only sanitized, aggregated JSON and writes business commentary that is strictly validated against the source numbers (capped at 3 attempts per report) before delivery.
+
+**Accounting & stock semantics (Step 8d / #26):** Supplier dues fall when a supplier credit note is recorded, not when goods are returned; stock that expires today counts as expired; expired stock is excluded from available stock but included in stock value.
 
 ```text
-APScheduler (1st of month, 06:00 Asia/Colombo + startup missed-run check) ──┐
-                                                                             │
-Owner UI (/monthly-reports)                                                  │
-  └─► Node /api/v1/report-jobs/* (owner-only JWT + rate limit) ──────────────┤
-                                                                             ▼
-                                             apps/agent (FastAPI, internal Docker network only)
-                                             ├─ POST /jobs/monthly | POST /jobs/test | GET /reports/{id}/pdf
-                                             │
-                                             ├─► HttpReportDataSource (Bearer AGENT_SERVICE_TOKEN)
-                                             │     └─► Node GET /api/internal/reports/monthly?month=YYYY-MM
-                                             │           └─► Phase 2 report services (PostgreSQL, totals only)
-                                             │
-                                             ├─► InsightGenerator (Google Gemini, pinned model)
-                                             │     └─► Numeric Validator (exact/rounded/scaled + direction check)
-                                             │           └─► Retry ×2 with feedback ─► Guaranteed Fallback
-                                             │
-                                             ├─► ReportPdfGenerator (WeasyPrint + Jinja2 + inline SVG + Noto Sans/Sinhala/Tamil)
-                                             │     └─► Persisted to /data/reports/YYYY-MM/<id>.pdf (< 5 MB, SHA-256)
-                                             │
-                                             ├─► EmailDeliveryService (Resend API + Idempotency-Key + 3× retry backoff)
-                                             │     └─► Individual or To+CC delivery, secrets scrubbed from errors
-                                             │
-                                             ├─► HttpAuditClient (Bearer AGENT_SERVICE_TOKEN)
-                                             │     └─► Node POST /api/internal/audit (REPORT_GENERATED/SENT/SEND_FAILED)
-                                             │
-                                             └─► PostgresReportLogRepository (role: pharmacy_agent)
-                                                   ├─ SELECT on settings (shop name, report_recipients)
-                                                   ├─ SELECT/INSERT/UPDATE on report_logs
-                                                   └─ pg_try_advisory_lock (prevents overlapping runs)
+APScheduler (Monthly: days 1–5, 06:00 Asia/Colombo + startup missed-run check) ──┐
+APScheduler (Weekly Expiry Alerts: Mondays, 08:00 Asia/Colombo, no LLM) ─────────┤
+Owner UI (/monthly-reports)                                                      │
+  └─► Node /api/v1/report-jobs/* (owner-only JWT + rate limit + audit) ──────────┤
+                                                                                 ▼
+                                 apps/agent (FastAPI, internal Docker network only)
+                                 ├─ POST /jobs/monthly | POST /jobs/test | GET /reports/{id}/pdf
+                                 ├─ POST /jobs/expiry-alerts | POST /jobs/expiry-alerts/test
+                                 │
+                                 ├─► HttpReportDataSource / HttpExpiryAlertsDataSource (Bearer AGENT_SERVICE_TOKEN)
+                                 │     └─► Node GET /api/internal/reports/monthly & /expiry-alerts
+                                 │
+                                 ├─► InsightGenerator (gemini | anthropic | openai_compatible, max 3 attempts)
+                                 │     └─► Numeric Validator (exact/rounded/scaled + direction check) ─► Fallback
+                                 │
+                                 ├─► ReportPdfGenerator (WeasyPrint + Jinja2 + inline SVG + Noto Sans/Sinhala/Tamil)
+                                 │     └─► Page footer on every page (AI disclaimer vs no-AI-insights fallback)
+                                 │     └─► Persisted to /data/reports/YYYY-MM/<id>.pdf (< 5 MB, SHA-256)
+                                 │
+                                 ├─► EmailDeliveryService (Resend API + Idempotency-Key + 3× retry backoff)
+                                 │     └─► Monthly report, Day-5 failure notice, Weekly expiry alert (skips if 0 items)
+                                 │
+                                 ├─► HttpAuditClient (Bearer AGENT_SERVICE_TOKEN)
+                                 │     └─► Node POST /api/internal/audit (REPORT_GENERATED/SENT/SEND_FAILED)
+                                 │
+                                 └─► PostgresReportLogRepository (role: pharmacy_agent)
+                                       ├─ SELECT on settings (shop name, report_recipients)
+                                       ├─ SELECT/INSERT/UPDATE on report_logs
+                                       └─ pg_try_advisory_lock (per month & per ISO week)
 ```
 
-### Scheduler Persistence & Missed-Run Recovery
-- The scheduler uses APScheduler `AsyncIOScheduler` with a `CronTrigger(day=1, hour=6, minute=0, timezone="Asia/Colombo")` rebuilt cleanly on container startup.
-- PostgreSQL `report_logs` (with partial unique index `uq_report_logs_period_recipients_sent`) is the durable source of truth for whether a month has already been delivered.
-- **Missed-run recovery:** On startup (when `SCHEDULER_ENABLED=true`), if the current `Asia/Colombo` time is on or after the 1st at `06:00` and no non-test `sent` row exists in `report_logs` for the previous completed Colombo calendar month, the agent automatically triggers that missed month in a background task.
-- **Concurrency safety:** Every run acquires a non-blocking PostgreSQL session advisory lock keyed to `YYYY-MM` (`pg_try_advisory_lock`), preventing overlapping runs if the scheduler and a manual owner trigger fire simultaneously.
+### Scheduler Persistence, Retries & Missed-Run Recovery
+- **Monthly report (`day="1-5", hour=6, minute=0, timezone="Asia/Colombo"`):** Runs on the 1st of each month at 06:00 Colombo time. If a run fails, it automatically retries daily at 06:00 on days 2–5 using the same PostgreSQL advisory lock and idempotency check (once sent, remaining days skip with `skipped_already_sent`). If the final retry on day 5 still fails, the agent emails a short failure notice to `report_recipients` with the redacted error and instructions to retry from `/monthly-reports`.
+- **Weekly expiry alerts (`day_of_week="mon", hour=8, minute=0, timezone="Asia/Colombo"`):** Consumes `GET /api/internal/reports/expiry-alerts` (no LLM; numbers & table only), uses a weekly PostgreSQL advisory lock and durable file-backed idempotency marker on `/data/reports/expiry-alerts/`, and sends **no email** when there are zero batches across `return_window`, `urgent`, `past_deadline`, and `expired`.
+- **Missed-run recovery:** On startup (when `SCHEDULER_ENABLED=true`), if the current `Asia/Colombo` time is on or after the 1st at `06:00` and no non-test `sent` row exists in `report_logs` for the previous completed Colombo calendar month, the agent automatically triggers that missed month.
+- **Concurrency safety:** Every monthly and weekly run acquires a non-blocking PostgreSQL session advisory lock (`pg_try_advisory_lock`), preventing overlapping runs if the scheduler and a manual owner trigger fire simultaneously.
 
 ---
 
-## 2. Environment Variables
+## 2. Environment Variables & Production Go-Live
 
-Never commit real secrets to Git. Inject secrets only through environment variables or a secret manager.
+Never commit real secrets to Git. Inject secrets only through environment variables or a secret manager. See `.env.production.example` for the production template.
 
 ### Agent Service (`apps/agent`)
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `APP_ENV` | No | `development` | `development`, `test`, or `production`. |
-| `SHOP_TZ` | No | `Asia/Colombo` | Calendar timezone for monthly boundaries and scheduler trigger. |
+| `SHOP_TZ` | No | `Asia/Colombo` | Calendar timezone for monthly/weekly boundaries and scheduler triggers. |
 | `NODE_API_INTERNAL_URL` | **Yes** | *(empty)* | Internal URL of Node API (e.g. `http://api:4000` in Docker). |
 | `AGENT_SERVICE_TOKEN` | **Yes** | *(empty)* | Shared bearer token (min 32 chars) matching `apps/api`. Generate with `openssl rand -hex 32`. |
-| `AGENT_DATABASE_URL` | **Yes** | *(empty)* | Postgres DSN using the restricted `pharmacy_agent` role (e.g. `postgres://pharmacy_agent:<pw>@postgres:5432/pharmacy_pos`). |
-| `LLM_ENABLED` | No | `true` | Set to `false` to disable Gemini and always send numbers-only reports with the fallback note. |
-| `GEMINI_API_KEY` | When `LLM_ENABLED=true` | *(empty)* | Google Gemini API key (`google-genai` SDK). |
-| `GEMINI_MODEL` | No | `gemini-3.5-flash-lite` | Pinned Gemini model identifier. Logged on every `report_logs` row. |
-| `LLM_TIMEOUT_S` | No | `60` | Per-request timeout in seconds for Gemini calls (`>0` and `<=600`). |
-| `LLM_MAX_TOKENS` | No | `4096` | Maximum output tokens per Gemini call (`256`–`64000`). |
+| `AGENT_DATABASE_URL` | **Yes** | *(empty)* | Postgres DSN using the restricted `pharmacy_agent` role (`postgres://pharmacy_agent:<pw>@postgres:5432/pharmacy_pos`). |
+| `LLM_ENABLED` | No | `true` | Set to `false` to disable all external LLM calls and always send numbers-only reports. |
+| `LLM_PROVIDER` | No | `gemini` | Active LLM backend: `gemini`, `anthropic`, or `openai_compatible` (NVIDIA NIM, Groq, OpenRouter, self-hosted). |
+| `LLM_ALLOW_FREE_TIER_DATA` | **Production** | `false` | Safety gate: in `APP_ENV=production` with `LLM_ENABLED=true`, the agent **refuses to start** while `false`. Confirm a paid, billed key is used and set `true` (or set `LLM_ENABLED=false`). |
+| `LLM_BASE_URL` | `openai_compatible` | *(empty)* | Base URL for OpenAI-compatible `/chat/completions` endpoints (e.g. `https://integrate.api.nvidia.com/v1`, `https://api.groq.com/openai/v1`, `https://openrouter.ai/api/v1`). |
+| `LLM_API_KEY` | Provider key | *(empty)* | Generic API key (required for `openai_compatible`; optional override for `gemini`/`anthropic`). |
+| `LLM_MODEL` | Provider model | *(empty)* | Pinned model name (required for `openai_compatible`; optional override for `gemini`/`anthropic`). Logged on every `report_logs` row. |
+| `GEMINI_API_KEY` / `GEMINI_MODEL` | `gemini` | `gemini-3.5-flash-lite` | Google Gemini API key and default pinned model. |
+| `ANTHROPIC_API_KEY` / `ANTHROPIC_MODEL` | `anthropic` | `claude-sonnet-4-20250514` | Anthropic API key and default pinned model. |
+| `LLM_TIMEOUT_S` | No | `60` | Per-request timeout in seconds (`>0` and `<=600`). Retries are strictly capped at **3 total attempts per report**. |
+| `LLM_MAX_TOKENS` | No | `4096` | Maximum output tokens per LLM call (`256`–`64000`). |
 | `EMAIL_PROVIDER_KEY` | **Yes** | *(empty)* | Resend API key (`re_...`). |
 | `EMAIL_FROM` | **Yes** | *(empty)* | Verified sender address, e.g. `Colombo Care Pharmacy <reports@reports.pharmacy.lk>`. |
 | `EMAIL_SEND_MODE` | No | `individual` | `individual` (one email per recipient; partial failures do not block others) or `to_cc`. |
-| `REPORTS_DIR` | No | `/data/reports` | Mounted persistent Docker volume (`report_data:/data/reports`) for generated PDFs. |
-| `SCHEDULER_ENABLED` | No | `true` | Set to `false` to disable the background cron trigger and startup missed-run check. |
+| `REPORTS_DIR` | No | `/data/reports` | Mounted persistent Docker volume (`report_data:/data/reports`) for generated PDFs and weekly expiry-alert idempotency markers. |
+| `SCHEDULER_ENABLED` | No | `false` in `.env*.example` & `docker-compose.yml` | Must remain `false` in production until the go-live checklist below is completed. |
 
-> **Data Privacy Warning (Google AI Studio Unpaid vs Paid Tier):**
-> Google AI Studio's free/unpaid tier permits Google to review and train on submitted prompts. Use an unpaid key **only** for development and testing with synthetic seed data. For a real pharmacy in production, always use a **paid Gemini API key** (billing enabled, zero data-training terms) or set `LLM_ENABLED=false`.
+> **Data Privacy & Paid-Key Policy (`LLM_ALLOW_FREE_TIER_DATA`):**
+> Free or trial LLM tiers (such as unpaid Google AI Studio or free-tier OpenRouter/Groq endpoints) may review/train on submitted prompts or forbid production use. Only **paid, billed API keys** are permitted for real pharmacy data. In `APP_ENV=production` with `LLM_ENABLED=true`, the agent refuses to boot unless `LLM_ALLOW_FREE_TIER_DATA=true` explicitly acknowledges that a paid production key is configured (otherwise set `LLM_ENABLED=false` for numbers-only reports).
+
+### Production Go-Live Steps for the Scheduler
+1. Deploy with `APP_ENV=production` and **`SCHEDULER_ENABLED=false`** (the default in `.env.production.example` and `docker-compose.yml`).
+2. Confirm `LLM_ENABLED=false` OR a paid LLM key is configured with `LLM_ALLOW_FREE_TIER_DATA=true`, and verify `/ready` returns `200 ready`.
+3. Sign in as an **Owner**, open `/monthly-reports`, add and **Save Recipients** (`report_recipients`).
+4. Run a test monthly report via **Send Test to Me** (or `POST /jobs/test`) and a test expiry alert via **Send Expiry Test to Me** (or `POST /jobs/expiry-alerts/test`). Verify in a real inbox that SPF, DKIM, and DMARC pass, Sinhala/Tamil product names render cleanly on a phone, and the PDF page footer shows the expected AI or no-AI disclaimer on every page.
+5. Set **`SCHEDULER_ENABLED=true`** in the production `.env` and restart the agent container:
+   ```bash
+   docker compose up -d --no-deps agent
+   ```
 
 ### Node API (`apps/api`) — Phase 3 Additions
 
@@ -202,13 +219,15 @@ ORDER BY created_at DESC
 LIMIT 20;
 
 -- Related audit log entries
-SELECT action, entity, entity_id, details, created_at
+SELECT user_id, action, entity, entity_id, after_state, created_at
 FROM audit_logs
 WHERE action IN (
   'REPORT_GENERATED',
   'REPORT_SENT',
   'REPORT_SEND_FAILED',
-  'REPORT_RECIPIENTS_CHANGED'
+  'REPORT_RECIPIENTS_CHANGED',
+  'REPORT_SEND_NOW_TRIGGERED',
+  'REPORT_SEND_TEST_TRIGGERED'
 )
 ORDER BY created_at DESC
 LIMIT 20;

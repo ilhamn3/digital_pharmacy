@@ -8,8 +8,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     """Service configuration loaded strictly from environment variables.
 
-    Secrets (GEMINI_API_KEY, AGENT_SERVICE_TOKEN, EMAIL_PROVIDER_KEY,
-    AGENT_DATABASE_URL) must only ever come from the environment. Never log them.
+    Secrets (GEMINI_API_KEY, ANTHROPIC_API_KEY, LLM_API_KEY, AGENT_SERVICE_TOKEN,
+    EMAIL_PROVIDER_KEY, AGENT_DATABASE_URL) must only ever come from the environment.
+    Never log them.
     """
 
     model_config = SettingsConfigDict(
@@ -27,10 +28,23 @@ class Settings(BaseSettings):
     # Business timezone: report periods are Colombo calendar months.
     SHOP_TZ: str = "Asia/Colombo"
 
-    # LLM (Google Gemini). The model is pinned here and logged per report.
+    # LLM configuration (multi-provider behind one interface: gemini | anthropic | openai_compatible).
     LLM_ENABLED: bool = True
+    LLM_PROVIDER: Literal["gemini", "anthropic", "openai_compatible"] = "gemini"
+    LLM_API_KEY: str = ""
+    LLM_MODEL: str = ""
+    LLM_BASE_URL: str = ""
+    # Production safety gate: in APP_ENV=production with LLM_ENABLED=true, the agent refuses to
+    # start unless LLM_ALLOW_FREE_TIER_DATA=true explicitly acknowledges that only a paid, billed
+    # key (no free/trial training tiers) is configured for real pharmacy data.
+    LLM_ALLOW_FREE_TIER_DATA: bool = False
+
+    # Provider-specific defaults / backwards-compatible env vars
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-3.5-flash-lite"
+    ANTHROPIC_API_KEY: str = ""
+    ANTHROPIC_MODEL: str = "claude-sonnet-4-20250514"
+
     LLM_TIMEOUT_S: float = Field(default=60.0, gt=0, le=600)
     LLM_MAX_TOKENS: int = Field(default=4096, ge=256, le=64000)
 
@@ -47,12 +61,47 @@ class Settings(BaseSettings):
     EMAIL_SEND_MODE: Literal["individual", "to_cc"] = "individual"
     REPORTS_DIR: str = "/data/reports"
 
-    # Monthly scheduler (1st of month at 06:00 Asia/Colombo).
+    # Scheduler (monthly days 1-5 06:00 Asia/Colombo + weekly expiry alerts Mon 08:00 Asia/Colombo).
+    # Production env templates default this to false until go-live verification is complete.
     SCHEDULER_ENABLED: bool = True
 
     @property
+    def effective_llm_api_key(self) -> str:
+        if self.LLM_PROVIDER == "gemini":
+            return (self.LLM_API_KEY or self.GEMINI_API_KEY).strip()
+        if self.LLM_PROVIDER == "anthropic":
+            return (self.LLM_API_KEY or self.ANTHROPIC_API_KEY).strip()
+        return self.LLM_API_KEY.strip()
+
+    @property
+    def effective_llm_model(self) -> str:
+        if self.LLM_MODEL.strip():
+            return self.LLM_MODEL.strip()
+        if self.LLM_PROVIDER == "gemini":
+            return self.GEMINI_MODEL.strip()
+        if self.LLM_PROVIDER == "anthropic":
+            return self.ANTHROPIC_MODEL.strip()
+        return ""
+
+    @property
     def llm_configured(self) -> bool:
-        return self.LLM_ENABLED and bool(self.GEMINI_API_KEY and self.GEMINI_MODEL)
+        if not self.LLM_ENABLED:
+            return False
+        if not (self.effective_llm_api_key and self.effective_llm_model):
+            return False
+        if self.LLM_PROVIDER == "openai_compatible":
+            return bool(self.LLM_BASE_URL.strip())
+        return True
+
+    def validate_production_llm_safety(self) -> None:
+        """Refuse to start in production with an LLM enabled unless explicitly acknowledged."""
+        if self.APP_ENV == "production" and self.LLM_ENABLED and not self.LLM_ALLOW_FREE_TIER_DATA:
+            raise RuntimeError(
+                "Refusing to start in production with LLM_ENABLED=true while LLM_ALLOW_FREE_TIER_DATA=false. "
+                "Free or trial LLM tiers may use prompts for training or forbid production use; "
+                "confirm a paid, billed API key is configured and set LLM_ALLOW_FREE_TIER_DATA=true "
+                "(or set LLM_ENABLED=false for numbers-only reports)."
+            )
 
     @property
     def node_api_configured(self) -> bool:

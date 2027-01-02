@@ -331,10 +331,17 @@ def test_report_and_email_html_render_fallback_note_and_svg_charts() -> None:
 
     assert FALLBACK_NOTE in report_html
     assert FALLBACK_NOTE in email_html
+    assert "contains no AI insights" in report_html
+    assert "Insights are AI-generated" not in report_html
     assert "<svg " in report_html
     assert "As of 2026-12-09" in report_html
     assert "පැරසිටමෝල් 500mg" in report_html
     assert "வைட்டமின் சி 100mg" in report_html
+
+    # AI-insights HTML includes the exact AI-generated disclaimer in the @page footer
+    ai_report_html = gen.render_report_html(data, _sample_insights())
+    assert "Insights are AI-generated and validated against POS figures." in ai_report_html
+    assert "contains no AI insights" not in ai_report_html
 
     # SVG chart escapes malicious labels
     svg = build_horizontal_bar_svg([("<bad>&label", Decimal("100.00"), "Rs. 100.00")])
@@ -393,6 +400,12 @@ def test_weasyprint_pdf_roundtrips_sinhala_tamil_headline_numbers_and_size_limit
     assert "3,817" in extracted
     assert "527.63" in extracted
     assert "Figures computed from POS data" in extracted
+    assert "Insights are AI-generated and validated against POS figures." in extracted
+    # Verify the AI footer appears on every page of the multi-page PDF
+    pages = [p for p in extracted.split("\x0c") if p.strip()]
+    assert len(pages) >= 2
+    for page_text in pages:
+        assert "Insights are AI-generated and validated against POS figures." in page_text
     assert "As of 2026-12-09" in extracted
 
     # Sinhala & Tamil product names embedded and round-trip cleanly (no tofu/dropped glyphs)
@@ -402,7 +415,7 @@ def test_weasyprint_pdf_roundtrips_sinhala_tamil_headline_numbers_and_size_limit
     assert "வைட்டமின்" in extracted
     assert "பாராசிட்டமால்" in extracted
 
-    # Fallback PDF also renders cleanly under 5 MB with fallback notice
+    # Fallback PDF also renders cleanly under 5 MB with fallback notice and no-AI-insights page footer
     fallback_artifacts = gen.generate_and_save(
         data,
         _fallback_insights(),
@@ -412,3 +425,8 @@ def test_weasyprint_pdf_roundtrips_sinhala_tamil_headline_numbers_and_size_limit
     fallback_text = extract_text(io.BytesIO(fallback_artifacts.pdf_bytes))
     assert FALLBACK_NOTE in fallback_text
     assert "2,013,966.81" in fallback_text
+    assert "Insights are AI-generated" not in fallback_text
+    fallback_pages = [p for p in fallback_text.split("\x0c") if p.strip()]
+    assert len(fallback_pages) >= 2
+    for page_text in fallback_pages:
+        assert "contains no AI insights" in page_text

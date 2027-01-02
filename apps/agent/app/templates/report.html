@@ -27,15 +27,15 @@
       size: A4 portrait;
       margin: 14mm 12mm 18mm 12mm;
       @bottom-left {
-        content: "Generated {{ generated_at_label }} | Figures computed from POS data";
+        content: "Generated {{ generated_at_label }} | Figures computed from POS data | {{ pdf_footer_ai_note }}";
         font-family: "Noto Sans", "Noto Sans Sinhala", "Noto Sans Tamil", sans-serif;
-        font-size: 9pt;
+        font-size: 7.5pt;
         color: #64748b;
       }
       @bottom-right {
         content: "Page " counter(page) " of " counter(pages);
         font-family: "Noto Sans", "Noto Sans Sinhala", "Noto Sans Tamil", sans-serif;
-        font-size: 9pt;
+        font-size: 8pt;
         color: #64748b;
       }
     }
@@ -657,7 +657,7 @@
   </table>
 
   <div class="footer-block">
-    Generated on {{ generated_at_label }} ({{ report.timezone }}). Figures computed from POS data.
+    Generated on {{ generated_at_label }} ({{ report.timezone }}). Figures computed from POS data. {{ pdf_footer_ai_note }}
   </div>
 </body>
 </html>

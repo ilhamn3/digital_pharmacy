@@ -48,6 +48,8 @@ function makeTriggerLimiter(bucket: string) {
 // Exported so tests can start each test with a clean count (`limiter.resetKey`).
 export const sendNowLimiter = makeTriggerLimiter('report_send_now');
 export const sendTestLimiter = makeTriggerLimiter('report_send_test');
+export const expirySendNowLimiter = makeTriggerLimiter('expiry_alert_send_now');
+export const expirySendTestLimiter = makeTriggerLimiter('expiry_alert_send_test');
 
 const MONTH_REGEX = /^\d{4}-(0[1-9]|1[0-2])$/;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -82,6 +84,12 @@ const sendNowSchema = z
 const sendTestSchema = z
   .object({
     month: z.string().regex(MONTH_REGEX, 'Expected YYYY-MM format').optional()
+  })
+  .strict();
+
+const sendExpiryAlertsSchema = z
+  .object({
+    force: z.boolean().default(false)
   })
   .strict();
 
@@ -276,7 +284,7 @@ router.get('/report-logs', async (req: AuthenticatedRequest, res: Response) => {
   const offset = (page - 1) * limit;
 
   try {
-    const [countRes, rowsRes, failedMonthsRes] = await Promise.all([
+    const [countRes, rowsRes, failedMonthsRes, sentMonthsRes] = await Promise.all([
       pool.query(`SELECT COUNT(*)::int AS total FROM report_logs`),
       pool.query(
         `SELECT id,
@@ -314,6 +322,12 @@ router.get('/report-logs', async (req: AuthenticatedRequest, res: Response) => {
          ) latest_per_month
          WHERE status = 'failed'
          ORDER BY period_month DESC`
+      ),
+      pool.query(
+        `SELECT DISTINCT to_char(period_month, 'YYYY-MM') AS period_month
+         FROM report_logs
+         WHERE status = 'sent' AND is_test = FALSE
+         ORDER BY period_month DESC`
       )
     ]);
 
@@ -324,6 +338,7 @@ router.get('/report-logs', async (req: AuthenticatedRequest, res: Response) => {
       error: (r.error as string | null) ?? null,
       createdAt: r.created_at
     }));
+    const sentMonths = sentMonthsRes.rows.map((r) => r.period_month as string);
     const latestFailed = failedMonths[0] ?? null;
 
     const logs = rowsRes.rows.map((r) => ({
@@ -352,7 +367,8 @@ router.get('/report-logs', async (req: AuthenticatedRequest, res: Response) => {
         totalPages: Math.max(1, Math.ceil(total / limit))
       },
       latestFailed,
-      failedMonths
+      failedMonths,
+      sentMonths
     });
   } catch (error) {
     console.error('List report logs error:', error instanceof Error ? error.message : error);
@@ -463,7 +479,27 @@ router.post('/send-now', sendNowLimiter, async (req: AuthenticatedRequest, res: 
       signal: AbortSignal.timeout(120_000)
     });
 
-    const data = await upstream.json().catch(() => ({}));
+    const data = (await upstream.json().catch(() => ({}))) as Record<string, unknown>;
+    const resolvedMonth =
+      (typeof data.period_month === 'string' && data.period_month) ||
+      parsed.data.month ||
+      'previous_completed';
+
+    await logAudit({
+      userId: req.user!.id,
+      action: 'REPORT_SEND_NOW_TRIGGERED',
+      entity: 'report_job',
+      entityId: resolvedMonth,
+      afterState: {
+        reportType: 'monthly',
+        month: resolvedMonth,
+        force: parsed.data.force,
+        upstreamStatus: upstream.status,
+        outcome: typeof data.status === 'string' ? data.status : null
+      },
+      ipAddress: getClientIp(req)
+    });
+
     if (!upstream.ok) {
       const normalized = normalizeAgentErrorResponse(upstream.status, data);
       return res.status(normalized.status).json(normalized.body);
@@ -471,6 +507,7 @@ router.post('/send-now', sendNowLimiter, async (req: AuthenticatedRequest, res: 
     return res.status(upstream.status).json(data);
   } catch (error) {
     console.error('Proxy send-now error:', error instanceof Error ? error.message : error);
+    if (isDatabaseUnavailable(error)) return sendDatabaseUnavailable(res);
     if (isTimeoutError(error)) {
       return res.status(504).json({
         error: 'AGENT_TIMEOUT',
@@ -525,7 +562,27 @@ router.post('/send-test', sendTestLimiter, async (req: AuthenticatedRequest, res
       signal: AbortSignal.timeout(120_000)
     });
 
-    const data = await upstream.json().catch(() => ({}));
+    const data = (await upstream.json().catch(() => ({}))) as Record<string, unknown>;
+    const resolvedMonth =
+      (typeof data.period_month === 'string' && data.period_month) ||
+      parsed.data.month ||
+      'previous_completed';
+
+    await logAudit({
+      userId: req.user!.id,
+      action: 'REPORT_SEND_TEST_TRIGGERED',
+      entity: 'report_job',
+      entityId: resolvedMonth,
+      afterState: {
+        reportType: 'monthly',
+        month: resolvedMonth,
+        force: false,
+        upstreamStatus: upstream.status,
+        outcome: typeof data.status === 'string' ? data.status : null
+      },
+      ipAddress: getClientIp(req)
+    });
+
     if (!upstream.ok) {
       const normalized = normalizeAgentErrorResponse(upstream.status, data);
       return res.status(normalized.status).json(normalized.body);
@@ -538,6 +595,143 @@ router.post('/send-test', sendTestLimiter, async (req: AuthenticatedRequest, res
       return res.status(504).json({
         error: 'AGENT_TIMEOUT',
         message: 'The test report is still running in the background. Check Report History in a few minutes before trying again.'
+      });
+    }
+    return res.status(502).json({ error: 'AGENT_UNREACHABLE', message: 'Reporting agent could not be reached' });
+  }
+});
+
+/**
+ * POST /api/v1/report-jobs/expiry-alerts/send-now
+ */
+router.post('/expiry-alerts/send-now', expirySendNowLimiter, async (req: AuthenticatedRequest, res: Response) => {
+  const parsed = sendExpiryAlertsSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: 'Invalid expiry-alerts send-now parameters'
+    });
+  }
+
+  const agent = getAgentConfig();
+  if (!agent) {
+    return res.status(503).json({
+      error: 'AGENT_NOT_CONFIGURED',
+      message: 'Reporting agent service token or URL is not configured'
+    });
+  }
+
+  try {
+    const upstream = await fetch(`${agent.baseUrl}/jobs/expiry-alerts`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${agent.token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json'
+      },
+      body: JSON.stringify(parsed.data),
+      signal: AbortSignal.timeout(60_000)
+    });
+
+    const data = (await upstream.json().catch(() => ({}))) as Record<string, unknown>;
+    const weekKey = (typeof data.week_key === 'string' && data.week_key) || 'current_week';
+
+    await logAudit({
+      userId: req.user!.id,
+      action: 'REPORT_SEND_NOW_TRIGGERED',
+      entity: 'report_job',
+      entityId: `expiry-alerts:${weekKey}`,
+      afterState: {
+        reportType: 'expiry_alerts',
+        weekKey,
+        force: parsed.data.force,
+        upstreamStatus: upstream.status,
+        outcome: typeof data.status === 'string' ? data.status : null
+      },
+      ipAddress: getClientIp(req)
+    });
+
+    if (!upstream.ok) {
+      const normalized = normalizeAgentErrorResponse(upstream.status, data);
+      return res.status(normalized.status).json(normalized.body);
+    }
+    return res.status(upstream.status).json(data);
+  } catch (error) {
+    console.error('Proxy expiry-alerts send-now error:', error instanceof Error ? error.message : error);
+    if (isDatabaseUnavailable(error)) return sendDatabaseUnavailable(res);
+    if (isTimeoutError(error)) {
+      return res.status(504).json({
+        error: 'AGENT_TIMEOUT',
+        message: 'The expiry alert is still running in the background. Please wait a moment before trying again.'
+      });
+    }
+    return res.status(502).json({ error: 'AGENT_UNREACHABLE', message: 'Reporting agent could not be reached' });
+  }
+});
+
+/**
+ * POST /api/v1/report-jobs/expiry-alerts/send-test
+ */
+router.post('/expiry-alerts/send-test', expirySendTestLimiter, async (req: AuthenticatedRequest, res: Response) => {
+  const agent = getAgentConfig();
+  if (!agent) {
+    return res.status(503).json({
+      error: 'AGENT_NOT_CONFIGURED',
+      message: 'Reporting agent service token or URL is not configured'
+    });
+  }
+
+  try {
+    const userRes = await pool.query(`SELECT email FROM users WHERE id = $1`, [req.user!.id]);
+    const ownerEmail = (userRes.rows[0]?.email || '').toString().trim();
+    if (!ownerEmail) {
+      return res.status(400).json({
+        error: 'VALIDATION_ERROR',
+        message: 'Your owner account does not have an email address configured.'
+      });
+    }
+
+    const upstream = await fetch(`${agent.baseUrl}/jobs/expiry-alerts/test`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${agent.token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json'
+      },
+      body: JSON.stringify({ email: ownerEmail }),
+      signal: AbortSignal.timeout(60_000)
+    });
+
+    const data = (await upstream.json().catch(() => ({}))) as Record<string, unknown>;
+    const weekKey = (typeof data.week_key === 'string' && data.week_key) || 'current_week';
+
+    await logAudit({
+      userId: req.user!.id,
+      action: 'REPORT_SEND_TEST_TRIGGERED',
+      entity: 'report_job',
+      entityId: `expiry-alerts:${weekKey}`,
+      afterState: {
+        reportType: 'expiry_alerts',
+        weekKey,
+        force: false,
+        upstreamStatus: upstream.status,
+        outcome: typeof data.status === 'string' ? data.status : null
+      },
+      ipAddress: getClientIp(req)
+    });
+
+    if (!upstream.ok) {
+      const normalized = normalizeAgentErrorResponse(upstream.status, data);
+      return res.status(normalized.status).json(normalized.body);
+    }
+    return res.status(upstream.status).json(data);
+  } catch (error) {
+    console.error('Proxy expiry-alerts send-test error:', error instanceof Error ? error.message : error);
+    if (isDatabaseUnavailable(error)) return sendDatabaseUnavailable(res);
+    if (isTimeoutError(error)) {
+      return res.status(504).json({
+        error: 'AGENT_TIMEOUT',
+        message: 'The test expiry alert is still running in the background. Please wait a moment before trying again.'
       });
     }
     return res.status(502).json({ error: 'AGENT_UNREACHABLE', message: 'Reporting agent could not be reached' });

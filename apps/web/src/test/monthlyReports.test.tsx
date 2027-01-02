@@ -70,7 +70,8 @@ const SAMPLE_LOGS_RESPONSE: ReportLogsResponse = {
       error: 'Resend rate/quota limit HTTP 429',
       createdAt: '2026-12-01T00:35:00Z'
     }
-  ]
+  ],
+  sentMonths: ['2026-10']
 };
 
 function renderPage() {
@@ -172,6 +173,28 @@ describe('MonthlyReportsPage (Phase 3 Ch.8)', () => {
     fireEvent.change(monthInput, { target: { value: '2026-10' } });
     fireEvent.click(screen.getByRole('checkbox'));
     fireEvent.click(screen.getByRole('button', { name: /send now/i }));
+
+    // Because 2026-10 was already sent, clicking Send Now with force opens a confirmation dialog first
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog.textContent).toContain('Confirm Forced Re-send (2026-10)');
+    expect(dialog.textContent).toContain('owner@pharmacy.lk');
+    expect(api.post).not.toHaveBeenCalledWith('/report-jobs/send-now', {
+      month: '2026-10',
+      force: true
+    });
+
+    // Clicking Cancel closes the dialog without sending
+    fireEvent.click(screen.getByRole('button', { name: /^cancel$/i }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(api.post).not.toHaveBeenCalledWith('/report-jobs/send-now', {
+      month: '2026-10',
+      force: true
+    });
+
+    // Re-open and confirm -> triggers force: true
+    fireEvent.click(screen.getByRole('button', { name: /send now/i }));
+    await screen.findByRole('dialog');
+    fireEvent.click(screen.getByRole('button', { name: /confirm re-send/i }));
 
     await waitFor(() => {
       expect(api.post).toHaveBeenCalledWith('/report-jobs/send-now', {
