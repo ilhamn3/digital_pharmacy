@@ -1,4 +1,4 @@
-import express, { Router, Response } from 'express';
+import express, { Response } from 'express';
 import { z } from 'zod';
 import crypto from 'crypto';
 import Decimal from 'decimal.js';
@@ -11,8 +11,11 @@ import { parseCsv, sanitizeCsvFormula, CSV_MAX_FILE_SIZE_BYTES, CSV_MAX_ROW_COUN
 import { getColomboDateFormatted } from '../utils/date.js';
 import { EXPIRY_FORMATS_HINT, parseExpiryDate } from '../utils/expiry-date.js';
 import { colomboDateSql, expiredSql, sellableSql } from '../services/sellable-stock.service.js';
+import { withTransaction } from '../db/transaction.js';
+import { createRouter } from '../utils/async-router.js';
+import { sendServerError } from '../utils/http-errors.js';
 
-const router = Router();
+const router = createRouter();
 
 // Stock management and inventory inspection is strictly restricted to Owner and Pharmacist
 // Cashier gets 403 Forbidden on all routes in this module
@@ -51,172 +54,167 @@ router.post('/adjustments', async (req: AuthenticatedRequest, res: Response) => 
   const userId = req.user!.id;
   const userRole = req.user!.role;
 
-  const client = await pool.connect();
-
   try {
-    await client.query('BEGIN');
+    return await withTransaction(async (client) => {
+      // 1. Lock the target batch
+      const batchRes = await client.query(
+        `SELECT b.*, b.expiry_date::text AS expiry_date, ${expiredSql('b')} AS is_expired, p.name as product_name
+         FROM batches b
+         JOIN products p ON b.product_id = p.id
+         WHERE b.id = $1
+         FOR UPDATE`,
+        [batchId]
+      );
 
-    // 1. Lock the target batch
-    const batchRes = await client.query(
-      `SELECT b.*, b.expiry_date::text AS expiry_date, ${expiredSql('b')} AS is_expired, p.name as product_name
-       FROM batches b
-       JOIN products p ON b.product_id = p.id
-       WHERE b.id = $1
-       FOR UPDATE`,
-      [batchId]
-    );
-
-    if (batchRes.rows.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'NOT_FOUND', message: 'Batch not found' });
-    }
-
-    const batch = batchRes.rows[0];
-    const currentQty = Number(batch.current_quantity);
-    const newQty = Math.round((currentQty + quantityChange) * 100) / 100;
-
-    // 2. Prevent negative stock
-    if (newQty < 0) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        error: 'NEGATIVE_STOCK_DISALLOWED',
-        message: `Adjustment would result in negative stock. Current: ${currentQty}, change: ${quantityChange}, resulting: ${newQty}`
-      });
-    }
-
-    // 3. An expired write-off needs an expired batch. Same rule as selling, so on its expiry date a
-    //    batch can no longer be sold but can already be written off.
-    if (adjustmentType === 'expired_write_off' && !batch.is_expired) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        error: 'BATCH_NOT_EXPIRED',
-        message: `Cannot perform expired write-off: batch '${batch.batch_no}' has not expired yet (expiry date: ${batch.expiry_date}).`
-      });
-    }
-
-    // 4. Check owner approval thresholds & cumulative limits from settings
-    const costPrice = Number(batch.cost_price);
-    const adjustmentValue = Math.round(Math.abs(quantityChange) * costPrice * 100) / 100;
-
-    const settingsRes = await client.query(
-      `SELECT value FROM settings WHERE key = 'inventory_settings'`
-    );
-    const invSettings = settingsRes.rows[0]?.value || {};
-    const maxThreshold = typeof invSettings.max_unapproved_adjustment_cost === 'number'
-      ? invSettings.max_unapproved_adjustment_cost
-      : 5000.00;
-
-    if (adjustmentValue > maxThreshold && userRole !== 'owner') {
-      await client.query('ROLLBACK');
-      return res.status(403).json({
-        error: 'OWNER_APPROVAL_REQUIRED',
-        message: `Adjustment value of Rs. ${adjustmentValue.toFixed(2)} exceeds the threshold of Rs. ${maxThreshold.toFixed(2)}. Owner approval is required.`
-      });
-    }
-
-    // Positive stock correction above threshold requires owner role
-    const positiveCorrectionOwnerThreshold = typeof invSettings.positive_correction_owner_threshold === 'number'
-      ? invSettings.positive_correction_owner_threshold
-      : 1000.00;
-
-    if (adjustmentType === 'correction' && quantityChange > 0 && adjustmentValue > positiveCorrectionOwnerThreshold && userRole !== 'owner') {
-      await client.query('ROLLBACK');
-      return res.status(403).json({
-        error: 'OWNER_APPROVAL_REQUIRED',
-        message: `Positive stock correction value of Rs. ${adjustmentValue.toFixed(2)} exceeds threshold of Rs. ${positiveCorrectionOwnerThreshold.toFixed(2)}. Owner role required.`
-      });
-    }
-
-    // Cumulative daily limit check per user
-    const maxDailyLimit = typeof invSettings.max_daily_adjustment_cost_per_user === 'number'
-      ? invSettings.max_daily_adjustment_cost_per_user
-      : 10000.00;
-
-    const dailyRes = await client.query(
-      `SELECT COALESCE(SUM(ROUND(ABS(sa.quantity_change) * b.cost_price, 2)), 0.00)::NUMERIC(12,2) AS daily_total
-       FROM stock_adjustments sa
-       JOIN batches b ON sa.batch_id = b.id
-       WHERE sa.adjusted_by = $1 AND sa.created_at >= CURRENT_DATE`,
-      [userId]
-    );
-    const userDailyTotal = Number(dailyRes.rows[0]?.daily_total || 0);
-
-    if (userDailyTotal + adjustmentValue > maxDailyLimit && userRole !== 'owner') {
-      await client.query('ROLLBACK');
-      return res.status(403).json({
-        error: 'DAILY_LIMIT_EXCEEDED',
-        message: `Cumulative daily stock adjustment limit of Rs. ${maxDailyLimit.toFixed(2)} exceeded (today: Rs. ${userDailyTotal.toFixed(2)}, requested: Rs. ${adjustmentValue.toFixed(2)}). Owner override required.`
-      });
-    }
-
-    // 5. Insert into stock_movements (triggers apply_stock_movement_to_batch which updates batches.current_quantity)
-    const movRes = await client.query(
-      `INSERT INTO stock_movements (
-         batch_id, movement_type, qty_change, ref_type, ref_id, created_by
-       ) VALUES ($1, 'adjustment', $2, 'stock_adjustment', gen_random_uuid(), $3)
-       RETURNING id, created_at`,
-      [batchId, quantityChange, userId]
-    );
-    const movement = movRes.rows[0];
-
-    // 5. Insert into stock_adjustments, linking movement_id
-    const adjRes = await client.query(
-      `INSERT INTO stock_adjustments (
-         batch_id, adjustment_type, quantity_change, reason, adjusted_by, movement_id
-       ) VALUES ($1, $2, $3, $4, $5, $6)
-       RETURNING id, adjustment_type, quantity_change, reason, created_at`,
-      [batchId, adjustmentType, quantityChange, reason, userId, movement.id]
-    );
-    const adjustment = adjRes.rows[0];
-
-    // 6. Write audit log in same transaction
-    await logAuditWithClient(client, {
-      userId,
-      action: 'STOCK_ADJUSTMENT',
-      entity: 'BATCH',
-      entityId: batchId,
-      beforeState: {
-        batchNo: batch.batch_no,
-        productName: batch.product_name,
-        currentQuantity: currentQty
-      },
-      afterState: {
-        adjustmentId: adjustment.id,
-        movementId: movement.id,
-        adjustmentType,
-        quantityChange,
-        adjustmentCostValue: adjustmentValue,
-        newQuantity: newQty,
-        reason
-      },
-      ipAddress
-    });
-
-    await client.query('COMMIT');
-
-    return res.status(201).json({
-      message: 'Stock adjustment applied successfully',
-      adjustment: {
-        id: adjustment.id,
-        batchId,
-        batchNo: batch.batch_no,
-        productName: batch.product_name,
-        adjustmentType: adjustment.adjustment_type,
-        quantityChange: adjustment.quantity_change,
-        previousQuantity: currentQty,
-        newQuantity: newQty,
-        costValue: adjustmentValue,
-        reason: adjustment.reason,
-        movementId: movement.id,
-        createdAt: adjustment.created_at
+      if (batchRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'NOT_FOUND', message: 'Batch not found' });
       }
+
+      const batch = batchRes.rows[0];
+      const currentQty = Number(batch.current_quantity);
+      const newQty = Math.round((currentQty + quantityChange) * 100) / 100;
+
+      // 2. Prevent negative stock
+      if (newQty < 0) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          error: 'NEGATIVE_STOCK_DISALLOWED',
+          message: `Adjustment would result in negative stock. Current: ${currentQty}, change: ${quantityChange}, resulting: ${newQty}`
+        });
+      }
+
+      // 3. An expired write-off needs an expired batch. Same rule as selling, so on its expiry date a
+      //    batch can no longer be sold but can already be written off.
+      if (adjustmentType === 'expired_write_off' && !batch.is_expired) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          error: 'BATCH_NOT_EXPIRED',
+          message: `Cannot perform expired write-off: batch '${batch.batch_no}' has not expired yet (expiry date: ${batch.expiry_date}).`
+        });
+      }
+
+      // 4. Check owner approval thresholds & cumulative limits from settings
+      const costPrice = Number(batch.cost_price);
+      const adjustmentValue = Math.round(Math.abs(quantityChange) * costPrice * 100) / 100;
+
+      const settingsRes = await client.query(
+        `SELECT value FROM settings WHERE key = 'inventory_settings'`
+      );
+      const invSettings = settingsRes.rows[0]?.value || {};
+      const maxThreshold = typeof invSettings.max_unapproved_adjustment_cost === 'number'
+        ? invSettings.max_unapproved_adjustment_cost
+        : 5000.00;
+
+      if (adjustmentValue > maxThreshold && userRole !== 'owner') {
+        await client.query('ROLLBACK');
+        return res.status(403).json({
+          error: 'OWNER_APPROVAL_REQUIRED',
+          message: `Adjustment value of Rs. ${adjustmentValue.toFixed(2)} exceeds the threshold of Rs. ${maxThreshold.toFixed(2)}. Owner approval is required.`
+        });
+      }
+
+      // Positive stock correction above threshold requires owner role
+      const positiveCorrectionOwnerThreshold = typeof invSettings.positive_correction_owner_threshold === 'number'
+        ? invSettings.positive_correction_owner_threshold
+        : 1000.00;
+
+      if (adjustmentType === 'correction' && quantityChange > 0 && adjustmentValue > positiveCorrectionOwnerThreshold && userRole !== 'owner') {
+        await client.query('ROLLBACK');
+        return res.status(403).json({
+          error: 'OWNER_APPROVAL_REQUIRED',
+          message: `Positive stock correction value of Rs. ${adjustmentValue.toFixed(2)} exceeds threshold of Rs. ${positiveCorrectionOwnerThreshold.toFixed(2)}. Owner role required.`
+        });
+      }
+
+      // Cumulative daily limit check per user
+      const maxDailyLimit = typeof invSettings.max_daily_adjustment_cost_per_user === 'number'
+        ? invSettings.max_daily_adjustment_cost_per_user
+        : 10000.00;
+
+      const dailyRes = await client.query(
+        `SELECT COALESCE(SUM(ROUND(ABS(sa.quantity_change) * b.cost_price, 2)), 0.00)::NUMERIC(12,2) AS daily_total
+         FROM stock_adjustments sa
+         JOIN batches b ON sa.batch_id = b.id
+         WHERE sa.adjusted_by = $1 AND sa.created_at >= CURRENT_DATE`,
+        [userId]
+      );
+      const userDailyTotal = Number(dailyRes.rows[0]?.daily_total || 0);
+
+      if (userDailyTotal + adjustmentValue > maxDailyLimit && userRole !== 'owner') {
+        await client.query('ROLLBACK');
+        return res.status(403).json({
+          error: 'DAILY_LIMIT_EXCEEDED',
+          message: `Cumulative daily stock adjustment limit of Rs. ${maxDailyLimit.toFixed(2)} exceeded (today: Rs. ${userDailyTotal.toFixed(2)}, requested: Rs. ${adjustmentValue.toFixed(2)}). Owner override required.`
+        });
+      }
+
+      // 5. Insert into stock_movements (triggers apply_stock_movement_to_batch which updates batches.current_quantity)
+      const movRes = await client.query(
+        `INSERT INTO stock_movements (
+           batch_id, movement_type, qty_change, ref_type, ref_id, created_by
+         ) VALUES ($1, 'adjustment', $2, 'stock_adjustment', gen_random_uuid(), $3)
+         RETURNING id, created_at`,
+        [batchId, quantityChange, userId]
+      );
+      const movement = movRes.rows[0];
+
+      // 5. Insert into stock_adjustments, linking movement_id
+      const adjRes = await client.query(
+        `INSERT INTO stock_adjustments (
+           batch_id, adjustment_type, quantity_change, reason, adjusted_by, movement_id
+         ) VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING id, adjustment_type, quantity_change, reason, created_at`,
+        [batchId, adjustmentType, quantityChange, reason, userId, movement.id]
+      );
+      const adjustment = adjRes.rows[0];
+
+      // 6. Write audit log in same transaction
+      await logAuditWithClient(client, {
+        userId,
+        action: 'STOCK_ADJUSTMENT',
+        entity: 'BATCH',
+        entityId: batchId,
+        beforeState: {
+          batchNo: batch.batch_no,
+          productName: batch.product_name,
+          currentQuantity: currentQty
+        },
+        afterState: {
+          adjustmentId: adjustment.id,
+          movementId: movement.id,
+          adjustmentType,
+          quantityChange,
+          adjustmentCostValue: adjustmentValue,
+          newQuantity: newQty,
+          reason
+        },
+        ipAddress
+      });
+
+      await client.query('COMMIT');
+
+      return res.status(201).json({
+        message: 'Stock adjustment applied successfully',
+        adjustment: {
+          id: adjustment.id,
+          batchId,
+          batchNo: batch.batch_no,
+          productName: batch.product_name,
+          adjustmentType: adjustment.adjustment_type,
+          quantityChange: adjustment.quantity_change,
+          previousQuantity: currentQty,
+          newQuantity: newQty,
+          costValue: adjustmentValue,
+          reason: adjustment.reason,
+          movementId: movement.id,
+          createdAt: adjustment.created_at
+        }
+      });
     });
   } catch (error) {
-    await client.query('ROLLBACK');
     console.error('Stock adjustment error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to record stock adjustment' });
-  } finally {
-    client.release();
+    return sendServerError(res, error, 'Failed to record stock adjustment');
   }
 });
 
@@ -298,7 +296,7 @@ router.get('/adjustments', async (req: AuthenticatedRequest, res: Response) => {
     });
   } catch (error) {
     console.error('List adjustments error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to list stock adjustments' });
+    return sendServerError(res, error, 'Failed to list stock adjustments');
   }
 });
 
@@ -349,7 +347,7 @@ router.get('/low-stock', async (_req: AuthenticatedRequest, res: Response) => {
     });
   } catch (error) {
     console.error('Low stock error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to retrieve low stock list' });
+    return sendServerError(res, error, 'Failed to retrieve low stock list');
   }
 });
 
@@ -415,7 +413,7 @@ router.get('/expiring', async (req: AuthenticatedRequest, res: Response) => {
     });
   } catch (error) {
     console.error('Expiring stock error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to retrieve expiring stock list' });
+    return sendServerError(res, error, 'Failed to retrieve expiring stock list');
   }
 });
 
@@ -476,7 +474,7 @@ router.get('/expired', async (_req: AuthenticatedRequest, res: Response) => {
     });
   } catch (error) {
     console.error('Expired stock error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to retrieve expired stock list' });
+    return sendServerError(res, error, 'Failed to retrieve expired stock list');
   }
 });
 
@@ -511,7 +509,7 @@ router.get('/reconcile/:batchId', async (req: AuthenticatedRequest, res: Respons
       return res.status(404).json({ error: 'NOT_FOUND', message: error.message });
     }
     console.error('Reconcile batch error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to reconcile batch' });
+    return sendServerError(res, error, 'Failed to reconcile batch');
   }
 });
 
@@ -792,73 +790,71 @@ router.post(
       new Decimal(0)
     );
 
-    const client = await pool.connect();
     try {
-      await client.query('BEGIN');
-
-      const importRes = await client.query(
-        `INSERT INTO opening_stock_imports (file_hash, filename, row_count, total_units, total_cost_value, imported_by)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         RETURNING id, file_hash, filename, row_count, total_units, total_cost_value, created_at`,
-        [fileHash, filename, validRows.length, totalUnitsDec.toFixed(2), totalCostValueDec.toFixed(2), userId]
-      );
-      const importBatch = importRes.rows[0];
-      const createdBatchIds: string[] = [];
-
-      for (const row of validRows) {
-        const batchRes = await client.query(
-          `INSERT INTO batches (
-             product_id, batch_no, expiry_date, cost_price, mrp, initial_quantity, current_quantity, is_active,
-             pack_size, pack_price
-           ) VALUES ($1, $2, $3, $4, $5, $6, 0.00, true, $7, $8)
-           RETURNING id`,
-          [row.productId, row.batchNo, row.expiryDate, row.costPrice, row.mrp, row.quantity, row.packSize, row.packPrice]
+      return await withTransaction(async (client) => {
+        const importRes = await client.query(
+          `INSERT INTO opening_stock_imports (file_hash, filename, row_count, total_units, total_cost_value, imported_by)
+           VALUES ($1, $2, $3, $4, $5, $6)
+           RETURNING id, file_hash, filename, row_count, total_units, total_cost_value, created_at`,
+          [fileHash, filename, validRows.length, totalUnitsDec.toFixed(2), totalCostValueDec.toFixed(2), userId]
         );
-        const batchId = batchRes.rows[0].id;
-        createdBatchIds.push(batchId);
+        const importBatch = importRes.rows[0];
+        const createdBatchIds: string[] = [];
 
-        await client.query(
-          `INSERT INTO stock_movements (
-             batch_id, movement_type, qty_change, ref_type, ref_id, created_by
-           ) VALUES ($1, 'opening_stock', $2, 'opening_stock_import', $3, $4)`,
-          [batchId, row.quantity, importBatch.id, userId]
-        );
-      }
+        for (const row of validRows) {
+          const batchRes = await client.query(
+            `INSERT INTO batches (
+               product_id, batch_no, expiry_date, cost_price, mrp, initial_quantity, current_quantity, is_active,
+               pack_size, pack_price
+             ) VALUES ($1, $2, $3, $4, $5, $6, 0.00, true, $7, $8)
+             RETURNING id`,
+            [row.productId, row.batchNo, row.expiryDate, row.costPrice, row.mrp, row.quantity, row.packSize, row.packPrice]
+          );
+          const batchId = batchRes.rows[0].id;
+          createdBatchIds.push(batchId);
 
-      await logAuditWithClient(client, {
-        userId,
-        action: 'OPENING_STOCK_IMPORT',
-        entity: 'OPENING_STOCK_IMPORT',
-        entityId: importBatch.id,
-        afterState: {
-          fileHash,
-          filename,
-          rowCount: validRows.length,
-          totalUnits: totalUnitsDec.toFixed(2),
-          totalCostValue: totalCostValueDec.toFixed(2),
-          batchIds: createdBatchIds
-        },
-        ipAddress
-      });
+          await client.query(
+            `INSERT INTO stock_movements (
+               batch_id, movement_type, qty_change, ref_type, ref_id, created_by
+             ) VALUES ($1, 'opening_stock', $2, 'opening_stock_import', $3, $4)`,
+            [batchId, row.quantity, importBatch.id, userId]
+          );
+        }
 
-      await client.query('COMMIT');
+        await logAuditWithClient(client, {
+          userId,
+          action: 'OPENING_STOCK_IMPORT',
+          entity: 'OPENING_STOCK_IMPORT',
+          entityId: importBatch.id,
+          afterState: {
+            fileHash,
+            filename,
+            rowCount: validRows.length,
+            totalUnits: totalUnitsDec.toFixed(2),
+            totalCostValue: totalCostValueDec.toFixed(2),
+            batchIds: createdBatchIds
+          },
+          ipAddress
+        });
 
-      return res.status(201).json({
-        message: `Opening stock import completed: ${validRows.length} batches created.`,
-        importBatch: {
-          id: importBatch.id,
-          fileHash: importBatch.file_hash,
-          filename: importBatch.filename,
-          rowCount: importBatch.row_count,
-          totalUnits: String(importBatch.total_units),
-          totalCostValue: String(importBatch.total_cost_value),
-          createdAt: importBatch.created_at
-        },
-        batchIds: createdBatchIds,
-        warnings
+        await client.query('COMMIT');
+
+        return res.status(201).json({
+          message: `Opening stock import completed: ${validRows.length} batches created.`,
+          importBatch: {
+            id: importBatch.id,
+            fileHash: importBatch.file_hash,
+            filename: importBatch.filename,
+            rowCount: importBatch.row_count,
+            totalUnits: String(importBatch.total_units),
+            totalCostValue: String(importBatch.total_cost_value),
+            createdAt: importBatch.created_at
+          },
+          batchIds: createdBatchIds,
+          warnings
+        });
       });
     } catch (error: any) {
-      await client.query('ROLLBACK');
       if (error.code === '23505') {
         return res.status(409).json({
           error: 'DUPLICATE_IMPORT_FILE',
@@ -866,9 +862,7 @@ router.post(
         });
       }
       console.error('Opening stock import error:', error);
-      return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to import opening stock' });
-    } finally {
-      client.release();
+      return sendServerError(res, error, 'Failed to import opening stock');
     }
   }
 );

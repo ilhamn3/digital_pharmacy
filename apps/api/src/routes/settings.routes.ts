@@ -1,4 +1,4 @@
-import { Router, Response } from 'express';
+import { Response } from 'express';
 import { z } from 'zod';
 import { pool } from '../db/pool.js';
 import { authenticate, getClientIp } from '../middleware/auth.js';
@@ -7,8 +7,11 @@ import { AuthenticatedRequest } from '../types/auth.js';
 import { logAudit } from '../services/audit.service.js';
 import { loadBusinessSettings, SETTING_VALUE_SCHEMAS } from '../services/business-settings.service.js';
 import { isReturnWindowKey, lockAndApplyReturnWindowChange, validateReturnWindow } from '../services/expiry-returns.service.js';
+import { withTransaction } from '../db/transaction.js';
+import { createRouter } from '../utils/async-router.js';
+import { sendServerError } from '../utils/http-errors.js';
 
-const router = Router();
+const router = createRouter();
 
 // Read settings allowed for authenticated staff (Owner, Pharmacist)
 // Mutations are strictly restricted to Owner only
@@ -26,7 +29,7 @@ router.get('/', requireRoles('owner', 'pharmacist'), async (_req: AuthenticatedR
     });
   } catch (error) {
     console.error('List settings error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to retrieve settings' });
+    return sendServerError(res, error, 'Failed to retrieve settings');
   }
 });
 
@@ -48,7 +51,7 @@ router.get('/pos-config', async (_req: AuthenticatedRequest, res: Response) => {
     });
   } catch (error) {
     console.error('POS config error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to retrieve POS settings' });
+    return sendServerError(res, error, 'Failed to retrieve POS settings');
   }
 });
 
@@ -68,7 +71,7 @@ router.get('/:key', requireRoles('owner', 'pharmacist'), async (req: Authenticat
     });
   } catch (error) {
     console.error('Get setting error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to retrieve setting' });
+    return sendServerError(res, error, 'Failed to retrieve setting');
   }
 });
 
@@ -109,58 +112,55 @@ router.put('/:key', requireRoles('owner'), async (req: AuthenticatedRequest, res
     }
   }
 
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    if (isReturnWindowKey(key)) {
-      const invalid = validateReturnWindow(await lockAndApplyReturnWindowChange(client, key, (value as { days: number }).days));
-      if (invalid) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({ error: 'INVALID_RETURN_WINDOW', message: invalid });
+    return await withTransaction(async (client) => {
+      if (isReturnWindowKey(key)) {
+        const invalid = validateReturnWindow(await lockAndApplyReturnWindowChange(client, key, (value as { days: number }).days));
+        if (invalid) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({ error: 'INVALID_RETURN_WINDOW', message: invalid });
+        }
       }
-    }
-    const existing = await client.query('SELECT key, value, description FROM settings WHERE key = $1 FOR UPDATE', [key]);
-    if (existing.rows.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'NOT_FOUND', message: `Setting '${key}' not found` });
-    }
+      const existing = await client.query('SELECT key, value, description FROM settings WHERE key = $1 FOR UPDATE', [key]);
+      if (existing.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'NOT_FOUND', message: `Setting '${key}' not found` });
+      }
 
-    const beforeState = existing.rows[0];
+      const beforeState = existing.rows[0];
 
-    const updateRes = await client.query(
-      `UPDATE settings
-       SET value = $1,
-           description = COALESCE($2, description),
-           updated_at = NOW()
-       WHERE key = $3
-       RETURNING key, value, description, updated_at`,
-      [JSON.stringify(value), description || null, key]
-    );
+      const updateRes = await client.query(
+        `UPDATE settings
+         SET value = $1,
+             description = COALESCE($2, description),
+             updated_at = NOW()
+         WHERE key = $3
+         RETURNING key, value, description, updated_at`,
+        [JSON.stringify(value), description || null, key]
+      );
 
-    const updatedSetting = updateRes.rows[0];
+      const updatedSetting = updateRes.rows[0];
 
-    await logAudit({
-      userId,
-      action: 'SETTING_UPDATED',
-      entity: 'SETTING',
-      entityId: key,
-      beforeState,
-      afterState: updatedSetting,
-      ipAddress,
-      client
-    });
-    await client.query('COMMIT');
+      await logAudit({
+        userId,
+        action: 'SETTING_UPDATED',
+        entity: 'SETTING',
+        entityId: key,
+        beforeState,
+        afterState: updatedSetting,
+        ipAddress,
+        client
+      });
+      await client.query('COMMIT');
 
-    return res.json({
-      message: `Setting '${key}' updated successfully`,
-      setting: updatedSetting
+      return res.json({
+        message: `Setting '${key}' updated successfully`,
+        setting: updatedSetting
+      });
     });
   } catch (error) {
-    await client.query('ROLLBACK').catch(() => undefined);
     console.error('Update setting error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to update setting' });
-  } finally {
-    client.release();
+    return sendServerError(res, error, 'Failed to update setting');
   }
 });
 

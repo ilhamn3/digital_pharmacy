@@ -1,4 +1,4 @@
-import express, { Router, Response } from 'express';
+import express, { Response } from 'express';
 import { z } from 'zod';
 import Decimal from 'decimal.js';
 import crypto from 'crypto';
@@ -16,8 +16,12 @@ import {
   parseOpeningBalanceCsv,
   validateOpeningBalanceRows
 } from '../services/customer-opening-balance.service.js';
+import { withTransaction } from '../db/transaction.js';
+import { isDatabaseUnavailable } from '../utils/db-errors.js';
+import { createRouter } from '../utils/async-router.js';
+import { sendDatabaseUnavailable, sendServerError } from '../utils/http-errors.js';
 
-const router = Router();
+const router = createRouter();
 
 // Validation Schemas
 const createCustomerSchema = z.object({
@@ -102,7 +106,7 @@ router.get('/', authenticate, async (req: AuthenticatedRequest, res: Response) =
     });
   } catch (error) {
     console.error('List customers error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to fetch customers' });
+    return sendServerError(res, error, 'Failed to fetch customers');
   }
 });
 
@@ -246,122 +250,121 @@ router.post(
       });
     }
 
-    const client = await pool.connect();
     try {
-      await client.query('BEGIN');
-      await client.query(`SELECT pg_advisory_xact_lock_shared(hashtext($1))`, [`day_end:${today}`]);
-      // Serialise opening-balance imports so two owners cannot race on the same customers.
-      await client.query(`SELECT pg_advisory_xact_lock(hashtext('customer_opening_balance_import'))`);
+      return await withTransaction(async (client) => {
+        await client.query(`SELECT pg_advisory_xact_lock_shared(hashtext($1))`, [`day_end:${today}`]);
+        // Serialise opening-balance imports so two owners cannot race on the same customers.
+        await client.query(`SELECT pg_advisory_xact_lock(hashtext('customer_opening_balance_import'))`);
 
-      // Re-validate inside the transaction (customers or closed days may have changed since).
-      const txCtx = await loadContext(client);
-      if (txCtx.closedDates.has(today)) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({ error: 'DAY_CLOSED', message: `Business date ${today} has already been closed.` });
-      }
-      const recheck = validateOpeningBalanceRows(parsed.rows, parsed.lineNumbers, txCtx);
-      if (recheck.errors.length > 0) {
-        await client.query('ROLLBACK');
-        return res.status(422).json({
-          error: 'IMPORT_VALIDATION_FAILED',
-          message: `${recheck.errors.length} error(s). Nothing was imported.`,
-          errors: recheck.errors,
-          warnings: recheck.warnings
-        });
-      }
-
-      const customersCreated = recheck.valid.filter((r) => r.action === 'create_customer').length;
-      const importRes = await client.query(
-        `INSERT INTO customer_opening_balance_imports (file_hash, filename, row_count, customers_created, total_amount, imported_by)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         RETURNING id, file_hash, filename, row_count, customers_created, total_amount::text AS total_amount, created_at`,
-        [fileHash, filename, recheck.valid.length, customersCreated, totalAmount.toFixed(2), userId]
-      );
-      const imp = importRes.rows[0];
-
-      const entries: Array<{ customerId: string; ledgerId: string; created: boolean; amount: string; asOfDate: string }> = [];
-      for (const row of recheck.valid) {
-        let customerId = row.existingCustomerId;
-        let created = false;
-        if (!customerId) {
-          const c = await client.query(
-            `INSERT INTO customers (name, phone, credit_balance, credit_limit, is_active)
-             VALUES ($1, $2, 0.00, $3, true) RETURNING *`,
-            [row.customerName, row.phone, row.creditLimit]
-          );
-          customerId = c.rows[0].id as string;
-          created = true;
-          await logAuditWithClient(client, {
-            userId,
-            action: 'CUSTOMER_CREATE',
-            entity: 'CUSTOMER',
-            entityId: customerId,
-            afterState: { ...c.rows[0], source: 'opening_balance_import', importId: imp.id },
-            ipAddress
+        // Re-validate inside the transaction (customers or closed days may have changed since).
+        const txCtx = await loadContext(client);
+        if (txCtx.closedDates.has(today)) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({ error: 'DAY_CLOSED', message: `Business date ${today} has already been closed.` });
+        }
+        const recheck = validateOpeningBalanceRows(parsed.rows, parsed.lineNumbers, txCtx);
+        if (recheck.errors.length > 0) {
+          await client.query('ROLLBACK');
+          return res.status(422).json({
+            error: 'IMPORT_VALIDATION_FAILED',
+            message: `${recheck.errors.length} error(s). Nothing was imported.`,
+            errors: recheck.errors,
+            warnings: recheck.warnings
           });
         }
-        const bal = await client.query(`SELECT credit_balance FROM customers WHERE id = $1 FOR UPDATE`, [customerId]);
-        const before = new Decimal(bal.rows[0].credit_balance);
-        const after = before.plus(row.openingBalance);
-        const ledger = await client.query(
-          `INSERT INTO customer_ledger (customer_id, entry_type, amount, balance_after, ref_type, ref_id, created_by, effective_date)
-           VALUES ($1, 'opening_balance', $2, $3, 'opening_balance_import', $4, $5, $6)
-           RETURNING id`,
-          [customerId, row.openingBalance, after.toFixed(2), imp.id, userId, row.asOfDate]
+
+        const customersCreated = recheck.valid.filter((r) => r.action === 'create_customer').length;
+        const importRes = await client.query(
+          `INSERT INTO customer_opening_balance_imports (file_hash, filename, row_count, customers_created, total_amount, imported_by)
+           VALUES ($1, $2, $3, $4, $5, $6)
+           RETURNING id, file_hash, filename, row_count, customers_created, total_amount::text AS total_amount, created_at`,
+          [fileHash, filename, recheck.valid.length, customersCreated, totalAmount.toFixed(2), userId]
         );
+        const imp = importRes.rows[0];
+
+        const entries: Array<{ customerId: string; ledgerId: string; created: boolean; amount: string; asOfDate: string }> = [];
+        for (const row of recheck.valid) {
+          let customerId = row.existingCustomerId;
+          let created = false;
+          if (!customerId) {
+            const c = await client.query(
+              `INSERT INTO customers (name, phone, credit_balance, credit_limit, is_active)
+               VALUES ($1, $2, 0.00, $3, true) RETURNING *`,
+              [row.customerName, row.phone, row.creditLimit]
+            );
+            customerId = c.rows[0].id as string;
+            created = true;
+            await logAuditWithClient(client, {
+              userId,
+              action: 'CUSTOMER_CREATE',
+              entity: 'CUSTOMER',
+              entityId: customerId,
+              afterState: { ...c.rows[0], source: 'opening_balance_import', importId: imp.id },
+              ipAddress
+            });
+          }
+          const bal = await client.query(`SELECT credit_balance FROM customers WHERE id = $1 FOR UPDATE`, [customerId]);
+          const before = new Decimal(bal.rows[0].credit_balance);
+          const after = before.plus(row.openingBalance);
+          const ledger = await client.query(
+            `INSERT INTO customer_ledger (customer_id, entry_type, amount, balance_after, ref_type, ref_id, created_by, effective_date)
+             VALUES ($1, 'opening_balance', $2, $3, 'opening_balance_import', $4, $5, $6)
+             RETURNING id`,
+            [customerId, row.openingBalance, after.toFixed(2), imp.id, userId, row.asOfDate]
+          );
+          await logAuditWithClient(client, {
+            userId,
+            action: 'CUSTOMER_OPENING_BALANCE_CREATED',
+            entity: 'CUSTOMER',
+            entityId: customerId,
+            beforeState: { creditBalance: before.toFixed(2) },
+            afterState: {
+              creditBalance: after.toFixed(2),
+              openingBalance: row.openingBalance,
+              asOfDate: row.asOfDate,
+              importId: imp.id,
+              lineNumber: row.lineNumber,
+              customerCreated: created
+            },
+            ipAddress
+          });
+          entries.push({ customerId, ledgerId: ledger.rows[0].id, created, amount: row.openingBalance, asOfDate: row.asOfDate });
+        }
+
         await logAuditWithClient(client, {
           userId,
-          action: 'CUSTOMER_OPENING_BALANCE_CREATED',
-          entity: 'CUSTOMER',
-          entityId: customerId,
-          beforeState: { creditBalance: before.toFixed(2) },
+          action: 'CUSTOMER_OPENING_BALANCES_IMPORTED',
+          entity: 'CUSTOMER_OPENING_BALANCE_IMPORT',
+          entityId: imp.id,
           afterState: {
-            creditBalance: after.toFixed(2),
-            openingBalance: row.openingBalance,
-            asOfDate: row.asOfDate,
-            importId: imp.id,
-            lineNumber: row.lineNumber,
-            customerCreated: created
+            fileHash,
+            filename,
+            rowCount: recheck.valid.length,
+            customersCreated,
+            totalAmount: totalAmount.toFixed(2),
+            warningCount: recheck.warnings.length
           },
           ipAddress
         });
-        entries.push({ customerId, ledgerId: ledger.rows[0].id, created, amount: row.openingBalance, asOfDate: row.asOfDate });
-      }
 
-      await logAuditWithClient(client, {
-        userId,
-        action: 'CUSTOMER_OPENING_BALANCES_IMPORTED',
-        entity: 'CUSTOMER_OPENING_BALANCE_IMPORT',
-        entityId: imp.id,
-        afterState: {
-          fileHash,
-          filename,
-          rowCount: recheck.valid.length,
-          customersCreated,
-          totalAmount: totalAmount.toFixed(2),
-          warningCount: recheck.warnings.length
-        },
-        ipAddress
-      });
-
-      await client.query('COMMIT');
-      return res.status(201).json({
-        message: `Imported ${entries.length} opening balance(s); ${customersCreated} new customer(s).`,
-        alreadyImported: false,
-        import: {
-          id: imp.id,
-          fileHash: imp.file_hash,
-          filename: imp.filename,
-          rowCount: imp.row_count,
-          customersCreated: imp.customers_created,
-          totalAmount: imp.total_amount,
-          createdAt: imp.created_at
-        },
-        entries,
-        warnings: recheck.warnings
+        await client.query('COMMIT');
+        return res.status(201).json({
+          message: `Imported ${entries.length} opening balance(s); ${customersCreated} new customer(s).`,
+          alreadyImported: false,
+          import: {
+            id: imp.id,
+            fileHash: imp.file_hash,
+            filename: imp.filename,
+            rowCount: imp.row_count,
+            customersCreated: imp.customers_created,
+            totalAmount: imp.total_amount,
+            createdAt: imp.created_at
+          },
+          entries,
+          warnings: recheck.warnings
+        });
       });
     } catch (error: any) {
-      await client.query('ROLLBACK').catch(() => undefined);
       if (error.code === '23505') {
         const again = await pool.query(`SELECT id FROM customer_opening_balance_imports WHERE file_hash = $1`, [fileHash]);
         if (again.rows.length > 0) {
@@ -370,9 +373,7 @@ router.post(
         return res.status(409).json({ error: 'CONFLICT', message: 'A customer in this file was changed by someone else. Run the dry run again.' });
       }
       console.error('Customer opening balance import error:', error instanceof Error ? error.message : error);
-      return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to import opening balances' });
-    } finally {
-      client.release();
+      return sendServerError(res, error, 'Failed to import opening balances');
     }
   }
 );
@@ -402,7 +403,7 @@ router.get('/opening-balance-imports', authenticate, requireRoles('owner'), asyn
     });
   } catch (error) {
     console.error('List opening balance imports error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to list imports' });
+    return sendServerError(res, error, 'Failed to list imports');
   }
 });
 
@@ -455,7 +456,7 @@ router.get('/:id', authenticate, async (req: AuthenticatedRequest, res: Response
     });
   } catch (error) {
     console.error('Get customer error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to fetch customer' });
+    return sendServerError(res, error, 'Failed to fetch customer');
   }
 });
 
@@ -523,7 +524,7 @@ router.post('/', authenticate, async (req: AuthenticatedRequest, res: Response) 
       });
     }
     console.error('Create customer error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to create customer' });
+    return sendServerError(res, error, 'Failed to create customer');
   }
 });
 
@@ -625,7 +626,7 @@ router.put('/:id', authenticate, async (req: AuthenticatedRequest, res: Response
     });
   } catch (error) {
     console.error('Update customer error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to update customer' });
+    return sendServerError(res, error, 'Failed to update customer');
   }
 });
 
@@ -667,7 +668,7 @@ router.patch('/:id/status', authenticate, requireRoles('owner', 'pharmacist'), a
     });
   } catch (error) {
     console.error('Customer status error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to toggle customer status' });
+    return sendServerError(res, error, 'Failed to toggle customer status');
   }
 });
 
@@ -765,141 +766,138 @@ router.post('/:id/payments', authenticate, async (req: AuthenticatedRequest, res
     }
   }
 
-  const client = await pool.connect();
-
   try {
-    await client.query('BEGIN');
-
-    // 1. Shared advisory lock & check if business day is closed
-    const todayColombo = getColomboDateFormatted(new Date());
-    await client.query(`SELECT pg_advisory_xact_lock_shared(hashtext($1))`, [`day_end:${todayColombo}`]);
-    const dayCloseCheck = await client.query(
-      `SELECT status FROM day_end_closes WHERE business_date = $1 AND status = 'closed'`,
-      [todayColombo]
-    );
-    if (dayCloseCheck.rows.length > 0) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        error: 'DAY_CLOSED',
-        message: `Cannot record payment: Business date ${todayColombo} has already been closed.`
-      });
-    }
-
-    // 2. Lock customer FOR UPDATE
-    const custRes = await client.query(
-      `SELECT * FROM customers WHERE id = $1 FOR UPDATE`,
-      [customerId]
-    );
-
-    if (custRes.rows.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'NOT_FOUND', message: 'Customer not found' });
-    }
-
-    const customer = custRes.rows[0];
-    const currentDebt = new Decimal(customer.credit_balance);
-    const paymentAmount = new Decimal(payload.amount);
-
-    // Overpayment check
-    if (paymentAmount.gt(currentDebt) && !payload.allowOverpayment) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        error: 'OVERPAYMENT_NOT_ALLOWED',
-        message: `Payment amount (${paymentAmount.toFixed(2)}) exceeds customer outstanding balance (${currentDebt.toFixed(2)}). Set allowOverpayment=true to permit credit balance overpayment.`
-      });
-    }
-
-    // 3. Generate atomic payment receipt number via bill_sequences (REC:YYYYMMDD)
-    const seqKey = `REC:${todayColombo.replace(/-/g, '')}`;
-    const seqRes = await client.query(
-      `INSERT INTO bill_sequences (sequence_key, current_number)
-       VALUES ($1, 1)
-       ON CONFLICT (sequence_key) DO UPDATE
-       SET current_number = bill_sequences.current_number + 1
-       RETURNING current_number`,
-      [seqKey]
-    );
-    const paymentSeqNumber = seqRes.rows[0].current_number;
-    const paymentNo = `REC-${todayColombo.replace(/-/g, '')}-${String(paymentSeqNumber).padStart(4, '0')}`;
-
-    // 4. Insert into customer_payments
-    const insertPaymentRes = await client.query(
-      `INSERT INTO customer_payments (
-         customer_id, payment_no, amount, payment_method, reference_no, notes,
-         allow_overpayment, received_by, idempotency_key, idempotency_hash, business_date
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-       RETURNING *`,
-      [
-        customerId,
-        paymentNo,
-        paymentAmount.toFixed(2),
-        payload.paymentMethod,
-        payload.referenceNo || null,
-        payload.notes?.trim() || null,
-        Boolean(payload.allowOverpayment),
-        userId,
-        payload.idempotencyKey || null,
-        idempotencyHash,
-        todayColombo
-      ]
-    );
-
-    const payment = insertPaymentRes.rows[0];
-    const newDebt = currentDebt.minus(paymentAmount);
-
-    // 5. Insert into customer_ledger (atomic trigger updates customers.credit_balance)
-    await client.query(
-      `INSERT INTO customer_ledger (
-         customer_id, entry_type, amount, balance_after, ref_type, ref_id, created_by
-       ) VALUES ($1, 'payment', $2, $3, 'customer_payment', $4, $5)`,
-      [
-        customerId,
-        paymentAmount.negated().toFixed(2), // Negative reduces debt
-        newDebt.toFixed(2),
-        payment.id,
-        userId
-      ]
-    );
-
-    // 6. Log audit trail
-    await logAuditWithClient(client, {
-      userId,
-      action: 'CUSTOMER_REPAYMENT',
-      entity: 'CUSTOMER_PAYMENT',
-      entityId: payment.id,
-      beforeState: { customerId, creditBalance: currentDebt.toFixed(2) },
-      afterState: {
-        paymentNo,
-        amount: paymentAmount.toFixed(2),
-        paymentMethod: payload.paymentMethod,
-        newCreditBalance: newDebt.toFixed(2)
-      },
-      ipAddress
-    });
-
-    await client.query('COMMIT');
-
-    return res.status(201).json({
-      message: 'Customer payment recorded successfully',
-      payment: {
-        id: payment.id,
-        paymentNo: payment.payment_no,
-        customerId: payment.customer_id,
-        amount: new Decimal(payment.amount).toFixed(2),
-        paymentMethod: payment.payment_method,
-        referenceNo: payment.reference_no,
-        notes: payment.notes,
-        businessDate: payment.business_date,
-        createdAt: payment.created_at
-      },
-      customer: {
-        id: customer.id,
-        name: customer.name,
-        creditBalance: newDebt.toFixed(2)
+    return await withTransaction(async (client) => {
+      // 1. Shared advisory lock & check if business day is closed
+      const todayColombo = getColomboDateFormatted(new Date());
+      await client.query(`SELECT pg_advisory_xact_lock_shared(hashtext($1))`, [`day_end:${todayColombo}`]);
+      const dayCloseCheck = await client.query(
+        `SELECT status FROM day_end_closes WHERE business_date = $1 AND status = 'closed'`,
+        [todayColombo]
+      );
+      if (dayCloseCheck.rows.length > 0) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          error: 'DAY_CLOSED',
+          message: `Cannot record payment: Business date ${todayColombo} has already been closed.`
+        });
       }
+
+      // 2. Lock customer FOR UPDATE
+      const custRes = await client.query(
+        `SELECT * FROM customers WHERE id = $1 FOR UPDATE`,
+        [customerId]
+      );
+
+      if (custRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'NOT_FOUND', message: 'Customer not found' });
+      }
+
+      const customer = custRes.rows[0];
+      const currentDebt = new Decimal(customer.credit_balance);
+      const paymentAmount = new Decimal(payload.amount);
+
+      // Overpayment check
+      if (paymentAmount.gt(currentDebt) && !payload.allowOverpayment) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          error: 'OVERPAYMENT_NOT_ALLOWED',
+          message: `Payment amount (${paymentAmount.toFixed(2)}) exceeds customer outstanding balance (${currentDebt.toFixed(2)}). Set allowOverpayment=true to permit credit balance overpayment.`
+        });
+      }
+
+      // 3. Generate atomic payment receipt number via bill_sequences (REC:YYYYMMDD)
+      const seqKey = `REC:${todayColombo.replace(/-/g, '')}`;
+      const seqRes = await client.query(
+        `INSERT INTO bill_sequences (sequence_key, current_number)
+         VALUES ($1, 1)
+         ON CONFLICT (sequence_key) DO UPDATE
+         SET current_number = bill_sequences.current_number + 1
+         RETURNING current_number`,
+        [seqKey]
+      );
+      const paymentSeqNumber = seqRes.rows[0].current_number;
+      const paymentNo = `REC-${todayColombo.replace(/-/g, '')}-${String(paymentSeqNumber).padStart(4, '0')}`;
+
+      // 4. Insert into customer_payments
+      const insertPaymentRes = await client.query(
+        `INSERT INTO customer_payments (
+           customer_id, payment_no, amount, payment_method, reference_no, notes,
+           allow_overpayment, received_by, idempotency_key, idempotency_hash, business_date
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         RETURNING *`,
+        [
+          customerId,
+          paymentNo,
+          paymentAmount.toFixed(2),
+          payload.paymentMethod,
+          payload.referenceNo || null,
+          payload.notes?.trim() || null,
+          Boolean(payload.allowOverpayment),
+          userId,
+          payload.idempotencyKey || null,
+          idempotencyHash,
+          todayColombo
+        ]
+      );
+
+      const payment = insertPaymentRes.rows[0];
+      const newDebt = currentDebt.minus(paymentAmount);
+
+      // 5. Insert into customer_ledger (atomic trigger updates customers.credit_balance)
+      await client.query(
+        `INSERT INTO customer_ledger (
+           customer_id, entry_type, amount, balance_after, ref_type, ref_id, created_by
+         ) VALUES ($1, 'payment', $2, $3, 'customer_payment', $4, $5)`,
+        [
+          customerId,
+          paymentAmount.negated().toFixed(2), // Negative reduces debt
+          newDebt.toFixed(2),
+          payment.id,
+          userId
+        ]
+      );
+
+      // 6. Log audit trail
+      await logAuditWithClient(client, {
+        userId,
+        action: 'CUSTOMER_REPAYMENT',
+        entity: 'CUSTOMER_PAYMENT',
+        entityId: payment.id,
+        beforeState: { customerId, creditBalance: currentDebt.toFixed(2) },
+        afterState: {
+          paymentNo,
+          amount: paymentAmount.toFixed(2),
+          paymentMethod: payload.paymentMethod,
+          newCreditBalance: newDebt.toFixed(2)
+        },
+        ipAddress
+      });
+
+      await client.query('COMMIT');
+
+      return res.status(201).json({
+        message: 'Customer payment recorded successfully',
+        payment: {
+          id: payment.id,
+          paymentNo: payment.payment_no,
+          customerId: payment.customer_id,
+          amount: new Decimal(payment.amount).toFixed(2),
+          paymentMethod: payment.payment_method,
+          referenceNo: payment.reference_no,
+          notes: payment.notes,
+          businessDate: payment.business_date,
+          createdAt: payment.created_at
+        },
+        customer: {
+          id: customer.id,
+          name: customer.name,
+          creditBalance: newDebt.toFixed(2)
+        }
+      });
     });
   } catch (error: any) {
-    await client.query('ROLLBACK');
     if (error.code === '23505' && payload.idempotencyKey) {
       try {
         const existingPayRes = await pool.query(
@@ -937,16 +935,16 @@ router.post('/:id/payments', authenticate, async (req: AuthenticatedRequest, res
         }
       } catch (cacheErr) {
         console.error('Customer payment 23505 cache fetch error:', cacheErr);
+        if (isDatabaseUnavailable(cacheErr)) return sendDatabaseUnavailable(res);
       }
     }
     console.error('Customer payment error:', error);
+    if (isDatabaseUnavailable(error)) return sendDatabaseUnavailable(res);
     return res.status(500).json({
       error: 'INTERNAL_ERROR',
       message: 'Failed to process customer payment',
       ...(process.env.NODE_ENV === 'development' ? { details: error.message } : {})
     });
-  } finally {
-    client.release();
   }
 });
 
@@ -982,7 +980,7 @@ router.get('/:id/payments', authenticate, async (req: AuthenticatedRequest, res:
     return res.json({ payments: formatted });
   } catch (error: any) {
     console.error('List customer payments error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to retrieve customer payments' });
+    return sendServerError(res, error, 'Failed to retrieve customer payments');
   }
 });
 
@@ -1044,7 +1042,7 @@ router.get('/:id/ledger', authenticate, async (req: AuthenticatedRequest, res: R
     return res.json({ total, limit, offset, ledger: formatted });
   } catch (error: any) {
     console.error('List customer ledger error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to retrieve customer ledger' });
+    return sendServerError(res, error, 'Failed to retrieve customer ledger');
   }
 });
 

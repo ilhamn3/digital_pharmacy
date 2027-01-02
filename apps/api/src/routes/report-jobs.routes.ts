@@ -1,4 +1,4 @@
-import { Router, Response } from 'express';
+import { Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
 import { pool } from '../db/pool.js';
@@ -7,6 +7,9 @@ import { requireRoles } from '../middleware/rbac.js';
 import { MIN_AGENT_TOKEN_LENGTH } from '../middleware/internal-auth.js';
 import { logAudit } from '../services/audit.service.js';
 import { AuthenticatedRequest } from '../types/auth.js';
+import { createRouter } from '../utils/async-router.js';
+import { isDatabaseUnavailable } from '../utils/db-errors.js';
+import { sendDatabaseUnavailable, sendServerError } from '../utils/http-errors.js';
 
 /**
  * /api/v1/report-jobs  (Phase 3 Chapter 8 — Owner ONLY)
@@ -15,7 +18,7 @@ import { AuthenticatedRequest } from '../types/auth.js';
  * the internal Python agent, and triggers manual "Send now" / "Send test" runs.
  * Cashiers and pharmacists receive 403 on every route.
  */
-const router = Router();
+const router = createRouter();
 
 router.use(authenticate, requireRoles('owner'));
 
@@ -196,7 +199,7 @@ router.get('/report-recipients', async (_req: AuthenticatedRequest, res: Respons
     return res.json({ recipients });
   } catch (error) {
     console.error('Get report recipients error:', error instanceof Error ? error.message : error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to load report recipients' });
+    return sendServerError(res, error, 'Failed to load report recipients');
   }
 });
 
@@ -253,7 +256,7 @@ router.put('/report-recipients', async (req: AuthenticatedRequest, res: Response
     return res.json({ recipients: normalized });
   } catch (error) {
     console.error('Update report recipients error:', error instanceof Error ? error.message : error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to update report recipients' });
+    return sendServerError(res, error, 'Failed to update report recipients');
   }
 });
 
@@ -353,7 +356,7 @@ router.get('/report-logs', async (req: AuthenticatedRequest, res: Response) => {
     });
   } catch (error) {
     console.error('List report logs error:', error instanceof Error ? error.message : error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to load report history' });
+    return sendServerError(res, error, 'Failed to load report history');
   }
 });
 
@@ -416,6 +419,7 @@ router.get('/report-logs/:id/pdf', async (req: AuthenticatedRequest, res: Respon
     return res.send(pdfBuffer);
   } catch (error) {
     console.error('Stream report PDF error:', error instanceof Error ? error.message : error);
+    if (isDatabaseUnavailable(error)) return sendDatabaseUnavailable(res);
     if (isTimeoutError(error)) {
       return res.status(504).json({
         error: 'AGENT_TIMEOUT',
@@ -529,6 +533,7 @@ router.post('/send-test', sendTestLimiter, async (req: AuthenticatedRequest, res
     return res.status(upstream.status).json(data);
   } catch (error) {
     console.error('Proxy send-test error:', error instanceof Error ? error.message : error);
+    if (isDatabaseUnavailable(error)) return sendDatabaseUnavailable(res);
     if (isTimeoutError(error)) {
       return res.status(504).json({
         error: 'AGENT_TIMEOUT',

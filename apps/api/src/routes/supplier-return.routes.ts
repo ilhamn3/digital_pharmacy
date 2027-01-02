@@ -1,4 +1,4 @@
-import { Router, Response } from 'express';
+import { Response } from 'express';
 import type { PoolClient } from 'pg';
 import { z } from 'zod';
 import Decimal from 'decimal.js';
@@ -19,8 +19,12 @@ import {
 } from '../services/supplier-return-credit.service.js';
 import { AuthenticatedRequest } from '../types/auth.js';
 import { getColomboDateFormatted } from '../utils/date.js';
+import { withTransaction } from '../db/transaction.js';
+import { isDatabaseUnavailable, nullUnlessUnavailable } from '../utils/db-errors.js';
+import { createRouter } from '../utils/async-router.js';
+import { sendDatabaseUnavailable, sendServerError } from '../utils/http-errors.js';
 
-export const supplierReturnRouter = Router();
+export const supplierReturnRouter = createRouter();
 
 // Strict RBAC: Supplier returns can only be processed by Owner or Pharmacist
 supplierReturnRouter.use(authenticate, requireRoles('owner', 'pharmacist'));
@@ -102,201 +106,198 @@ supplierReturnRouter.post('/', async (req: AuthenticatedRequest, res: Response) 
     }
   }
 
-  const client = await pool.connect();
-
   try {
-    await client.query('BEGIN');
-
-    // 1. Shared advisory lock & check if business date is closed
-    const todayColombo = getColomboDateFormatted(new Date());
-    await client.query(`SELECT pg_advisory_xact_lock_shared(hashtext($1))`, [`day_end:${todayColombo}`]);
-    const dayCloseCheck = await client.query(
-      `SELECT status FROM day_end_closes WHERE business_date = $1 AND status = 'closed'`,
-      [todayColombo]
-    );
-    if (dayCloseCheck.rows.length > 0) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        error: 'DAY_CLOSED',
-        message: `Cannot process supplier return: Business date ${todayColombo} has already been closed.`
-      });
-    }
-
-    // 2. Lock supplier FOR UPDATE
-    const suppRes = await client.query(
-      `SELECT * FROM suppliers WHERE id = $1 FOR UPDATE`,
-      [payload.supplierId]
-    );
-
-    if (suppRes.rows.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'NOT_FOUND', message: 'Supplier not found' });
-    }
-
-    const supplier = suppRes.rows[0];
-
-    // 3. Lock and validate batches and available stock
-    const processedItems: any[] = [];
-    let totalReturnAmountDec = new Decimal(0);
-
-    for (const itemInput of payload.items) {
-      const batchRes = await client.query(
-        `SELECT b.*, p.name as product_name
-         FROM batches b
-         JOIN products p ON b.product_id = p.id
-         WHERE b.id = $1 FOR UPDATE`,
-        [itemInput.batchId]
+    return await withTransaction(async (client) => {
+      // 1. Shared advisory lock & check if business date is closed
+      const todayColombo = getColomboDateFormatted(new Date());
+      await client.query(`SELECT pg_advisory_xact_lock_shared(hashtext($1))`, [`day_end:${todayColombo}`]);
+      const dayCloseCheck = await client.query(
+        `SELECT status FROM day_end_closes WHERE business_date = $1 AND status = 'closed'`,
+        [todayColombo]
       );
-
-      if (batchRes.rows.length === 0) {
-        await client.query('ROLLBACK');
-        return res.status(404).json({
-          error: 'BATCH_NOT_FOUND',
-          message: `Batch ${itemInput.batchId} not found`
-        });
-      }
-
-      const batch = batchRes.rows[0];
-      const currentQty = new Decimal(batch.current_quantity);
-      const requestedQty = new Decimal(itemInput.quantity);
-
-      // Cannot return more than batch current quantity
-      if (requestedQty.gt(currentQty)) {
+      if (dayCloseCheck.rows.length > 0) {
         await client.query('ROLLBACK');
         return res.status(400).json({
-          error: 'INSUFFICIENT_BATCH_STOCK',
-          message: `Cannot return ${requestedQty.toFixed(2)} units for batch '${batch.batch_no}'. Current batch stock is only ${currentQty.toFixed(2)} units.`
+          error: 'DAY_CLOSED',
+          message: `Cannot process supplier return: Business date ${todayColombo} has already been closed.`
         });
       }
 
-      const unitCostDec = itemInput.unitCost !== undefined
-        ? new Decimal(itemInput.unitCost)
-        : new Decimal(batch.cost_price);
+      // 2. Lock supplier FOR UPDATE
+      const suppRes = await client.query(
+        `SELECT * FROM suppliers WHERE id = $1 FOR UPDATE`,
+        [payload.supplierId]
+      );
 
-      const lineTotalDec = requestedQty.times(unitCostDec).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-      totalReturnAmountDec = totalReturnAmountDec.plus(lineTotalDec);
+      if (suppRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'NOT_FOUND', message: 'Supplier not found' });
+      }
 
-      processedItems.push({
-        batchId: batch.id,
-        batchNo: batch.batch_no,
-        productName: batch.product_name,
-        quantity: requestedQty,
-        unitCost: unitCostDec,
-        lineTotal: lineTotalDec
-      });
-    }
+      const supplier = suppRes.rows[0];
 
-    // 4. Generate sequence return number via bill_sequences (SRET:YYYYMMDD)
-    const seqKey = `SRET:${todayColombo.replace(/-/g, '')}`;
-    const seqRes = await client.query(
-      `INSERT INTO bill_sequences (sequence_key, current_number)
-       VALUES ($1, 1)
-       ON CONFLICT (sequence_key) DO UPDATE
-       SET current_number = bill_sequences.current_number + 1
-       RETURNING current_number`,
-      [seqKey]
-    );
-    const returnSeqNumber = seqRes.rows[0].current_number;
-    const returnNo = `SRET-${todayColombo.replace(/-/g, '')}-${String(returnSeqNumber).padStart(4, '0')}`;
+      // 3. Lock and validate batches and available stock
+      const processedItems: any[] = [];
+      let totalReturnAmountDec = new Decimal(0);
 
-    // 5. Insert into supplier_returns
-    const insertReturnRes = await client.query(
-      `INSERT INTO supplier_returns (
-         supplier_id, original_purchase_id, return_no, total_amount,
-         reason, processed_by, idempotency_key, idempotency_hash, business_date, credit_mode
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'await_credit')
-       RETURNING *`,
-      [
-        payload.supplierId,
-        payload.originalPurchaseId || null,
-        returnNo,
-        totalReturnAmountDec.toFixed(2),
-        payload.reason.trim(),
+      for (const itemInput of payload.items) {
+        const batchRes = await client.query(
+          `SELECT b.*, p.name as product_name
+           FROM batches b
+           JOIN products p ON b.product_id = p.id
+           WHERE b.id = $1 FOR UPDATE`,
+          [itemInput.batchId]
+        );
+
+        if (batchRes.rows.length === 0) {
+          await client.query('ROLLBACK');
+          return res.status(404).json({
+            error: 'BATCH_NOT_FOUND',
+            message: `Batch ${itemInput.batchId} not found`
+          });
+        }
+
+        const batch = batchRes.rows[0];
+        const currentQty = new Decimal(batch.current_quantity);
+        const requestedQty = new Decimal(itemInput.quantity);
+
+        // Cannot return more than batch current quantity
+        if (requestedQty.gt(currentQty)) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({
+            error: 'INSUFFICIENT_BATCH_STOCK',
+            message: `Cannot return ${requestedQty.toFixed(2)} units for batch '${batch.batch_no}'. Current batch stock is only ${currentQty.toFixed(2)} units.`
+          });
+        }
+
+        const unitCostDec = itemInput.unitCost !== undefined
+          ? new Decimal(itemInput.unitCost)
+          : new Decimal(batch.cost_price);
+
+        const lineTotalDec = requestedQty.times(unitCostDec).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        totalReturnAmountDec = totalReturnAmountDec.plus(lineTotalDec);
+
+        processedItems.push({
+          batchId: batch.id,
+          batchNo: batch.batch_no,
+          productName: batch.product_name,
+          quantity: requestedQty,
+          unitCost: unitCostDec,
+          lineTotal: lineTotalDec
+        });
+      }
+
+      // 4. Generate sequence return number via bill_sequences (SRET:YYYYMMDD)
+      const seqKey = `SRET:${todayColombo.replace(/-/g, '')}`;
+      const seqRes = await client.query(
+        `INSERT INTO bill_sequences (sequence_key, current_number)
+         VALUES ($1, 1)
+         ON CONFLICT (sequence_key) DO UPDATE
+         SET current_number = bill_sequences.current_number + 1
+         RETURNING current_number`,
+        [seqKey]
+      );
+      const returnSeqNumber = seqRes.rows[0].current_number;
+      const returnNo = `SRET-${todayColombo.replace(/-/g, '')}-${String(returnSeqNumber).padStart(4, '0')}`;
+
+      // 5. Insert into supplier_returns
+      const insertReturnRes = await client.query(
+        `INSERT INTO supplier_returns (
+           supplier_id, original_purchase_id, return_no, total_amount,
+           reason, processed_by, idempotency_key, idempotency_hash, business_date, credit_mode
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'await_credit')
+         RETURNING *`,
+        [
+          payload.supplierId,
+          payload.originalPurchaseId || null,
+          returnNo,
+          totalReturnAmountDec.toFixed(2),
+          payload.reason.trim(),
+          userId,
+          payload.idempotencyKey || null,
+          idempotencyHash,
+          todayColombo
+        ]
+      );
+
+      const createdReturn = insertReturnRes.rows[0];
+
+      // 6. Insert supplier_return_items and write stock_movements (supplier_return with negative qty_change)
+      for (const it of processedItems) {
+        await client.query(
+          `INSERT INTO supplier_return_items (
+             supplier_return_id, batch_id, quantity, unit_cost, line_total
+           ) VALUES ($1, $2, $3, $4, $5)`,
+          [
+            createdReturn.id,
+            it.batchId,
+            it.quantity.toFixed(2),
+            it.unitCost.toFixed(4),
+            it.lineTotal.toFixed(2)
+          ]
+        );
+
+        // Movement type 'supplier_return' with negative qty_change reduces stock via trigger
+        await client.query(
+          `INSERT INTO stock_movements (
+             batch_id, movement_type, qty_change, ref_type, ref_id, created_by
+           ) VALUES ($1, 'supplier_return', $2, 'supplier_return', $3, $4)`,
+          [
+            it.batchId,
+            it.quantity.negated().toNumber(), // Strictly negative
+            createdReturn.id,
+            userId
+          ]
+        );
+      }
+
+      // 7. No supplier_ledger entry: what the supplier will credit is not known yet.
+
+      // 8. Audit logging
+      await logAuditWithClient(client, {
         userId,
-        payload.idempotencyKey || null,
-        idempotencyHash,
-        todayColombo
-      ]
-    );
+        action: 'SUPPLIER_RETURN',
+        entity: 'SUPPLIER_RETURN',
+        entityId: createdReturn.id,
+        beforeState: { supplierId: supplier.id },
+        afterState: {
+          returnNo,
+          source: 'stock',
+          creditMode: 'await_credit',
+          status: 'awaiting_credit',
+          supplierId: supplier.id,
+          totalAmount: totalReturnAmountDec.toFixed(2),
+          itemsCount: processedItems.length,
+          stockDeducted: true,
+          ledgerPosted: false
+        },
+        ipAddress
+      });
 
-    const createdReturn = insertReturnRes.rows[0];
+      await client.query('COMMIT');
 
-    // 6. Insert supplier_return_items and write stock_movements (supplier_return with negative qty_change)
-    for (const it of processedItems) {
-      await client.query(
-        `INSERT INTO supplier_return_items (
-           supplier_return_id, batch_id, quantity, unit_cost, line_total
-         ) VALUES ($1, $2, $3, $4, $5)`,
-        [
-          createdReturn.id,
-          it.batchId,
-          it.quantity.toFixed(2),
-          it.unitCost.toFixed(4),
-          it.lineTotal.toFixed(2)
-        ]
-      );
-
-      // Movement type 'supplier_return' with negative qty_change reduces stock via trigger
-      await client.query(
-        `INSERT INTO stock_movements (
-           batch_id, movement_type, qty_change, ref_type, ref_id, created_by
-         ) VALUES ($1, 'supplier_return', $2, 'supplier_return', $3, $4)`,
-        [
-          it.batchId,
-          it.quantity.negated().toNumber(), // Strictly negative
-          createdReturn.id,
-          userId
-        ]
-      );
-    }
-
-    // 7. No supplier_ledger entry: what the supplier will credit is not known yet.
-
-    // 8. Audit logging
-    await logAuditWithClient(client, {
-      userId,
-      action: 'SUPPLIER_RETURN',
-      entity: 'SUPPLIER_RETURN',
-      entityId: createdReturn.id,
-      beforeState: { supplierId: supplier.id },
-      afterState: {
-        returnNo,
-        source: 'stock',
-        creditMode: 'await_credit',
-        status: 'awaiting_credit',
-        supplierId: supplier.id,
-        totalAmount: totalReturnAmountDec.toFixed(2),
-        itemsCount: processedItems.length,
-        stockDeducted: true,
-        ledgerPosted: false
-      },
-      ipAddress
-    });
-
-    await client.query('COMMIT');
-
-    return res.status(201).json({
-      message: 'Supplier return created. The supplier balance will reduce when the credit note is recorded.',
-      supplierReturn: await loadSupplierReturnDto(pool, createdReturn.id)
+      return res.status(201).json({
+        message: 'Supplier return created. The supplier balance will reduce when the credit note is recorded.',
+        supplierReturn: await loadSupplierReturnDto(client, createdReturn.id)
+      });
     });
   } catch (error: any) {
-    await client.query('ROLLBACK');
     if (error.code === '23505' && payload.idempotencyKey) {
       try {
         const cached = await replay();
         if (cached) return cached;
       } catch (cacheErr) {
         console.error('Supplier return 23505 cache fetch error:', cacheErr);
+        if (isDatabaseUnavailable(cacheErr)) return sendDatabaseUnavailable(res);
       }
     }
     console.error('Supplier return error:', error);
+    if (isDatabaseUnavailable(error)) return sendDatabaseUnavailable(res);
     return res.status(500).json({
       error: 'INTERNAL_ERROR',
       message: 'Failed to process supplier return',
       ...(process.env.NODE_ENV === 'development' ? { details: error.message } : {})
     });
-  } finally {
-    client.release();
   }
 });
 
@@ -328,7 +329,7 @@ supplierReturnRouter.get('/', async (req: AuthenticatedRequest, res: Response) =
     return res.json({ total: total.rows[0].n, supplierReturns: await loadSupplierReturnDtos(pool, page.rows.map((r) => r.id)) });
   } catch (error: any) {
     console.error('List supplier returns error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to retrieve supplier returns' });
+    return sendServerError(res, error, 'Failed to retrieve supplier returns');
   }
 });
 
@@ -446,7 +447,7 @@ supplierReturnRouter.get('/pending', async (req: AuthenticatedRequest, res: Resp
     });
   } catch (error) {
     console.error('List pending supplier returns error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to retrieve pending supplier returns' });
+    return sendServerError(res, error, 'Failed to retrieve pending supplier returns');
   }
 });
 
@@ -456,7 +457,7 @@ supplierReturnRouter.get('/pending/count', async (_req: AuthenticatedRequest, re
     return res.json(await countOpen(pool));
   } catch (error) {
     console.error('Pending supplier return count error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to count pending supplier returns' });
+    return sendServerError(res, error, 'Failed to count pending supplier returns');
   }
 });
 
@@ -514,7 +515,7 @@ supplierReturnRouter.get('/creditable', async (req: AuthenticatedRequest, res: R
     });
   } catch (error) {
     console.error('List creditable supplier returns error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to retrieve creditable returns' });
+    return sendServerError(res, error, 'Failed to retrieve creditable returns');
   }
 });
 
@@ -549,7 +550,7 @@ supplierReturnRouter.get('/expiring', async (req: AuthenticatedRequest, res: Res
     );
   } catch (error) {
     console.error('List expiring stock error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to retrieve expiring stock' });
+    return sendServerError(res, error, 'Failed to retrieve expiring stock');
   }
 });
 
@@ -559,7 +560,7 @@ supplierReturnRouter.get('/expiring/summary', async (_req: AuthenticatedRequest,
     return res.json(await getExpirySummary());
   } catch (error) {
     console.error('Expiring stock summary error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to count expiring stock' });
+    return sendServerError(res, error, 'Failed to count expiring stock');
   }
 });
 
@@ -713,137 +714,133 @@ supplierReturnRouter.post('/pending/send', async (req: AuthenticatedRequest, res
   const cached = await replay();
   if (cached) return cached;
 
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN');
+    return await withTransaction(async (client) => {
+      const todayColombo = getColomboDateFormatted(new Date());
+      if (await businessDayClosed(client, todayColombo)) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          error: 'DAY_CLOSED',
+          message: `Cannot process supplier return: Business date ${todayColombo} has already been closed.`
+        });
+      }
 
-    const todayColombo = getColomboDateFormatted(new Date());
-    if (await businessDayClosed(client, todayColombo)) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        error: 'DAY_CLOSED',
-        message: `Cannot process supplier return: Business date ${todayColombo} has already been closed.`
-      });
-    }
+      const suppRes = await client.query(`SELECT id, name FROM suppliers WHERE id = $1`, [payload.supplierId]);
+      if (suppRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'NOT_FOUND', message: 'Supplier not found' });
+      }
+      const supplier = suppRes.rows[0];
 
-    const suppRes = await client.query(`SELECT id, name FROM suppliers WHERE id = $1`, [payload.supplierId]);
-    if (suppRes.rows.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'NOT_FOUND', message: 'Supplier not found' });
-    }
-    const supplier = suppRes.rows[0];
-
-    const pendRes = await client.query(
-      `SELECT psr.*, b.batch_no, p.name AS product_name
-       FROM pending_supplier_returns psr
-       JOIN batches b ON b.id = psr.batch_id
-       JOIN products p ON p.id = psr.product_id
-       WHERE psr.id = ANY($1::uuid[])
-       ORDER BY psr.id
-       FOR UPDATE OF psr`,
-      [pendingIds]
-    );
-    if (pendRes.rows.length !== pendingIds.length) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'NOT_FOUND', message: 'One or more pending items were not found' });
-    }
-    const notPending = pendRes.rows.filter((r) => r.status !== 'pending');
-    if (notPending.length > 0) {
-      await client.query('ROLLBACK');
-      return res.status(409).json({
-        error: 'ALREADY_RESOLVED',
-        message: `Not waiting to be sent: ${notPending.map((r) => `${r.product_name} (${r.batch_no}) is ${r.status}`).join(', ')}`
-      });
-    }
-    // The batch's own supplier takes it back. Opening-stock batches have no supplier, so any supplier
-    // may be chosen for those.
-    const mismatched = pendRes.rows.filter((r) => r.supplier_id && r.supplier_id !== supplier.id);
-    if (mismatched.length > 0) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        error: 'SUPPLIER_MISMATCH',
-        message: `These items were bought from a different supplier: ${mismatched
-          .map((r) => `${r.product_name} (${r.batch_no})`)
-          .join(', ')}`
-      });
-    }
-
-    const lines = pendRes.rows.map((r) => {
-      const qty = new Decimal(r.quantity);
-      const unitCost = new Decimal(r.unit_cost);
-      return { row: r, qty, unitCost, lineTotal: valueAtCostOf(qty, unitCost) };
-    });
-    const total = lines.reduce((s, l) => s.plus(l.lineTotal), new Decimal(0));
-
-    const seqKey = `SRET:${todayColombo.replace(/-/g, '')}`;
-    const seqRes = await client.query(
-      `INSERT INTO bill_sequences (sequence_key, current_number) VALUES ($1, 1)
-       ON CONFLICT (sequence_key) DO UPDATE SET current_number = bill_sequences.current_number + 1
-       RETURNING current_number`,
-      [seqKey]
-    );
-    const returnNo = `SRET-${todayColombo.replace(/-/g, '')}-${String(seqRes.rows[0].current_number).padStart(4, '0')}`;
-
-    const retRes = await client.query(
-      `INSERT INTO supplier_returns (
-         supplier_id, original_purchase_id, return_no, total_amount, reason, processed_by,
-         idempotency_key, idempotency_hash, business_date, source
-       ) VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, 'pending_queue')
-       RETURNING *`,
-      [supplier.id, returnNo, total.toFixed(2), payload.reason.trim(), userId, payload.idempotencyKey, hash, todayColombo]
-    );
-    const created = retRes.rows[0];
-
-    for (const l of lines) {
-      await client.query(
-        `INSERT INTO supplier_return_items (
-           supplier_return_id, batch_id, quantity, unit_cost, line_total, pending_supplier_return_id
-         ) VALUES ($1, $2, $3, $4, $5, $6)`,
-        [created.id, l.row.batch_id, l.qty.toFixed(2), l.unitCost.toFixed(4), l.lineTotal.toFixed(2), l.row.id]
+      const pendRes = await client.query(
+        `SELECT psr.*, b.batch_no, p.name AS product_name
+         FROM pending_supplier_returns psr
+         JOIN batches b ON b.id = psr.batch_id
+         JOIN products p ON p.id = psr.product_id
+         WHERE psr.id = ANY($1::uuid[])
+         ORDER BY psr.id
+         FOR UPDATE OF psr`,
+        [pendingIds]
       );
-      await client.query(
-        `UPDATE pending_supplier_returns
-         SET status = 'sent_to_supplier', supplier_return_id = $2, sent_at = NOW(), sent_by = $3
-         WHERE id = $1`,
-        [l.row.id, created.id, userId]
+      if (pendRes.rows.length !== pendingIds.length) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'NOT_FOUND', message: 'One or more pending items were not found' });
+      }
+      const notPending = pendRes.rows.filter((r) => r.status !== 'pending');
+      if (notPending.length > 0) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          error: 'ALREADY_RESOLVED',
+          message: `Not waiting to be sent: ${notPending.map((r) => `${r.product_name} (${r.batch_no}) is ${r.status}`).join(', ')}`
+        });
+      }
+      // The batch's own supplier takes it back. Opening-stock batches have no supplier, so any supplier
+      // may be chosen for those.
+      const mismatched = pendRes.rows.filter((r) => r.supplier_id && r.supplier_id !== supplier.id);
+      if (mismatched.length > 0) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          error: 'SUPPLIER_MISMATCH',
+          message: `These items were bought from a different supplier: ${mismatched
+            .map((r) => `${r.product_name} (${r.batch_no})`)
+            .join(', ')}`
+        });
+      }
+
+      const lines = pendRes.rows.map((r) => {
+        const qty = new Decimal(r.quantity);
+        const unitCost = new Decimal(r.unit_cost);
+        return { row: r, qty, unitCost, lineTotal: valueAtCostOf(qty, unitCost) };
+      });
+      const total = lines.reduce((s, l) => s.plus(l.lineTotal), new Decimal(0));
+
+      const seqKey = `SRET:${todayColombo.replace(/-/g, '')}`;
+      const seqRes = await client.query(
+        `INSERT INTO bill_sequences (sequence_key, current_number) VALUES ($1, 1)
+         ON CONFLICT (sequence_key) DO UPDATE SET current_number = bill_sequences.current_number + 1
+         RETURNING current_number`,
+        [seqKey]
       );
-    }
+      const returnNo = `SRET-${todayColombo.replace(/-/g, '')}-${String(seqRes.rows[0].current_number).padStart(4, '0')}`;
 
-    // No stock_movements (never restocked) and no supplier_ledger entry (nothing confirmed yet).
-    await logAuditWithClient(client, {
-      userId,
-      action: 'SUPPLIER_RETURN',
-      entity: 'SUPPLIER_RETURN',
-      entityId: created.id,
-      beforeState: { pendingIds, status: 'pending' },
-      afterState: {
-        returnNo,
-        source: 'pending_queue',
-        status: 'sent_to_supplier',
-        supplierId: supplier.id,
-        valueAtCost: total.toFixed(2),
-        itemsCount: lines.length,
-        stockDeducted: false,
-        ledgerPosted: false
-      },
-      ipAddress
-    });
+      const retRes = await client.query(
+        `INSERT INTO supplier_returns (
+           supplier_id, original_purchase_id, return_no, total_amount, reason, processed_by,
+           idempotency_key, idempotency_hash, business_date, source
+         ) VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, 'pending_queue')
+         RETURNING *`,
+        [supplier.id, returnNo, total.toFixed(2), payload.reason.trim(), userId, payload.idempotencyKey, hash, todayColombo]
+      );
+      const created = retRes.rows[0];
 
-    await client.query('COMMIT');
-    return res.status(201).json({
-      message: 'Sent to supplier. Record the supplier credit when the supplier confirms it.',
-      supplierReturn: await loadSupplierReturnDto(pool, created.id)
+      for (const l of lines) {
+        await client.query(
+          `INSERT INTO supplier_return_items (
+             supplier_return_id, batch_id, quantity, unit_cost, line_total, pending_supplier_return_id
+           ) VALUES ($1, $2, $3, $4, $5, $6)`,
+          [created.id, l.row.batch_id, l.qty.toFixed(2), l.unitCost.toFixed(4), l.lineTotal.toFixed(2), l.row.id]
+        );
+        await client.query(
+          `UPDATE pending_supplier_returns
+           SET status = 'sent_to_supplier', supplier_return_id = $2, sent_at = NOW(), sent_by = $3
+           WHERE id = $1`,
+          [l.row.id, created.id, userId]
+        );
+      }
+
+      // No stock_movements (never restocked) and no supplier_ledger entry (nothing confirmed yet).
+      await logAuditWithClient(client, {
+        userId,
+        action: 'SUPPLIER_RETURN',
+        entity: 'SUPPLIER_RETURN',
+        entityId: created.id,
+        beforeState: { pendingIds, status: 'pending' },
+        afterState: {
+          returnNo,
+          source: 'pending_queue',
+          status: 'sent_to_supplier',
+          supplierId: supplier.id,
+          valueAtCost: total.toFixed(2),
+          itemsCount: lines.length,
+          stockDeducted: false,
+          ledgerPosted: false
+        },
+        ipAddress
+      });
+
+      await client.query('COMMIT');
+      return res.status(201).json({
+        message: 'Sent to supplier. Record the supplier credit when the supplier confirms it.',
+        supplierReturn: await loadSupplierReturnDto(client, created.id)
+      });
     });
   } catch (error: any) {
-    await client.query('ROLLBACK').catch(() => undefined);
     if (error.code === '23505') {
-      const cachedAfterRace = await replay().catch(() => null);
+      const cachedAfterRace = await replay().catch(nullUnlessUnavailable);
       if (cachedAfterRace) return cachedAfterRace;
     }
     console.error('Send pending supplier return error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to send items to supplier' });
-  } finally {
-    client.release();
+    return sendServerError(res, error, 'Failed to send items to supplier');
   }
 });
 
@@ -913,98 +910,95 @@ supplierReturnRouter.post('/pending/credit', async (req: AuthenticatedRequest, r
   const cached = await replay();
   if (cached) return cached;
 
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    const todayColombo = getColomboDateFormatted(new Date());
-    if (await businessDayClosed(client, todayColombo)) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        error: 'DAY_CLOSED',
-        message: `Cannot record supplier credit: Business date ${todayColombo} has already been closed.`
+    return await withTransaction(async (client) => {
+      const todayColombo = getColomboDateFormatted(new Date());
+      if (await businessDayClosed(client, todayColombo)) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          error: 'DAY_CLOSED',
+          message: `Cannot record supplier credit: Business date ${todayColombo} has already been closed.`
+        });
+      }
+
+      const ret = (await lockReturnsForCredit(client, [payload.supplierReturnId])).values().next().value!;
+      const valueAtCost = ret.valueAtCost;
+
+      const suppRes = await client.query(`SELECT id, name, outstanding_balance FROM suppliers WHERE id = $1 FOR UPDATE`, [ret.supplierId]);
+      const supplier = suppRes.rows[0];
+
+      const creditRes = await client.query(
+        `INSERT INTO supplier_return_credits (
+           supplier_return_id, supplier_id, amount, value_at_cost, reference, notes, business_date,
+           idempotency_key, idempotency_hash, created_by
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         RETURNING id`,
+        [
+          ret.id,
+          supplier.id,
+          amount.toFixed(2),
+          valueAtCost.toFixed(2),
+          payload.reference,
+          payload.notes?.trim() || null,
+          todayColombo,
+          payload.idempotencyKey,
+          hash,
+          userId
+        ]
+      );
+      const creditId = creditRes.rows[0].id;
+
+      await markQueueItemsCredited(client, ret.pendingIds, creditId, userId);
+
+      // The only ledger entry of the return: what the supplier confirmed, reduces our payable.
+      const before = new Decimal(supplier.outstanding_balance);
+      const after = before.minus(amount);
+      await client.query(
+        `INSERT INTO supplier_ledger (supplier_id, entry_type, amount, balance_after, ref_type, ref_id, created_by)
+         VALUES ($1, 'return_debit', $2, $3, 'supplier_return_credit', $4, $5)`,
+        [supplier.id, amount.negated().toFixed(2), after.toFixed(2), creditId, userId]
+      );
+
+      await logAuditWithClient(client, {
+        userId,
+        action: 'SUPPLIER_RETURN_CREDITED',
+        entity: 'SUPPLIER_RETURN',
+        entityId: ret.id,
+        beforeState: { status: ret.source === 'stock' ? 'awaiting_credit' : 'sent_to_supplier', outstandingBalance: before.toFixed(2) },
+        afterState: {
+          status: ret.source === 'stock' ? 'credited' : 'supplier_credited',
+          source: ret.source,
+          returnNo: ret.returnNo,
+          creditId,
+          amount: amount.toFixed(2),
+          valueAtCost: valueAtCost.toFixed(2),
+          difference: amount.minus(valueAtCost).toFixed(2),
+          reference: payload.reference,
+          itemsCredited: ret.itemCount,
+          newOutstandingBalance: after.toFixed(2)
+        },
+        ipAddress
       });
-    }
 
-    const ret = (await lockReturnsForCredit(client, [payload.supplierReturnId])).values().next().value!;
-    const valueAtCost = ret.valueAtCost;
-
-    const suppRes = await client.query(`SELECT id, name, outstanding_balance FROM suppliers WHERE id = $1 FOR UPDATE`, [ret.supplierId]);
-    const supplier = suppRes.rows[0];
-
-    const creditRes = await client.query(
-      `INSERT INTO supplier_return_credits (
-         supplier_return_id, supplier_id, amount, value_at_cost, reference, notes, business_date,
-         idempotency_key, idempotency_hash, created_by
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-       RETURNING id`,
-      [
-        ret.id,
-        supplier.id,
-        amount.toFixed(2),
-        valueAtCost.toFixed(2),
-        payload.reference,
-        payload.notes?.trim() || null,
-        todayColombo,
-        payload.idempotencyKey,
-        hash,
-        userId
-      ]
-    );
-    const creditId = creditRes.rows[0].id;
-
-    await markQueueItemsCredited(client, ret.pendingIds, creditId, userId);
-
-    // The only ledger entry of the return: what the supplier confirmed, reduces our payable.
-    const before = new Decimal(supplier.outstanding_balance);
-    const after = before.minus(amount);
-    await client.query(
-      `INSERT INTO supplier_ledger (supplier_id, entry_type, amount, balance_after, ref_type, ref_id, created_by)
-       VALUES ($1, 'return_debit', $2, $3, 'supplier_return_credit', $4, $5)`,
-      [supplier.id, amount.negated().toFixed(2), after.toFixed(2), creditId, userId]
-    );
-
-    await logAuditWithClient(client, {
-      userId,
-      action: 'SUPPLIER_RETURN_CREDITED',
-      entity: 'SUPPLIER_RETURN',
-      entityId: ret.id,
-      beforeState: { status: ret.source === 'stock' ? 'awaiting_credit' : 'sent_to_supplier', outstandingBalance: before.toFixed(2) },
-      afterState: {
-        status: ret.source === 'stock' ? 'credited' : 'supplier_credited',
-        source: ret.source,
-        returnNo: ret.returnNo,
-        creditId,
-        amount: amount.toFixed(2),
-        valueAtCost: valueAtCost.toFixed(2),
-        difference: amount.minus(valueAtCost).toFixed(2),
-        reference: payload.reference,
-        itemsCredited: ret.itemCount,
-        newOutstandingBalance: after.toFixed(2)
-      },
-      ipAddress
-    });
-
-    await client.query('COMMIT');
-    return res.status(201).json({
-      message: 'Supplier credit recorded',
-      supplierReturn: await loadSupplierReturnDto(pool, ret.id)
+      await client.query('COMMIT');
+      return res.status(201).json({
+        message: 'Supplier credit recorded',
+        supplierReturn: await loadSupplierReturnDto(client, ret.id)
+      });
     });
   } catch (error: any) {
-    await client.query('ROLLBACK').catch(() => undefined);
     if (error instanceof CreditRejected) {
       // A double submit of the same form waits for the first one's lock, then finds the return credited.
-      const cachedAfterRace = error.code === 'ALREADY_CREDITED' ? await replay().catch(() => null) : null;
+      const cachedAfterRace = error.code === 'ALREADY_CREDITED' ? await replay().catch(nullUnlessUnavailable) : null;
       return cachedAfterRace ?? res.status(error.status).json({ error: error.code, message: error.message });
     }
     if (error.code === '23505') {
-      const cachedAfterRace = await replay().catch(() => null);
+      const cachedAfterRace = await replay().catch(nullUnlessUnavailable);
       if (cachedAfterRace) return cachedAfterRace;
       return res.status(409).json({ error: 'ALREADY_CREDITED', message: 'This return has already been credited.' });
     }
     console.error('Supplier return credit error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to record supplier credit' });
-  } finally {
-    client.release();
+    return sendServerError(res, error, 'Failed to record supplier credit');
   }
 });
 
@@ -1031,73 +1025,70 @@ supplierReturnRouter.post('/pending/:id/write-off', requireRoles('owner'), async
   }
   const reason = parsed.data.reason;
 
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    const todayColombo = getColomboDateFormatted(new Date());
-    await client.query(`SELECT pg_advisory_xact_lock_shared(hashtext($1))`, [`day_end:${todayColombo}`]);
+    return await withTransaction(async (client) => {
+      const todayColombo = getColomboDateFormatted(new Date());
+      await client.query(`SELECT pg_advisory_xact_lock_shared(hashtext($1))`, [`day_end:${todayColombo}`]);
 
-    const rowRes = await client.query(`SELECT * FROM pending_supplier_returns WHERE id = $1 FOR UPDATE`, [id]);
-    if (rowRes.rows.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'NOT_FOUND', message: 'Pending supplier return not found' });
-    }
-    const row = rowRes.rows[0];
-    if (row.status === 'written_off') {
-      await client.query('ROLLBACK');
-      const dto = await pool.query(`${PENDING_SELECT} WHERE psr.id = $1`, [id]);
-      return res.status(200).json({ message: 'Already written off (idempotent)', item: mapPendingRow(dto.rows[0]) });
-    }
-    if (row.status !== 'pending' && row.status !== 'sent_to_supplier') {
-      await client.query('ROLLBACK');
-      return res.status(409).json({ error: 'ALREADY_RESOLVED', message: `Item is already ${row.status}` });
-    }
+      const rowRes = await client.query(`SELECT * FROM pending_supplier_returns WHERE id = $1 FOR UPDATE`, [id]);
+      if (rowRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'NOT_FOUND', message: 'Pending supplier return not found' });
+      }
+      const row = rowRes.rows[0];
+      if (row.status === 'written_off') {
+        await client.query('ROLLBACK');
+        const dto = await client.query(`${PENDING_SELECT} WHERE psr.id = $1`, [id]);
+        return res.status(200).json({ message: 'Already written off (idempotent)', item: mapPendingRow(dto.rows[0]) });
+      }
+      if (row.status !== 'pending' && row.status !== 'sent_to_supplier') {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ error: 'ALREADY_RESOLVED', message: `Item is already ${row.status}` });
+      }
 
-    const closed = await client.query(
-      `SELECT 1 FROM day_end_closes WHERE business_date = $1 AND status = 'closed'`,
-      [todayColombo]
-    );
-    if (closed.rows.length > 0) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        error: 'DAY_CLOSED',
-        message: `Cannot write off: Business date ${todayColombo} has already been closed.`
+      const closed = await client.query(
+        `SELECT 1 FROM day_end_closes WHERE business_date = $1 AND status = 'closed'`,
+        [todayColombo]
+      );
+      if (closed.rows.length > 0) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          error: 'DAY_CLOSED',
+          message: `Cannot write off: Business date ${todayColombo} has already been closed.`
+        });
+      }
+
+      await client.query(
+        `UPDATE pending_supplier_returns
+         SET status = 'written_off', resolution_reason = $2, resolved_at = NOW(), resolved_by = $3
+         WHERE id = $1`,
+        [id, reason, userId]
+      );
+      await logAuditWithClient(client, {
+        userId,
+        action: 'PENDING_SUPPLIER_RETURN_WRITTEN_OFF',
+        entity: 'PENDING_SUPPLIER_RETURN',
+        entityId: id,
+        beforeState: { status: row.status, supplierReturnId: row.supplier_return_id },
+        afterState: {
+          status: 'written_off',
+          reason,
+          refusedBySupplier: row.status === 'sent_to_supplier',
+          productId: row.product_id,
+          batchId: row.batch_id,
+          quantity: new Decimal(row.quantity).toFixed(2),
+          valueAtCost: valueAtCostOf(row.quantity, row.unit_cost).toFixed(2)
+        },
+        ipAddress
       });
-    }
+      await client.query('COMMIT');
 
-    await client.query(
-      `UPDATE pending_supplier_returns
-       SET status = 'written_off', resolution_reason = $2, resolved_at = NOW(), resolved_by = $3
-       WHERE id = $1`,
-      [id, reason, userId]
-    );
-    await logAuditWithClient(client, {
-      userId,
-      action: 'PENDING_SUPPLIER_RETURN_WRITTEN_OFF',
-      entity: 'PENDING_SUPPLIER_RETURN',
-      entityId: id,
-      beforeState: { status: row.status, supplierReturnId: row.supplier_return_id },
-      afterState: {
-        status: 'written_off',
-        reason,
-        refusedBySupplier: row.status === 'sent_to_supplier',
-        productId: row.product_id,
-        batchId: row.batch_id,
-        quantity: new Decimal(row.quantity).toFixed(2),
-        valueAtCost: valueAtCostOf(row.quantity, row.unit_cost).toFixed(2)
-      },
-      ipAddress
+      const dto = await client.query(`${PENDING_SELECT} WHERE psr.id = $1`, [id]);
+      return res.status(200).json({ message: 'Written off', item: mapPendingRow(dto.rows[0]) });
     });
-    await client.query('COMMIT');
-
-    const dto = await pool.query(`${PENDING_SELECT} WHERE psr.id = $1`, [id]);
-    return res.status(200).json({ message: 'Written off', item: mapPendingRow(dto.rows[0]) });
   } catch (error) {
-    await client.query('ROLLBACK').catch(() => undefined);
     console.error('Write-off pending supplier return error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to write off item' });
-  } finally {
-    client.release();
+    return sendServerError(res, error, 'Failed to write off item');
   }
 });
 
@@ -1118,58 +1109,55 @@ supplierReturnRouter.post('/:id/write-off', requireRoles('owner'), async (req: A
     return res.status(400).json({ error: 'REASON_REQUIRED', message: 'A write-off reason is required', details: parsed.error.format() });
   }
 
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    const todayColombo = getColomboDateFormatted(new Date());
-    const dayClosed = await businessDayClosed(client, todayColombo);
+    return await withTransaction(async (client) => {
+      const todayColombo = getColomboDateFormatted(new Date());
+      const dayClosed = await businessDayClosed(client, todayColombo);
 
-    const row = (await client.query(`SELECT id, source FROM supplier_returns WHERE id = $1 FOR UPDATE`, [id])).rows[0];
-    if (row?.source === 'pending_queue') {
-      throw new CreditRejected(422, 'NOT_A_STOCK_RETURN', 'Items from the late-return queue are written off one by one.');
-    }
-    const done = await client.query(`SELECT 1 FROM supplier_return_write_offs WHERE supplier_return_id = $1`, [id]);
-    if (done.rows.length > 0) {
-      await client.query('ROLLBACK');
-      return res.status(200).json({ message: 'Already written off (idempotent)', supplierReturn: await loadSupplierReturnDto(pool, id) });
-    }
-    // Same checks as a credit: found, not a legacy return, not credited yet.
-    const ret = (await lockReturnsForCredit(client, [id])).values().next().value!;
-    if (dayClosed) {
-      throw new CreditRejected(400, 'DAY_CLOSED', `Cannot write off: Business date ${todayColombo} has already been closed.`);
-    }
+      const row = (await client.query(`SELECT id, source FROM supplier_returns WHERE id = $1 FOR UPDATE`, [id])).rows[0];
+      if (row?.source === 'pending_queue') {
+        throw new CreditRejected(422, 'NOT_A_STOCK_RETURN', 'Items from the late-return queue are written off one by one.');
+      }
+      const done = await client.query(`SELECT 1 FROM supplier_return_write_offs WHERE supplier_return_id = $1`, [id]);
+      if (done.rows.length > 0) {
+        await client.query('ROLLBACK');
+        return res.status(200).json({ message: 'Already written off (idempotent)', supplierReturn: await loadSupplierReturnDto(client, id) });
+      }
+      // Same checks as a credit: found, not a legacy return, not credited yet.
+      const ret = (await lockReturnsForCredit(client, [id])).values().next().value!;
+      if (dayClosed) {
+        throw new CreditRejected(400, 'DAY_CLOSED', `Cannot write off: Business date ${todayColombo} has already been closed.`);
+      }
 
-    await client.query(
-      `INSERT INTO supplier_return_write_offs (supplier_return_id, value_at_cost, reason, business_date, created_by)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [id, ret.valueAtCost.toFixed(2), parsed.data.reason, todayColombo, userId]
-    );
-    await logAuditWithClient(client, {
-      userId,
-      action: 'SUPPLIER_RETURN_WRITTEN_OFF',
-      entity: 'SUPPLIER_RETURN',
-      entityId: id,
-      beforeState: { status: 'awaiting_credit' },
-      afterState: {
-        status: 'written_off',
-        returnNo: ret.returnNo,
-        supplierId: ret.supplierId,
-        reason: parsed.data.reason,
-        valueAtCost: ret.valueAtCost.toFixed(2),
-        ledgerPosted: false
-      },
-      ipAddress: getClientIp(req)
+      await client.query(
+        `INSERT INTO supplier_return_write_offs (supplier_return_id, value_at_cost, reason, business_date, created_by)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [id, ret.valueAtCost.toFixed(2), parsed.data.reason, todayColombo, userId]
+      );
+      await logAuditWithClient(client, {
+        userId,
+        action: 'SUPPLIER_RETURN_WRITTEN_OFF',
+        entity: 'SUPPLIER_RETURN',
+        entityId: id,
+        beforeState: { status: 'awaiting_credit' },
+        afterState: {
+          status: 'written_off',
+          returnNo: ret.returnNo,
+          supplierId: ret.supplierId,
+          reason: parsed.data.reason,
+          valueAtCost: ret.valueAtCost.toFixed(2),
+          ledgerPosted: false
+        },
+        ipAddress: getClientIp(req)
+      });
+      await client.query('COMMIT');
+      return res.status(200).json({ message: 'Written off', supplierReturn: await loadSupplierReturnDto(client, id) });
     });
-    await client.query('COMMIT');
-    return res.status(200).json({ message: 'Written off', supplierReturn: await loadSupplierReturnDto(pool, id) });
   } catch (error) {
-    await client.query('ROLLBACK').catch(() => undefined);
     if (error instanceof CreditRejected) {
       return res.status(error.status).json({ error: error.code, message: error.message });
     }
     console.error('Write-off supplier return error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to write off the supplier return' });
-  } finally {
-    client.release();
+    return sendServerError(res, error, 'Failed to write off the supplier return');
   }
 });

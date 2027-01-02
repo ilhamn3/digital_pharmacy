@@ -1,4 +1,4 @@
-import { Router, Response } from 'express';
+import { Response } from 'express';
 import { z } from 'zod';
 import crypto from 'crypto';
 import Decimal from 'decimal.js';
@@ -11,8 +11,11 @@ import { loadBusinessSettings } from '../services/business-settings.service.js';
 import { daysBetween } from '../services/sellable-stock.service.js';
 import { getColomboDateFormatted } from '../utils/date.js';
 import { EXPIRY_FORMATS_HINT, parseExpiryDate } from '../utils/expiry-date.js';
+import { withTransaction } from '../db/transaction.js';
+import { createRouter } from '../utils/async-router.js';
+import { sendServerError } from '../utils/http-errors.js';
 
-const router = Router();
+const router = createRouter();
 
 // Purchases (GRN) are strictly restricted to Owner and Pharmacist (Cashier gets 403 Forbidden)
 router.use(authenticate, requireRoles('owner', 'pharmacist'));
@@ -217,263 +220,260 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
     }
   }
 
-  const client = await pool.connect();
-
   try {
-    await client.query('BEGIN');
-
-    // 1. Lock supplier row
-    const supRes = await client.query(
-      `SELECT id, name, outstanding_balance, credit_days, credit_limit,
-              ($2::date + credit_days)::text AS default_due_date
-       FROM suppliers WHERE id = $1 FOR UPDATE`,
-      [supplierId, purchaseDate]
-    );
-    if (supRes.rows.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'NOT_FOUND', message: 'Supplier not found' });
-    }
-    const supplier = supRes.rows[0];
-    const effectiveDueDate: string = dueDate ?? supplier.default_due_date;
-
-    // 2. Pre-calculate line totals and purchase total
-    // All money and quantities in decimal.js (Step 8c fix pass); rounding is half-up as before.
-    interface ProcessedItem {
-      productId: string;
-      productName: string;
-      batchNo: string;
-      expiryDate: string;
-      packsReceived: Decimal;
-      packCost: Decimal;
-      packSizeSnapshot: number;
-      unitCostPrice: Decimal;
-      quantity: Decimal;
-      /** MRP per base unit (2 dp). */
-      mrp: Decimal;
-      /** MRP of one pack (2 dp): the selling-price source of truth. */
-      packPrice: Decimal;
-      lineTotal: Decimal;
-    }
-
-    const processedItems: ProcessedItem[] = [];
-    let grandTotal = new Decimal(0);
-
-    for (const item of items) {
-      const prodRes = await client.query(
-        `SELECT id, name, pack_size FROM products WHERE id = $1`,
-        [item.productId]
+    return await withTransaction(async (client) => {
+      // 1. Lock supplier row
+      const supRes = await client.query(
+        `SELECT id, name, outstanding_balance, credit_days, credit_limit,
+                ($2::date + credit_days)::text AS default_due_date
+         FROM suppliers WHERE id = $1 FOR UPDATE`,
+        [supplierId, purchaseDate]
       );
-      if (prodRes.rows.length === 0) {
+      if (supRes.rows.length === 0) {
         await client.query('ROLLBACK');
-        return res.status(404).json({ error: 'NOT_FOUND', message: `Product not found: ${item.productId}` });
+        return res.status(404).json({ error: 'NOT_FOUND', message: 'Supplier not found' });
       }
-      const product = prodRes.rows[0];
+      const supplier = supRes.rows[0];
+      const effectiveDueDate: string = dueDate ?? supplier.default_due_date;
 
-      const packSizeSnapshot: number = item.packSize || product.pack_size || 1;
-      const packsReceived = new Decimal(item.packsReceived);
-      const packCost = new Decimal(item.packCost);
-      const quantity = packsReceived.times(packSizeSnapshot).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-
-      // Unit cost: ROUND(pack_cost / pack_size, 4) (NUMERIC(14,4): 25.00 / 12 = 2.0833)
-      const unitCostPrice = packCost.dividedBy(packSizeSnapshot).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
-
-      // Line total: ROUND(packs_received * pack_cost, 2)
-      const lineTotal = packsReceived.times(packCost).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-      grandTotal = grandTotal.plus(lineTotal).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-
-      // Selling price. With a pack MRP the pack price is exactly what was entered and the per-unit
-      // MRP is derived (2 dp, display/valuation only); with a per-unit MRP the pack price is derived.
-      let mrp: Decimal;
-      let packPrice: Decimal;
-      if (item.packMrp !== undefined) {
-        packPrice = new Decimal(item.packMrp).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-        mrp = packPrice.dividedBy(packSizeSnapshot).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-        if (packPrice.lt(packCost)) {
-          warnings.push(`Batch '${item.batchNo}': pack MRP (Rs. ${packPrice.toFixed(2)}) is below pack cost (Rs. ${packCost.toFixed(2)})`);
-        }
-      } else {
-        mrp = new Decimal(item.mrp!);
-        packPrice = mrp.times(packSizeSnapshot).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-        // MRP below cost warning flag
-        if (mrp.lt(unitCostPrice)) {
-          warnings.push(`Batch '${item.batchNo}': MRP (Rs. ${mrp.toFixed(2)}) is below unit cost (Rs. ${unitCostPrice.toFixed(4)})`);
-        }
+      // 2. Pre-calculate line totals and purchase total
+      // All money and quantities in decimal.js (Step 8c fix pass); rounding is half-up as before.
+      interface ProcessedItem {
+        productId: string;
+        productName: string;
+        batchNo: string;
+        expiryDate: string;
+        packsReceived: Decimal;
+        packCost: Decimal;
+        packSizeSnapshot: number;
+        unitCostPrice: Decimal;
+        quantity: Decimal;
+        /** MRP per base unit (2 dp). */
+        mrp: Decimal;
+        /** MRP of one pack (2 dp): the selling-price source of truth. */
+        packPrice: Decimal;
+        lineTotal: Decimal;
       }
 
-      processedItems.push({
-        productId: item.productId,
-        productName: product.name,
-        batchNo: item.batchNo,
-        expiryDate: item.expiryDate,
-        packsReceived,
-        packCost,
-        packSizeSnapshot,
-        unitCostPrice,
-        quantity,
-        mrp,
-        packPrice,
-        lineTotal
-      });
-    }
+      const processedItems: ProcessedItem[] = [];
+      let grandTotal = new Decimal(0);
 
-    // 2b. Step 8c supplier credit limit: warn when this purchase takes the payable over the limit;
-    // refuse only when the owner turned on block_over_supplier_limit.
-    let creditLimitWarning: { creditLimit: string; balanceAfter: string; overBy: string } | null = null;
-    if (supplier.credit_limit !== null) {
-      const projected = new Decimal(supplier.outstanding_balance).plus(grandTotal);
-      const limit = new Decimal(supplier.credit_limit);
-      if (projected.gt(limit)) {
-        const business = await loadBusinessSettings(client);
-        const overBy = projected.minus(limit).toFixed(2);
-        if (business.blockOverSupplierLimit) {
-          await client.query('ROLLBACK');
-          return res.status(400).json({
-            error: 'SUPPLIER_CREDIT_LIMIT_EXCEEDED',
-            message: `This purchase takes the amount owed to ${supplier.name} to Rs. ${projected.toFixed(2)}, over the credit limit of Rs. ${limit.toFixed(2)} by Rs. ${overBy}.`,
-            creditLimit: limit.toFixed(2),
-            balanceAfter: projected.toFixed(2),
-            overBy
-          });
-        }
-        creditLimitWarning = { creditLimit: limit.toFixed(2), balanceAfter: projected.toFixed(2), overBy };
-        warnings.push(
-          `Supplier credit limit exceeded: amount owed to ${supplier.name} becomes Rs. ${projected.toFixed(2)} (limit Rs. ${limit.toFixed(2)}, over by Rs. ${overBy}).`
+      for (const item of items) {
+        const prodRes = await client.query(
+          `SELECT id, name, pack_size FROM products WHERE id = $1`,
+          [item.productId]
         );
+        if (prodRes.rows.length === 0) {
+          await client.query('ROLLBACK');
+          return res.status(404).json({ error: 'NOT_FOUND', message: `Product not found: ${item.productId}` });
+        }
+        const product = prodRes.rows[0];
+
+        const packSizeSnapshot: number = item.packSize || product.pack_size || 1;
+        const packsReceived = new Decimal(item.packsReceived);
+        const packCost = new Decimal(item.packCost);
+        const quantity = packsReceived.times(packSizeSnapshot).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+
+        // Unit cost: ROUND(pack_cost / pack_size, 4) (NUMERIC(14,4): 25.00 / 12 = 2.0833)
+        const unitCostPrice = packCost.dividedBy(packSizeSnapshot).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+
+        // Line total: ROUND(packs_received * pack_cost, 2)
+        const lineTotal = packsReceived.times(packCost).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        grandTotal = grandTotal.plus(lineTotal).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+
+        // Selling price. With a pack MRP the pack price is exactly what was entered and the per-unit
+        // MRP is derived (2 dp, display/valuation only); with a per-unit MRP the pack price is derived.
+        let mrp: Decimal;
+        let packPrice: Decimal;
+        if (item.packMrp !== undefined) {
+          packPrice = new Decimal(item.packMrp).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+          mrp = packPrice.dividedBy(packSizeSnapshot).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+          if (packPrice.lt(packCost)) {
+            warnings.push(`Batch '${item.batchNo}': pack MRP (Rs. ${packPrice.toFixed(2)}) is below pack cost (Rs. ${packCost.toFixed(2)})`);
+          }
+        } else {
+          mrp = new Decimal(item.mrp!);
+          packPrice = mrp.times(packSizeSnapshot).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+          // MRP below cost warning flag
+          if (mrp.lt(unitCostPrice)) {
+            warnings.push(`Batch '${item.batchNo}': MRP (Rs. ${mrp.toFixed(2)}) is below unit cost (Rs. ${unitCostPrice.toFixed(4)})`);
+          }
+        }
+
+        processedItems.push({
+          productId: item.productId,
+          productName: product.name,
+          batchNo: item.batchNo,
+          expiryDate: item.expiryDate,
+          packsReceived,
+          packCost,
+          packSizeSnapshot,
+          unitCostPrice,
+          quantity,
+          mrp,
+          packPrice,
+          lineTotal
+        });
       }
-    }
 
-    // 3. Insert Purchase
-    const purchaseRes = await client.query(
-      `INSERT INTO purchases (supplier_id, invoice_no, purchase_date, total_amount, status, notes, created_by, idempotency_key, idempotency_hash, due_date)
-       VALUES ($1, $2, $3, $4, 'received', $5, $6, $7, $8, $9)
-       RETURNING id, supplier_id, invoice_no, purchase_date, due_date::text AS due_date, total_amount, status, created_at`,
-      [supplierId, invoiceNo, purchaseDate, grandTotal.toFixed(2), notes || null, userId, idempotencyKey, idempotencyHash, effectiveDueDate]
-    );
-    const purchase = purchaseRes.rows[0];
+      // 2b. Step 8c supplier credit limit: warn when this purchase takes the payable over the limit;
+      // refuse only when the owner turned on block_over_supplier_limit.
+      let creditLimitWarning: { creditLimit: string; balanceAfter: string; overBy: string } | null = null;
+      if (supplier.credit_limit !== null) {
+        const projected = new Decimal(supplier.outstanding_balance).plus(grandTotal);
+        const limit = new Decimal(supplier.credit_limit);
+        if (projected.gt(limit)) {
+          const business = await loadBusinessSettings(client);
+          const overBy = projected.minus(limit).toFixed(2);
+          if (business.blockOverSupplierLimit) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({
+              error: 'SUPPLIER_CREDIT_LIMIT_EXCEEDED',
+              message: `This purchase takes the amount owed to ${supplier.name} to Rs. ${projected.toFixed(2)}, over the credit limit of Rs. ${limit.toFixed(2)} by Rs. ${overBy}.`,
+              creditLimit: limit.toFixed(2),
+              balanceAfter: projected.toFixed(2),
+              overBy
+            });
+          }
+          creditLimitWarning = { creditLimit: limit.toFixed(2), balanceAfter: projected.toFixed(2), overBy };
+          warnings.push(
+            `Supplier credit limit exceeded: amount owed to ${supplier.name} becomes Rs. ${projected.toFixed(2)} (limit Rs. ${limit.toFixed(2)}, over by Rs. ${overBy}).`
+          );
+        }
+      }
 
-    const createdBatches = [];
+      // 3. Insert Purchase
+      const purchaseRes = await client.query(
+        `INSERT INTO purchases (supplier_id, invoice_no, purchase_date, total_amount, status, notes, created_by, idempotency_key, idempotency_hash, due_date)
+         VALUES ($1, $2, $3, $4, 'received', $5, $6, $7, $8, $9)
+         RETURNING id, supplier_id, invoice_no, purchase_date, due_date::text AS due_date, total_amount, status, created_at`,
+        [supplierId, invoiceNo, purchaseDate, grandTotal.toFixed(2), notes || null, userId, idempotencyKey, idempotencyHash, effectiveDueDate]
+      );
+      const purchase = purchaseRes.rows[0];
 
-    // 4. Create batches, purchase_items, and stock_movements
-    for (const pItem of processedItems) {
-      // Create a NEW batch row (current_quantity starts at 0.00; populated solely via stock_movements trigger)
-      const batchRes = await client.query(
-        `INSERT INTO batches (
-           product_id, supplier_id, batch_no, expiry_date, cost_price, mrp,
-           initial_quantity, current_quantity, is_active, pack_size, pack_price
-         ) VALUES (
-           $1, $2, $3, $4, $5, $6, $7, 0.00, true, $8, $9
-         ) RETURNING id, batch_no, expiry_date, cost_price, mrp`,
-        [
-          pItem.productId,
+      const createdBatches = [];
+
+      // 4. Create batches, purchase_items, and stock_movements
+      for (const pItem of processedItems) {
+        // Create a NEW batch row (current_quantity starts at 0.00; populated solely via stock_movements trigger)
+        const batchRes = await client.query(
+          `INSERT INTO batches (
+             product_id, supplier_id, batch_no, expiry_date, cost_price, mrp,
+             initial_quantity, current_quantity, is_active, pack_size, pack_price
+           ) VALUES (
+             $1, $2, $3, $4, $5, $6, $7, 0.00, true, $8, $9
+           ) RETURNING id, batch_no, expiry_date, cost_price, mrp`,
+          [
+            pItem.productId,
+            supplierId,
+            pItem.batchNo,
+            pItem.expiryDate,
+            pItem.unitCostPrice.toFixed(4),
+            pItem.mrp.toFixed(2),
+            pItem.quantity.toFixed(2),
+            pItem.packSizeSnapshot,
+            pItem.packPrice.toFixed(2)
+          ]
+        );
+        const batch = batchRes.rows[0];
+
+        // Insert purchase item snapshot
+        await client.query(
+          `INSERT INTO purchase_items (
+             purchase_id, product_id, batch_id, batch_no, expiry_date,
+             pack_size_snapshot, packs_received, pack_cost,
+             quantity, cost_price, mrp, line_total
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+          [
+            purchase.id,
+            pItem.productId,
+            batch.id,
+            pItem.batchNo,
+            pItem.expiryDate,
+            pItem.packSizeSnapshot,
+            pItem.packsReceived.toString(),
+            pItem.packCost.toString(),
+            pItem.quantity.toFixed(2),
+            pItem.unitCostPrice.toFixed(4),
+            pItem.mrp.toFixed(2),
+            pItem.lineTotal.toFixed(2)
+          ]
+        );
+
+        // Insert stock movement (triggers apply_stock_movement_to_batch which updates batches.current_quantity)
+        await client.query(
+          `INSERT INTO stock_movements (
+             batch_id, movement_type, qty_change, ref_type, ref_id, created_by
+           ) VALUES ($1, 'purchase', $2, 'purchase', $3, $4)`,
+          [batch.id, pItem.quantity.toFixed(2), purchase.id, userId]
+        );
+
+        // Response shape unchanged: these were plain numbers before the decimal.js switch.
+        createdBatches.push({
+          batchId: batch.id,
+          batchNo: batch.batch_no,
+          productName: pItem.productName,
+          quantity: pItem.quantity.toNumber(),
+          unitCostPrice: pItem.unitCostPrice.toNumber(),
+          lineTotal: pItem.lineTotal.toNumber(),
+          packPrice: pItem.packPrice.toFixed(2)
+        });
+      }
+
+      // 5. Insert supplier ledger entry (purchase_credit increases payable)
+      const prevBalance = new Decimal(supplier.outstanding_balance);
+      const balanceAfter = prevBalance.plus(grandTotal).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+
+      await client.query(
+        `INSERT INTO supplier_ledger (
+           supplier_id, entry_type, amount, balance_after, ref_type, ref_id, created_by
+         ) VALUES ($1, 'purchase_credit', $2, $3, 'purchase', $4, $5)`,
+        [supplierId, grandTotal.toFixed(2), balanceAfter.toFixed(2), purchase.id, userId]
+      );
+
+      // 6. Write audit log in the same transaction using the same client
+      await logAuditWithClient(client, {
+        userId,
+        action: 'PURCHASE_CREATED',
+        entity: 'PURCHASE',
+        entityId: purchase.id,
+        afterState: {
+          invoiceNo,
           supplierId,
-          pItem.batchNo,
-          pItem.expiryDate,
-          pItem.unitCostPrice.toFixed(4),
-          pItem.mrp.toFixed(2),
-          pItem.quantity.toFixed(2),
-          pItem.packSizeSnapshot,
-          pItem.packPrice.toFixed(2)
-        ]
-      );
-      const batch = batchRes.rows[0];
-
-      // Insert purchase item snapshot
-      await client.query(
-        `INSERT INTO purchase_items (
-           purchase_id, product_id, batch_id, batch_no, expiry_date,
-           pack_size_snapshot, packs_received, pack_cost,
-           quantity, cost_price, mrp, line_total
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-        [
-          purchase.id,
-          pItem.productId,
-          batch.id,
-          pItem.batchNo,
-          pItem.expiryDate,
-          pItem.packSizeSnapshot,
-          pItem.packsReceived.toString(),
-          pItem.packCost.toString(),
-          pItem.quantity.toFixed(2),
-          pItem.unitCostPrice.toFixed(4),
-          pItem.mrp.toFixed(2),
-          pItem.lineTotal.toFixed(2)
-        ]
-      );
-
-      // Insert stock movement (triggers apply_stock_movement_to_batch which updates batches.current_quantity)
-      await client.query(
-        `INSERT INTO stock_movements (
-           batch_id, movement_type, qty_change, ref_type, ref_id, created_by
-         ) VALUES ($1, 'purchase', $2, 'purchase', $3, $4)`,
-        [batch.id, pItem.quantity.toFixed(2), purchase.id, userId]
-      );
-
-      // Response shape unchanged: these were plain numbers before the decimal.js switch.
-      createdBatches.push({
-        batchId: batch.id,
-        batchNo: batch.batch_no,
-        productName: pItem.productName,
-        quantity: pItem.quantity.toNumber(),
-        unitCostPrice: pItem.unitCostPrice.toNumber(),
-        lineTotal: pItem.lineTotal.toNumber(),
-        packPrice: pItem.packPrice.toFixed(2)
+          supplierName: supplier.name,
+          totalAmount: grandTotal.toNumber(),
+          itemCount: processedItems.length,
+          batchesCreated: createdBatches.map((b) => b.batchId),
+          dueDate: purchase.due_date,
+          dueDateOverridden: dueDate !== undefined,
+          creditLimitWarning
+        },
+        ipAddress
       });
-    }
 
-    // 5. Insert supplier ledger entry (purchase_credit increases payable)
-    const prevBalance = new Decimal(supplier.outstanding_balance);
-    const balanceAfter = prevBalance.plus(grandTotal).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      await client.query('COMMIT');
 
-    await client.query(
-      `INSERT INTO supplier_ledger (
-         supplier_id, entry_type, amount, balance_after, ref_type, ref_id, created_by
-       ) VALUES ($1, 'purchase_credit', $2, $3, 'purchase', $4, $5)`,
-      [supplierId, grandTotal.toFixed(2), balanceAfter.toFixed(2), purchase.id, userId]
-    );
-
-    // 6. Write audit log in the same transaction using the same client
-    await logAuditWithClient(client, {
-      userId,
-      action: 'PURCHASE_CREATED',
-      entity: 'PURCHASE',
-      entityId: purchase.id,
-      afterState: {
-        invoiceNo,
-        supplierId,
-        supplierName: supplier.name,
-        totalAmount: grandTotal.toNumber(),
-        itemCount: processedItems.length,
-        batchesCreated: createdBatches.map((b) => b.batchId),
-        dueDate: purchase.due_date,
-        dueDateOverridden: dueDate !== undefined,
-        creditLimitWarning
-      },
-      ipAddress
-    });
-
-    await client.query('COMMIT');
-
-    return res.status(201).json({
-      message: 'Goods Received Note (GRN) created successfully',
-      purchase: {
-        id: purchase.id,
-        invoiceNo: purchase.invoice_no,
-        purchaseDate: purchase.purchase_date,
-        dueDate: purchase.due_date,
-        totalAmount: purchase.total_amount,
-        status: purchase.status,
-        supplierId,
-        supplierName: supplier.name,
-        creditLimitWarning,
-        previousSupplierBalance: prevBalance.toNumber(),
-        newSupplierBalance: balanceAfter.toNumber(),
-        createdAt: purchase.created_at
-      },
-      items: createdBatches,
-      warnings
+      return res.status(201).json({
+        message: 'Goods Received Note (GRN) created successfully',
+        purchase: {
+          id: purchase.id,
+          invoiceNo: purchase.invoice_no,
+          purchaseDate: purchase.purchase_date,
+          dueDate: purchase.due_date,
+          totalAmount: purchase.total_amount,
+          status: purchase.status,
+          supplierId,
+          supplierName: supplier.name,
+          creditLimitWarning,
+          previousSupplierBalance: prevBalance.toNumber(),
+          newSupplierBalance: balanceAfter.toNumber(),
+          createdAt: purchase.created_at
+        },
+        items: createdBatches,
+        warnings
+      });
     });
   } catch (error: any) {
-    await client.query('ROLLBACK');
     if (error.code === '23505') {
       const cached = await fetchCachedPurchaseByIdempotency(userId, idempotencyKey);
       if (cached) {
@@ -496,9 +496,7 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
       });
     }
     console.error('Create purchase error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to create purchase' });
-  } finally {
-    client.release();
+    return sendServerError(res, error, 'Failed to create purchase');
   }
 });
 
@@ -591,7 +589,7 @@ router.get('/', async (req: AuthenticatedRequest, res: Response) => {
     });
   } catch (error) {
     console.error('List purchases error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to list purchases' });
+    return sendServerError(res, error, 'Failed to list purchases');
   }
 });
 
@@ -675,7 +673,7 @@ router.get('/:id', async (req: AuthenticatedRequest, res: Response) => {
     });
   } catch (error) {
     console.error('Get purchase error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to retrieve purchase' });
+    return sendServerError(res, error, 'Failed to retrieve purchase');
   }
 });
 
@@ -702,198 +700,193 @@ router.post('/:id/void', async (req: AuthenticatedRequest, res: Response) => {
   const { reason } = parseResult.data;
   const userId = req.user!.id;
 
-  const client = await pool.connect();
-
   try {
-    await client.query('BEGIN');
+    return await withTransaction(async (client) => {
+      // 1. Lock purchase
+      const purRes = await client.query(
+        `SELECT * FROM purchases WHERE id = $1 FOR UPDATE`,
+        [purchaseId]
+      );
 
-    // 1. Lock purchase
-    const purRes = await client.query(
-      `SELECT * FROM purchases WHERE id = $1 FOR UPDATE`,
-      [purchaseId]
-    );
+      if (purRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'NOT_FOUND', message: 'Purchase not found' });
+      }
 
-    if (purRes.rows.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'NOT_FOUND', message: 'Purchase not found' });
-    }
+      const purchase = purRes.rows[0];
 
-    const purchase = purRes.rows[0];
+      if (purchase.status === 'voided') {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: 'ALREADY_VOIDED', message: 'Purchase has already been voided' });
+      }
 
-    if (purchase.status === 'voided') {
-      await client.query('ROLLBACK');
-      return res.status(400).json({ error: 'ALREADY_VOIDED', message: 'Purchase has already been voided' });
-    }
+      // 2. Lock supplier
+      const supRes = await client.query(
+        `SELECT id, name, outstanding_balance FROM suppliers WHERE id = $1 FOR UPDATE`,
+        [purchase.supplier_id]
+      );
+      const supplier = supRes.rows[0];
 
-    // 2. Lock supplier
-    const supRes = await client.query(
-      `SELECT id, name, outstanding_balance FROM suppliers WHERE id = $1 FOR UPDATE`,
-      [purchase.supplier_id]
-    );
-    const supplier = supRes.rows[0];
+      // 3. Lock all purchase items and associated batches
+      const itemsRes = await client.query(
+        `SELECT 
+           pi.id, pi.batch_id, pi.batch_no, pi.quantity as received_quantity,
+           b.current_quantity, b.is_active, p.name as product_name
+         FROM purchase_items pi
+         JOIN batches b ON pi.batch_id = b.id
+         JOIN products p ON pi.product_id = p.id
+         WHERE pi.purchase_id = $1
+         FOR UPDATE OF b`,
+        [purchaseId]
+      );
 
-    // 3. Lock all purchase items and associated batches
-    const itemsRes = await client.query(
-      `SELECT 
-         pi.id, pi.batch_id, pi.batch_no, pi.quantity as received_quantity,
-         b.current_quantity, b.is_active, p.name as product_name
-       FROM purchase_items pi
-       JOIN batches b ON pi.batch_id = b.id
-       JOIN products p ON pi.product_id = p.id
-       WHERE pi.purchase_id = $1
-       FOR UPDATE OF b`,
-      [purchaseId]
-    );
+      const batchIds = itemsRes.rows.map((i) => i.batch_id);
 
-    const batchIds = itemsRes.rows.map((i) => i.batch_id);
+      // 4a. Check if any batch has subsequent stock movements other than the initial purchase movement
+      const movRes = await client.query(
+        `SELECT sm.id, sm.batch_id, sm.movement_type, sm.qty_change, sm.ref_type, b.batch_no, p.name as product_name
+         FROM stock_movements sm
+         JOIN batches b ON sm.batch_id = b.id
+         JOIN products p ON b.product_id = p.id
+         WHERE sm.batch_id = ANY($1)
+           AND NOT (sm.ref_type = 'purchase' AND sm.ref_id = $2)`,
+        [batchIds, purchaseId]
+      );
 
-    // 4a. Check if any batch has subsequent stock movements other than the initial purchase movement
-    const movRes = await client.query(
-      `SELECT sm.id, sm.batch_id, sm.movement_type, sm.qty_change, sm.ref_type, b.batch_no, p.name as product_name
-       FROM stock_movements sm
-       JOIN batches b ON sm.batch_id = b.id
-       JOIN products p ON b.product_id = p.id
-       WHERE sm.batch_id = ANY($1)
-         AND NOT (sm.ref_type = 'purchase' AND sm.ref_id = $2)`,
-      [batchIds, purchaseId]
-    );
+      const offendingMovements = movRes.rows.map((r) => ({
+        batchId: r.batch_id,
+        batchNo: r.batch_no,
+        productName: r.product_name,
+        movementType: r.movement_type,
+        qtyChange: r.qty_change,
+        refType: r.ref_type
+      }));
 
-    const offendingMovements = movRes.rows.map((r) => ({
-      batchId: r.batch_id,
-      batchNo: r.batch_no,
-      productName: r.product_name,
-      movementType: r.movement_type,
-      qtyChange: r.qty_change,
-      refType: r.ref_type
-    }));
+      // 4b. Check if any supplier_payments reference this purchase
+      const payRes = await client.query(
+        `SELECT id, amount, payment_method, reference_no, created_at
+         FROM supplier_payments
+         WHERE purchase_id = $1`,
+        [purchaseId]
+      );
 
-    // 4b. Check if any supplier_payments reference this purchase
-    const payRes = await client.query(
-      `SELECT id, amount, payment_method, reference_no, created_at
-       FROM supplier_payments
-       WHERE purchase_id = $1`,
-      [purchaseId]
-    );
+      const offendingPayments = payRes.rows.map((p) => ({
+        paymentId: p.id,
+        amount: p.amount,
+        paymentMethod: p.payment_method,
+        referenceNo: p.reference_no,
+        createdAt: p.created_at
+      }));
 
-    const offendingPayments = payRes.rows.map((p) => ({
-      paymentId: p.id,
-      amount: p.amount,
-      paymentMethod: p.payment_method,
-      referenceNo: p.reference_no,
-      createdAt: p.created_at
-    }));
+      // 4c. Verify stock depletion
+      const depletedBatches = [];
+      for (const item of itemsRes.rows) {
+        const currentQty = new Decimal(item.current_quantity);
+        const receivedQty = new Decimal(item.received_quantity);
+        if (currentQty.lt(receivedQty)) {
+          depletedBatches.push({
+            batchId: item.batch_id,
+            batchNo: item.batch_no,
+            productName: item.product_name,
+            receivedQuantity: receivedQty.toNumber(),
+            currentQuantity: currentQty.toNumber(),
+            difference: receivedQty.minus(currentQty).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber()
+          });
+        }
+      }
 
-    // 4c. Verify stock depletion
-    const depletedBatches = [];
-    for (const item of itemsRes.rows) {
-      const currentQty = new Decimal(item.current_quantity);
-      const receivedQty = new Decimal(item.received_quantity);
-      if (currentQty.lt(receivedQty)) {
-        depletedBatches.push({
-          batchId: item.batch_id,
-          batchNo: item.batch_no,
-          productName: item.product_name,
-          receivedQuantity: receivedQty.toNumber(),
-          currentQuantity: currentQty.toNumber(),
-          difference: receivedQty.minus(currentQty).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber()
+      if (offendingMovements.length > 0 || offendingPayments.length > 0 || depletedBatches.length > 0) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          error: 'PURCHASE_VOID_BLOCKED',
+          message: 'Cannot void purchase: batches have subsequent movements/depletion or supplier payments reference this purchase',
+          batches: offendingMovements.length > 0 ? offendingMovements : depletedBatches,
+          payments: offendingPayments
         });
       }
-    }
 
-    if (offendingMovements.length > 0 || offendingPayments.length > 0 || depletedBatches.length > 0) {
-      await client.query('ROLLBACK');
-      return res.status(409).json({
-        error: 'PURCHASE_VOID_BLOCKED',
-        message: 'Cannot void purchase: batches have subsequent movements/depletion or supplier payments reference this purchase',
-        batches: offendingMovements.length > 0 ? offendingMovements : depletedBatches,
-        payments: offendingPayments
-      });
-    }
+      // 5. Reverse stock movements for each batch and deactivate batch
+      for (const item of itemsRes.rows) {
+        const qtyToReverse = new Decimal(item.received_quantity);
 
-    // 5. Reverse stock movements for each batch and deactivate batch
-    for (const item of itemsRes.rows) {
-      const qtyToReverse = new Decimal(item.received_quantity);
+        // Insert reversing stock movement (type 'void' with negative qty_change)
+        await client.query(
+          `INSERT INTO stock_movements (
+             batch_id, movement_type, qty_change, ref_type, ref_id, created_by
+           ) VALUES ($1, 'void', $2, 'purchase_void', $3, $4)`,
+          [item.batch_id, qtyToReverse.negated().toFixed(2), purchase.id, userId]
+        );
 
-      // Insert reversing stock movement (type 'void' with negative qty_change)
-      await client.query(
-        `INSERT INTO stock_movements (
-           batch_id, movement_type, qty_change, ref_type, ref_id, created_by
-         ) VALUES ($1, 'void', $2, 'purchase_void', $3, $4)`,
-        [item.batch_id, qtyToReverse.negated().toFixed(2), purchase.id, userId]
-      );
-
-      // Deactivate batch
-      await client.query(
-        `UPDATE batches SET is_active = false, updated_at = NOW() WHERE id = $1`,
-        [item.batch_id]
-      );
-    }
-
-    // 6. Reversing supplier ledger entry (reduces payable via purchase_void)
-    const prevBalance = new Decimal(supplier.outstanding_balance);
-    const purchaseTotal = new Decimal(purchase.total_amount);
-    const newBalance = prevBalance.minus(purchaseTotal).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-
-    await client.query(
-      `INSERT INTO supplier_ledger (
-         supplier_id, entry_type, amount, balance_after, ref_type, ref_id, created_by
-       ) VALUES ($1, 'purchase_void', $2, $3, 'purchase_void', $4, $5)`,
-      [supplier.id, purchaseTotal.negated().toFixed(2), newBalance.toFixed(2), purchase.id, userId]
-    );
-
-    // 7. Update purchase record status to 'voided'
-    await client.query(
-      `UPDATE purchases
-       SET status = 'voided',
-           void_reason = $1,
-           voided_by = $2,
-           voided_at = NOW(),
-           updated_at = NOW()
-       WHERE id = $3`,
-      [reason, userId, purchase.id]
-    );
-
-    // 8. Write audit log in the same transaction
-    await logAuditWithClient(client, {
-      userId,
-      action: 'PURCHASE_VOIDED',
-      entity: 'PURCHASE',
-      entityId: purchase.id,
-      beforeState: {
-        status: 'received',
-        totalAmount: purchaseTotal.toNumber(),
-        supplierBalanceBefore: prevBalance.toNumber()
-      },
-      afterState: {
-        status: 'voided',
-        reason,
-        supplierBalanceAfter: newBalance.toNumber(),
-        voidedBatches: itemsRes.rows.map((i) => i.batch_id)
-      },
-      ipAddress
-    });
-
-    await client.query('COMMIT');
-
-    return res.json({
-      message: 'Purchase successfully voided and reversed',
-      purchase: {
-        id: purchase.id,
-        invoiceNo: purchase.invoice_no,
-        status: 'voided',
-        voidReason: reason,
-        supplierId: supplier.id,
-        supplierName: supplier.name,
-        previousSupplierBalance: prevBalance.toNumber(),
-        newSupplierBalance: newBalance.toNumber()
+        // Deactivate batch
+        await client.query(
+          `UPDATE batches SET is_active = false, updated_at = NOW() WHERE id = $1`,
+          [item.batch_id]
+        );
       }
+
+      // 6. Reversing supplier ledger entry (reduces payable via purchase_void)
+      const prevBalance = new Decimal(supplier.outstanding_balance);
+      const purchaseTotal = new Decimal(purchase.total_amount);
+      const newBalance = prevBalance.minus(purchaseTotal).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+
+      await client.query(
+        `INSERT INTO supplier_ledger (
+           supplier_id, entry_type, amount, balance_after, ref_type, ref_id, created_by
+         ) VALUES ($1, 'purchase_void', $2, $3, 'purchase_void', $4, $5)`,
+        [supplier.id, purchaseTotal.negated().toFixed(2), newBalance.toFixed(2), purchase.id, userId]
+      );
+
+      // 7. Update purchase record status to 'voided'
+      await client.query(
+        `UPDATE purchases
+         SET status = 'voided',
+             void_reason = $1,
+             voided_by = $2,
+             voided_at = NOW(),
+             updated_at = NOW()
+         WHERE id = $3`,
+        [reason, userId, purchase.id]
+      );
+
+      // 8. Write audit log in the same transaction
+      await logAuditWithClient(client, {
+        userId,
+        action: 'PURCHASE_VOIDED',
+        entity: 'PURCHASE',
+        entityId: purchase.id,
+        beforeState: {
+          status: 'received',
+          totalAmount: purchaseTotal.toNumber(),
+          supplierBalanceBefore: prevBalance.toNumber()
+        },
+        afterState: {
+          status: 'voided',
+          reason,
+          supplierBalanceAfter: newBalance.toNumber(),
+          voidedBatches: itemsRes.rows.map((i) => i.batch_id)
+        },
+        ipAddress
+      });
+
+      await client.query('COMMIT');
+
+      return res.json({
+        message: 'Purchase successfully voided and reversed',
+        purchase: {
+          id: purchase.id,
+          invoiceNo: purchase.invoice_no,
+          status: 'voided',
+          voidReason: reason,
+          supplierId: supplier.id,
+          supplierName: supplier.name,
+          previousSupplierBalance: prevBalance.toNumber(),
+          newSupplierBalance: newBalance.toNumber()
+        }
+      });
     });
   } catch (error) {
-    await client.query('ROLLBACK');
     console.error('Void purchase error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to void purchase' });
-  } finally {
-    client.release();
+    return sendServerError(res, error, 'Failed to void purchase');
   }
 });
 

@@ -1,4 +1,4 @@
-import { Router, Response } from 'express';
+import { Response } from 'express';
 import { z } from 'zod';
 import { pool } from '../db/pool.js';
 import { hashPassword } from '../utils/crypto.js';
@@ -6,8 +6,10 @@ import { authenticate, getClientIp } from '../middleware/auth.js';
 import { requireRoles } from '../middleware/rbac.js';
 import { logAudit } from '../services/audit.service.js';
 import { AuthenticatedRequest } from '../types/auth.js';
+import { createRouter } from '../utils/async-router.js';
+import { sendServerError } from '../utils/http-errors.js';
 
-const router = Router();
+const router = createRouter();
 
 // All user management routes require 'owner' role
 router.use(authenticate, requireRoles('owner'));
@@ -56,7 +58,7 @@ router.get('/', async (req: AuthenticatedRequest, res: Response) => {
     });
   } catch (error) {
     console.error('Fetch users error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to fetch users' });
+    return sendServerError(res, error, 'Failed to fetch users');
   }
 });
 
@@ -125,7 +127,7 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
     });
   } catch (error) {
     console.error('Create user error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to create user' });
+    return sendServerError(res, error, 'Failed to create user');
   }
 });
 
@@ -233,7 +235,7 @@ router.put('/:id', async (req: AuthenticatedRequest, res: Response) => {
     });
   } catch (error) {
     console.error('Update user error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to update user' });
+    return sendServerError(res, error, 'Failed to update user');
   }
 });
 
@@ -289,7 +291,7 @@ router.post('/:id/reset-password', async (req: AuthenticatedRequest, res: Respon
     });
   } catch (error) {
     console.error('Reset password error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to reset password' });
+    return sendServerError(res, error, 'Failed to reset password');
   }
 });
 

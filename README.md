@@ -20,7 +20,7 @@ Monorepo for a Sri Lankan pharmacy point-of-sale and back office.
 | `npm run test:web` | Web unit and component tests |
 | `npm run test:e2e` | Playwright E2E (builds the web app, then starts the API on :4000 and the built app on :3005) |
 
-More documentation is in `docs/`. The API contracts are in `docs/api-*.md`, and the step guides in `docs/step*.md`.
+More documentation is in `docs/`. The API contracts are in `docs/api-*.md`, and the step guides in `docs/step*.md`. Health endpoints, the 503 answer and the connection pool settings are in [docs/health-and-resilience.md](docs/health-and-resilience.md).
 
 ## Business rules (Step 8c)
 

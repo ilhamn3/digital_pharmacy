@@ -1,6 +1,7 @@
 import { Response, NextFunction } from 'express';
 import { pool } from '../db/pool.js';
 import { verifyAccessToken } from '../utils/crypto.js';
+import { isDatabaseUnavailable } from '../utils/db-errors.js';
 import { AuthenticatedRequest } from '../types/auth.js';
 
 export function getClientIp(req: AuthenticatedRequest): string {
@@ -79,6 +80,8 @@ export async function authenticate(req: AuthenticatedRequest, res: Response, nex
 
     next();
   } catch (err: any) {
+    // The token was not judged: a 401 here would log the user out because of a database outage.
+    if (isDatabaseUnavailable(err)) return next(err);
     if (err.name === 'TokenExpiredError') {
       return res.status(401).json({
         error: 'TOKEN_EXPIRED',

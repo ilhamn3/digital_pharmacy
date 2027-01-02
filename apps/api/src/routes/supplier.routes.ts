@@ -1,4 +1,4 @@
-import { Router, Response } from 'express';
+import { Response } from 'express';
 import { z } from 'zod';
 import { pool } from '../db/pool.js';
 import { authenticate, getClientIp } from '../middleware/auth.js';
@@ -9,8 +9,11 @@ import { getColomboDateFormatted } from '../utils/date.js';
 import { loadReturnWindow } from '../services/expiry-returns.service.js';
 import { getAwaitingCredit, NO_AWAITING_CREDIT } from '../services/supplier-return-credit.service.js';
 import { getSupplierInvoicesDue, ReportParamsError } from '../services/reports/index.js';
+import { withTransaction } from '../db/transaction.js';
+import { createRouter } from '../utils/async-router.js';
+import { sendServerError } from '../utils/http-errors.js';
 
-const router = Router();
+const router = createRouter();
 
 // Suppliers management is restricted to Owner and Pharmacist (Cashier has NO access)
 router.use(authenticate, requireRoles('owner', 'pharmacist'));
@@ -164,7 +167,7 @@ router.get('/', async (req: AuthenticatedRequest, res: Response) => {
     });
   } catch (error) {
     console.error('List suppliers error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to fetch suppliers' });
+    return sendServerError(res, error, 'Failed to fetch suppliers');
   }
 });
 
@@ -220,7 +223,7 @@ router.get('/:id', async (req: AuthenticatedRequest, res: Response) => {
     });
   } catch (error) {
     console.error('Get supplier error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to fetch supplier details' });
+    return sendServerError(res, error, 'Failed to fetch supplier details');
   }
 });
 
@@ -250,7 +253,7 @@ router.get('/:id/dues', async (req: AuthenticatedRequest, res: Response) => {
       return res.status(400).json({ error: 'VALIDATION_ERROR', message: error.message });
     }
     console.error('Supplier dues error:', error instanceof Error ? error.message : error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to compute supplier dues' });
+    return sendServerError(res, error, 'Failed to compute supplier dues');
   }
 });
 
@@ -321,7 +324,7 @@ router.get('/:id/ledger', async (req: AuthenticatedRequest, res: Response) => {
     });
   } catch (error) {
     console.error('Get supplier ledger error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to retrieve supplier ledger' });
+    return sendServerError(res, error, 'Failed to retrieve supplier ledger');
   }
 });
 
@@ -351,46 +354,43 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
     return res.status(403).json(RETURN_WINDOW_OWNER_ONLY);
   }
 
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    const windowError = await returnWindowError(client, returnDeadlineDays, returnWindowStartDays);
-    if (windowError) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({ error: 'INVALID_RETURN_WINDOW', message: windowError });
-    }
-    const insertRes = await client.query(
-      `INSERT INTO suppliers (name, phone, address, outstanding_balance, is_active, credit_days, credit_limit,
-                              return_deadline_days, return_window_start_days)
-       VALUES ($1, $2, $3, $4, true, $5, $6, $7, $8)
-       RETURNING *`,
-      [name, phone || null, address || null, outstandingBalance, creditDays ?? 0, creditLimit ?? null,
-       returnDeadlineDays, returnWindowStartDays]
-    );
+    return await withTransaction(async (client) => {
+      const windowError = await returnWindowError(client, returnDeadlineDays, returnWindowStartDays);
+      if (windowError) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: 'INVALID_RETURN_WINDOW', message: windowError });
+      }
+      const insertRes = await client.query(
+        `INSERT INTO suppliers (name, phone, address, outstanding_balance, is_active, credit_days, credit_limit,
+                                return_deadline_days, return_window_start_days)
+         VALUES ($1, $2, $3, $4, true, $5, $6, $7, $8)
+         RETURNING *`,
+        [name, phone || null, address || null, outstandingBalance, creditDays ?? 0, creditLimit ?? null,
+         returnDeadlineDays, returnWindowStartDays]
+      );
 
-    const newSupplier = insertRes.rows[0];
+      const newSupplier = insertRes.rows[0];
 
-    await logAudit({
-      userId: req.user!.id,
-      action: 'SUPPLIER_CREATE',
-      entity: 'SUPPLIER',
-      entityId: newSupplier.id,
-      afterState: newSupplier,
-      ipAddress,
-      client
-    });
-    await client.query('COMMIT');
+      await logAudit({
+        userId: req.user!.id,
+        action: 'SUPPLIER_CREATE',
+        entity: 'SUPPLIER',
+        entityId: newSupplier.id,
+        afterState: newSupplier,
+        ipAddress,
+        client
+      });
+      await client.query('COMMIT');
 
-    return res.status(201).json({
-      message: 'Supplier created successfully',
-      supplier: newSupplier
+      return res.status(201).json({
+        message: 'Supplier created successfully',
+        supplier: newSupplier
+      });
     });
   } catch (error) {
-    await client.query('ROLLBACK').catch(() => undefined);
     console.error('Create supplier error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to create supplier' });
-  } finally {
-    client.release();
+    return sendServerError(res, error, 'Failed to create supplier');
   }
 });
 
@@ -419,83 +419,80 @@ router.put('/:id', async (req: AuthenticatedRequest, res: Response) => {
     return res.status(403).json(RETURN_WINDOW_OWNER_ONLY);
   }
 
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    const existing = await client.query('SELECT * FROM suppliers WHERE id = $1 FOR UPDATE', [supplierId]);
-    if (existing.rows.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'NOT_FOUND', message: 'Supplier not found' });
-    }
-    const beforeSupplier = existing.rows[0];
-
-    if (data.returnDeadlineDays !== undefined || data.returnWindowStartDays !== undefined) {
-      const windowError = await returnWindowError(
-        client,
-        data.returnDeadlineDays !== undefined ? data.returnDeadlineDays : beforeSupplier.return_deadline_days,
-        data.returnWindowStartDays !== undefined ? data.returnWindowStartDays : beforeSupplier.return_window_start_days
-      );
-      if (windowError) {
+    return await withTransaction(async (client) => {
+      const existing = await client.query('SELECT * FROM suppliers WHERE id = $1 FOR UPDATE', [supplierId]);
+      if (existing.rows.length === 0) {
         await client.query('ROLLBACK');
-        return res.status(400).json({ error: 'INVALID_RETURN_WINDOW', message: windowError });
+        return res.status(404).json({ error: 'NOT_FOUND', message: 'Supplier not found' });
       }
-    }
+      const beforeSupplier = existing.rows[0];
 
-    const updates: string[] = [];
-    const values: any[] = [];
-    let idx = 1;
+      if (data.returnDeadlineDays !== undefined || data.returnWindowStartDays !== undefined) {
+        const windowError = await returnWindowError(
+          client,
+          data.returnDeadlineDays !== undefined ? data.returnDeadlineDays : beforeSupplier.return_deadline_days,
+          data.returnWindowStartDays !== undefined ? data.returnWindowStartDays : beforeSupplier.return_window_start_days
+        );
+        if (windowError) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({ error: 'INVALID_RETURN_WINDOW', message: windowError });
+        }
+      }
 
-    if (data.name !== undefined) { updates.push(`name = $${idx++}`); values.push(data.name); }
-    if (data.phone !== undefined) { updates.push(`phone = $${idx++}`); values.push(data.phone); }
-    if (data.address !== undefined) { updates.push(`address = $${idx++}`); values.push(data.address); }
-    if (data.isActive !== undefined) { updates.push(`is_active = $${idx++}`); values.push(data.isActive); }
-    if (data.creditDays !== undefined) { updates.push(`credit_days = $${idx++}`); values.push(data.creditDays); }
-    if (data.creditLimit !== undefined) { updates.push(`credit_limit = $${idx++}`); values.push(data.creditLimit); }
-    if (data.returnDeadlineDays !== undefined) { updates.push(`return_deadline_days = $${idx++}`); values.push(data.returnDeadlineDays); }
-    if (data.returnWindowStartDays !== undefined) { updates.push(`return_window_start_days = $${idx++}`); values.push(data.returnWindowStartDays); }
+      const updates: string[] = [];
+      const values: any[] = [];
+      let idx = 1;
 
-    if (updates.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({ error: 'NO_CHANGES', message: 'No fields provided to update' });
-    }
+      if (data.name !== undefined) { updates.push(`name = $${idx++}`); values.push(data.name); }
+      if (data.phone !== undefined) { updates.push(`phone = $${idx++}`); values.push(data.phone); }
+      if (data.address !== undefined) { updates.push(`address = $${idx++}`); values.push(data.address); }
+      if (data.isActive !== undefined) { updates.push(`is_active = $${idx++}`); values.push(data.isActive); }
+      if (data.creditDays !== undefined) { updates.push(`credit_days = $${idx++}`); values.push(data.creditDays); }
+      if (data.creditLimit !== undefined) { updates.push(`credit_limit = $${idx++}`); values.push(data.creditLimit); }
+      if (data.returnDeadlineDays !== undefined) { updates.push(`return_deadline_days = $${idx++}`); values.push(data.returnDeadlineDays); }
+      if (data.returnWindowStartDays !== undefined) { updates.push(`return_window_start_days = $${idx++}`); values.push(data.returnWindowStartDays); }
 
-    values.push(supplierId);
+      if (updates.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: 'NO_CHANGES', message: 'No fields provided to update' });
+      }
 
-    const updateQuery = `
-      UPDATE suppliers
-      SET ${updates.join(', ')}
-      WHERE id = $${idx}
-      RETURNING *
-    `;
+      values.push(supplierId);
 
-    const updateRes = await client.query(updateQuery, values);
-    const updatedSupplier = updateRes.rows[0];
+      const updateQuery = `
+        UPDATE suppliers
+        SET ${updates.join(', ')}
+        WHERE id = $${idx}
+        RETURNING *
+      `;
 
-    const termsChanged =
-      String(beforeSupplier.credit_days) !== String(updatedSupplier.credit_days) ||
-      String(beforeSupplier.credit_limit) !== String(updatedSupplier.credit_limit);
-    await logAudit({
-      userId: req.user!.id,
-      action: termsChanged ? 'SUPPLIER_TERMS_UPDATED' : 'SUPPLIER_UPDATE',
-      entity: 'SUPPLIER',
-      entityId: supplierId,
-      beforeState: beforeSupplier,
-      afterState: updatedSupplier,
-      ipAddress,
-      client
-    });
-    await client.query('COMMIT');
+      const updateRes = await client.query(updateQuery, values);
+      const updatedSupplier = updateRes.rows[0];
 
-    return res.json({
-      message: 'Supplier updated successfully',
-      supplier: updatedSupplier
+      const termsChanged =
+        String(beforeSupplier.credit_days) !== String(updatedSupplier.credit_days) ||
+        String(beforeSupplier.credit_limit) !== String(updatedSupplier.credit_limit);
+      await logAudit({
+        userId: req.user!.id,
+        action: termsChanged ? 'SUPPLIER_TERMS_UPDATED' : 'SUPPLIER_UPDATE',
+        entity: 'SUPPLIER',
+        entityId: supplierId,
+        beforeState: beforeSupplier,
+        afterState: updatedSupplier,
+        ipAddress,
+        client
+      });
+      await client.query('COMMIT');
+
+      return res.json({
+        message: 'Supplier updated successfully',
+        supplier: updatedSupplier
+      });
     });
   } catch (error) {
-    await client.query('ROLLBACK').catch(() => undefined);
     console.error('Update supplier error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to update supplier' });
-  } finally {
-    client.release();
+    return sendServerError(res, error, 'Failed to update supplier');
   }
 });
 
@@ -537,7 +534,7 @@ router.patch('/:id/status', async (req: AuthenticatedRequest, res: Response) => 
     });
   } catch (error) {
     console.error('Supplier status error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to toggle supplier status' });
+    return sendServerError(res, error, 'Failed to toggle supplier status');
   }
 });
 
@@ -568,108 +565,103 @@ router.post('/:id/payments', async (req: AuthenticatedRequest, res: Response) =>
   const { amount, paymentMethod, referenceNo, notes, allowOverpayment } = parseResult.data;
   const userId = req.user!.id;
 
-  const client = await pool.connect();
-
   try {
-    await client.query('BEGIN');
-
-    // Shared advisory lock & check if Colombo business date is closed
-    const todayColombo = getColomboDateFormatted(new Date());
-    await client.query(`SELECT pg_advisory_xact_lock_shared(hashtext($1))`, [`day_end:${todayColombo}`]);
-    const dayCloseCheck = await client.query(
-      `SELECT status FROM day_end_closes WHERE business_date = $1 AND status = 'closed'`,
-      [todayColombo]
-    );
-    if (dayCloseCheck.rows.length > 0) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        error: 'DAY_CLOSED',
-        message: `Cannot record supplier payment: Business date ${todayColombo} has already been closed.`
-      });
-    }
-
-    // 1. Lock supplier
-    const supRes = await client.query(
-      `SELECT id, name, outstanding_balance FROM suppliers WHERE id = $1 FOR UPDATE`,
-      [supplierId]
-    );
-
-    if (supRes.rows.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'NOT_FOUND', message: 'Supplier not found' });
-    }
-
-    const supplier = supRes.rows[0];
-    const prevBalance = Number(supplier.outstanding_balance);
-    const balanceAfter = Math.round((prevBalance - amount) * 100) / 100;
-
-    // Check negative balance
-    if (balanceAfter < 0 && !allowOverpayment) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        error: 'OVERPAYMENT_NOT_ALLOWED',
-        message: `Payment of Rs. ${amount.toFixed(2)} exceeds outstanding balance of Rs. ${prevBalance.toFixed(2)}. Set allowOverpayment to true to record an advance or overpayment.`
-      });
-    }
-
-    // 2. Insert into supplier_payments
-    const payRes = await client.query(
-      `INSERT INTO supplier_payments (
-         supplier_id, amount, payment_method, reference_no, notes, paid_by, business_date
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7)
-       RETURNING id, amount, payment_method, reference_no, notes, business_date, created_at`,
-      [supplierId, amount, paymentMethod, referenceNo || null, notes || null, userId, todayColombo]
-    );
-    const payment = payRes.rows[0];
-
-    // 3. Insert into supplier_ledger (payment reduces payable: negative amount)
-    await client.query(
-      `INSERT INTO supplier_ledger (
-         supplier_id, entry_type, amount, balance_after, ref_type, ref_id, created_by
-       ) VALUES ($1, 'payment', $2, $3, 'supplier_payment', $4, $5)`,
-      [supplierId, -amount, balanceAfter, payment.id, userId]
-    );
-
-    // 4. Audit log in same transaction
-    await logAuditWithClient(client, {
-      userId,
-      action: 'SUPPLIER_PAYMENT_CREATED',
-      entity: 'SUPPLIER_PAYMENT',
-      entityId: payment.id,
-      beforeState: { outstandingBalance: prevBalance },
-      afterState: {
-        paymentId: payment.id,
-        amount,
-        paymentMethod,
-        referenceNo,
-        balanceAfter
-      },
-      ipAddress
-    });
-
-    await client.query('COMMIT');
-
-    return res.status(201).json({
-      message: 'Supplier payment recorded successfully',
-      payment: {
-        id: payment.id,
-        supplierId,
-        supplierName: supplier.name,
-        amount: payment.amount,
-        paymentMethod: payment.payment_method,
-        referenceNo: payment.reference_no,
-        notes: payment.notes,
-        previousBalance: prevBalance,
-        newBalance: balanceAfter,
-        createdAt: payment.created_at
+    return await withTransaction(async (client) => {
+      // Shared advisory lock & check if Colombo business date is closed
+      const todayColombo = getColomboDateFormatted(new Date());
+      await client.query(`SELECT pg_advisory_xact_lock_shared(hashtext($1))`, [`day_end:${todayColombo}`]);
+      const dayCloseCheck = await client.query(
+        `SELECT status FROM day_end_closes WHERE business_date = $1 AND status = 'closed'`,
+        [todayColombo]
+      );
+      if (dayCloseCheck.rows.length > 0) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          error: 'DAY_CLOSED',
+          message: `Cannot record supplier payment: Business date ${todayColombo} has already been closed.`
+        });
       }
+
+      // 1. Lock supplier
+      const supRes = await client.query(
+        `SELECT id, name, outstanding_balance FROM suppliers WHERE id = $1 FOR UPDATE`,
+        [supplierId]
+      );
+
+      if (supRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'NOT_FOUND', message: 'Supplier not found' });
+      }
+
+      const supplier = supRes.rows[0];
+      const prevBalance = Number(supplier.outstanding_balance);
+      const balanceAfter = Math.round((prevBalance - amount) * 100) / 100;
+
+      // Check negative balance
+      if (balanceAfter < 0 && !allowOverpayment) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          error: 'OVERPAYMENT_NOT_ALLOWED',
+          message: `Payment of Rs. ${amount.toFixed(2)} exceeds outstanding balance of Rs. ${prevBalance.toFixed(2)}. Set allowOverpayment to true to record an advance or overpayment.`
+        });
+      }
+
+      // 2. Insert into supplier_payments
+      const payRes = await client.query(
+        `INSERT INTO supplier_payments (
+           supplier_id, amount, payment_method, reference_no, notes, paid_by, business_date
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING id, amount, payment_method, reference_no, notes, business_date, created_at`,
+        [supplierId, amount, paymentMethod, referenceNo || null, notes || null, userId, todayColombo]
+      );
+      const payment = payRes.rows[0];
+
+      // 3. Insert into supplier_ledger (payment reduces payable: negative amount)
+      await client.query(
+        `INSERT INTO supplier_ledger (
+           supplier_id, entry_type, amount, balance_after, ref_type, ref_id, created_by
+         ) VALUES ($1, 'payment', $2, $3, 'supplier_payment', $4, $5)`,
+        [supplierId, -amount, balanceAfter, payment.id, userId]
+      );
+
+      // 4. Audit log in same transaction
+      await logAuditWithClient(client, {
+        userId,
+        action: 'SUPPLIER_PAYMENT_CREATED',
+        entity: 'SUPPLIER_PAYMENT',
+        entityId: payment.id,
+        beforeState: { outstandingBalance: prevBalance },
+        afterState: {
+          paymentId: payment.id,
+          amount,
+          paymentMethod,
+          referenceNo,
+          balanceAfter
+        },
+        ipAddress
+      });
+
+      await client.query('COMMIT');
+
+      return res.status(201).json({
+        message: 'Supplier payment recorded successfully',
+        payment: {
+          id: payment.id,
+          supplierId,
+          supplierName: supplier.name,
+          amount: payment.amount,
+          paymentMethod: payment.payment_method,
+          referenceNo: payment.reference_no,
+          notes: payment.notes,
+          previousBalance: prevBalance,
+          newBalance: balanceAfter,
+          createdAt: payment.created_at
+        }
+      });
     });
   } catch (error) {
-    await client.query('ROLLBACK');
     console.error('Supplier payment error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to record supplier payment' });
-  } finally {
-    client.release();
+    return sendServerError(res, error, 'Failed to record supplier payment');
   }
 });
 

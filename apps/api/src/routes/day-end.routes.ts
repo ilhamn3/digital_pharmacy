@@ -1,4 +1,4 @@
-import { Router, Response } from 'express';
+import { Response } from 'express';
 import { z } from 'zod';
 import Decimal from 'decimal.js';
 import { pool } from '../db/pool.js';
@@ -7,8 +7,12 @@ import { requireRoles } from '../middleware/rbac.js';
 import { logAuditWithClient } from '../services/audit.service.js';
 import { AuthenticatedRequest } from '../types/auth.js';
 import { getColomboDateFormatted } from '../utils/date.js';
+import { withTransaction } from '../db/transaction.js';
+import { isDatabaseUnavailable } from '../utils/db-errors.js';
+import { createRouter } from '../utils/async-router.js';
+import { sendDatabaseUnavailable } from '../utils/http-errors.js';
 
-export const dayEndRouter = Router();
+export const dayEndRouter = createRouter();
 
 dayEndRouter.use(authenticate, requireRoles('owner', 'pharmacist'));
 
@@ -317,6 +321,7 @@ async function handleGetDayEndReport(targetDate: string, res: Response) {
     });
   } catch (error: any) {
     console.error('Day-end report error:', error);
+    if (isDatabaseUnavailable(error)) return sendDatabaseUnavailable(res);
     return res.status(500).json({
       error: 'INTERNAL_ERROR',
       message: 'Failed to generate day-end report',
@@ -372,210 +377,206 @@ dayEndRouter.post('/close', async (req: AuthenticatedRequest, res: Response) => 
     });
   }
 
-  const client = await pool.connect();
-
   try {
-    await client.query('BEGIN');
+    return await withTransaction(async (client) => {
+      // Exclusive advisory lock on targetDate so close cannot race an in-flight sale/return/payment
+      await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`day_end:${targetDate}`]);
 
-    // Exclusive advisory lock on targetDate so close cannot race an in-flight sale/return/payment
-    await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`day_end:${targetDate}`]);
+      // 1. Verify not already closed FOR UPDATE
+      const existingCloseRes = await client.query(
+        `SELECT * FROM day_end_closes WHERE business_date = $1 FOR UPDATE`,
+        [targetDate]
+      );
 
-    // 1. Verify not already closed FOR UPDATE
-    const existingCloseRes = await client.query(
-      `SELECT * FROM day_end_closes WHERE business_date = $1 FOR UPDATE`,
-      [targetDate]
-    );
+      if (existingCloseRes.rows.length > 0 && existingCloseRes.rows[0].status === 'closed') {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          error: 'DAY_ALREADY_CLOSED',
+          message: `Business date ${targetDate} has already been closed and finalized. Closed days are immutable.`
+        });
+      }
 
-    if (existingCloseRes.rows.length > 0 && existingCloseRes.rows[0].status === 'closed') {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        error: 'DAY_ALREADY_CLOSED',
-        message: `Business date ${targetDate} has already been closed and finalized. Closed days are immutable.`
-      });
-    }
+      // 2. Determine default opening float from previous closed day's counted_cash
+      const prevCloseRes = await client.query(
+        `SELECT counted_cash FROM day_end_closes
+         WHERE business_date < $1 AND status = 'closed'
+         ORDER BY business_date DESC LIMIT 1`,
+        [targetDate]
+      );
+      const defaultOpeningFloat = prevCloseRes.rows.length > 0
+        ? new Decimal(prevCloseRes.rows[0].counted_cash)
+        : new Decimal(0);
 
-    // 2. Determine default opening float from previous closed day's counted_cash
-    const prevCloseRes = await client.query(
-      `SELECT counted_cash FROM day_end_closes
-       WHERE business_date < $1 AND status = 'closed'
-       ORDER BY business_date DESC LIMIT 1`,
-      [targetDate]
-    );
-    const defaultOpeningFloat = prevCloseRes.rows.length > 0
-      ? new Decimal(prevCloseRes.rows[0].counted_cash)
-      : new Decimal(0);
+      let effectiveOpeningFloat = defaultOpeningFloat;
+      let openingFloatOverrideReason: string | null = null;
 
-    let effectiveOpeningFloat = defaultOpeningFloat;
-    let openingFloatOverrideReason: string | null = null;
-
-    if (payload.openingFloat !== undefined) {
-      const requestedFloat = new Decimal(payload.openingFloat);
-      if (!requestedFloat.equals(defaultOpeningFloat)) {
-        if (!payload.openingFloatOverrideReason || !payload.openingFloatOverrideReason.trim()) {
-          await client.query('ROLLBACK');
-          return res.status(400).json({
-            error: 'OPENING_FLOAT_OVERRIDE_REASON_REQUIRED',
-            message: `Opening float (${requestedFloat.toFixed(2)}) differs from default (${defaultOpeningFloat.toFixed(2)}). An override reason is required.`
-          });
+      if (payload.openingFloat !== undefined) {
+        const requestedFloat = new Decimal(payload.openingFloat);
+        if (!requestedFloat.equals(defaultOpeningFloat)) {
+          if (!payload.openingFloatOverrideReason || !payload.openingFloatOverrideReason.trim()) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({
+              error: 'OPENING_FLOAT_OVERRIDE_REASON_REQUIRED',
+              message: `Opening float (${requestedFloat.toFixed(2)}) differs from default (${defaultOpeningFloat.toFixed(2)}). An override reason is required.`
+            });
+          }
+          openingFloatOverrideReason = payload.openingFloatOverrideReason.trim();
         }
-        openingFloatOverrideReason = payload.openingFloatOverrideReason.trim();
+        effectiveOpeningFloat = requestedFloat;
       }
-      effectiveOpeningFloat = requestedFloat;
-    }
 
-    // 3. Compute exact independent financial totals
-    const computed = await computeDayEndTotals(client, targetDate, effectiveOpeningFloat);
-    const countedCashDec = new Decimal(payload.countedCash);
-    const varianceDec = countedCashDec.minus(computed.expectedCash);
+      // 3. Compute exact independent financial totals
+      const computed = await computeDayEndTotals(client, targetDate, effectiveOpeningFloat);
+      const countedCashDec = new Decimal(payload.countedCash);
+      const varianceDec = countedCashDec.minus(computed.expectedCash);
 
-    // 4. Insert or finalize record in day_end_closes
-    const insertCloseRes = await client.query(
-      `INSERT INTO day_end_closes (
-         business_date, opening_float, opening_float_override_reason, closing_cash, counted_cash, expected_cash,
-         cash_variance, cash_sales, card_sales, transfer_sales, credit_sales,
-         total_sales, sales_count, cash_refunds, card_refunds, credit_refunds, total_refunds, returns_count,
-         customer_repayments, repayments_count, supplier_payouts, total_discounts,
-         voids_total, voids_count, status, notes, closed_by, closed_at
-       ) VALUES (
-         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, 'closed', $25, $26, NOW()
-       )
-       ON CONFLICT (business_date) DO UPDATE SET
-         opening_float = EXCLUDED.opening_float,
-         opening_float_override_reason = EXCLUDED.opening_float_override_reason,
-         closing_cash = EXCLUDED.closing_cash,
-         counted_cash = EXCLUDED.counted_cash,
-         expected_cash = EXCLUDED.expected_cash,
-         cash_variance = EXCLUDED.cash_variance,
-         cash_sales = EXCLUDED.cash_sales,
-         card_sales = EXCLUDED.card_sales,
-         transfer_sales = EXCLUDED.transfer_sales,
-         credit_sales = EXCLUDED.credit_sales,
-         total_sales = EXCLUDED.total_sales,
-         sales_count = EXCLUDED.sales_count,
-         cash_refunds = EXCLUDED.cash_refunds,
-         card_refunds = EXCLUDED.card_refunds,
-         credit_refunds = EXCLUDED.credit_refunds,
-         total_refunds = EXCLUDED.total_refunds,
-         returns_count = EXCLUDED.returns_count,
-         customer_repayments = EXCLUDED.customer_repayments,
-         repayments_count = EXCLUDED.repayments_count,
-         supplier_payouts = EXCLUDED.supplier_payouts,
-         total_discounts = EXCLUDED.total_discounts,
-         voids_total = EXCLUDED.voids_total,
-         voids_count = EXCLUDED.voids_count,
-         status = 'closed',
-         notes = EXCLUDED.notes,
-         closed_by = EXCLUDED.closed_by,
-         closed_at = NOW(),
-         updated_at = NOW()
-       RETURNING *`,
-      [
-        targetDate,
-        computed.openingFloat.toFixed(2),
-        openingFloatOverrideReason,
-        countedCashDec.toFixed(2),
-        countedCashDec.toFixed(2),
-        computed.expectedCash.toFixed(2),
-        varianceDec.toFixed(2),
-        computed.cashSales.toFixed(2),
-        computed.cardSales.toFixed(2),
-        computed.transferSales.toFixed(2),
-        computed.creditSales.toFixed(2),
-        computed.totalSales.toFixed(2),
-        computed.salesCount,
-        computed.cashRefunds.toFixed(2),
-        computed.cardRefunds.toFixed(2),
-        computed.creditRefunds.toFixed(2),
-        computed.totalRefunds.toFixed(2),
-        computed.returnsCount,
-        computed.customerCashRepayments.toFixed(2),
-        computed.repaymentsCount,
-        computed.supplierPayouts.toFixed(2),
-        computed.totalDiscounts.toFixed(2),
-        computed.voidsTotal.toFixed(2),
-        computed.voidsCount,
-        payload.notes?.trim() || null,
-        userId
-      ]
-    );
+      // 4. Insert or finalize record in day_end_closes
+      const insertCloseRes = await client.query(
+        `INSERT INTO day_end_closes (
+           business_date, opening_float, opening_float_override_reason, closing_cash, counted_cash, expected_cash,
+           cash_variance, cash_sales, card_sales, transfer_sales, credit_sales,
+           total_sales, sales_count, cash_refunds, card_refunds, credit_refunds, total_refunds, returns_count,
+           customer_repayments, repayments_count, supplier_payouts, total_discounts,
+           voids_total, voids_count, status, notes, closed_by, closed_at
+         ) VALUES (
+           $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, 'closed', $25, $26, NOW()
+         )
+         ON CONFLICT (business_date) DO UPDATE SET
+           opening_float = EXCLUDED.opening_float,
+           opening_float_override_reason = EXCLUDED.opening_float_override_reason,
+           closing_cash = EXCLUDED.closing_cash,
+           counted_cash = EXCLUDED.counted_cash,
+           expected_cash = EXCLUDED.expected_cash,
+           cash_variance = EXCLUDED.cash_variance,
+           cash_sales = EXCLUDED.cash_sales,
+           card_sales = EXCLUDED.card_sales,
+           transfer_sales = EXCLUDED.transfer_sales,
+           credit_sales = EXCLUDED.credit_sales,
+           total_sales = EXCLUDED.total_sales,
+           sales_count = EXCLUDED.sales_count,
+           cash_refunds = EXCLUDED.cash_refunds,
+           card_refunds = EXCLUDED.card_refunds,
+           credit_refunds = EXCLUDED.credit_refunds,
+           total_refunds = EXCLUDED.total_refunds,
+           returns_count = EXCLUDED.returns_count,
+           customer_repayments = EXCLUDED.customer_repayments,
+           repayments_count = EXCLUDED.repayments_count,
+           supplier_payouts = EXCLUDED.supplier_payouts,
+           total_discounts = EXCLUDED.total_discounts,
+           voids_total = EXCLUDED.voids_total,
+           voids_count = EXCLUDED.voids_count,
+           status = 'closed',
+           notes = EXCLUDED.notes,
+           closed_by = EXCLUDED.closed_by,
+           closed_at = NOW(),
+           updated_at = NOW()
+         RETURNING *`,
+        [
+          targetDate,
+          computed.openingFloat.toFixed(2),
+          openingFloatOverrideReason,
+          countedCashDec.toFixed(2),
+          countedCashDec.toFixed(2),
+          computed.expectedCash.toFixed(2),
+          varianceDec.toFixed(2),
+          computed.cashSales.toFixed(2),
+          computed.cardSales.toFixed(2),
+          computed.transferSales.toFixed(2),
+          computed.creditSales.toFixed(2),
+          computed.totalSales.toFixed(2),
+          computed.salesCount,
+          computed.cashRefunds.toFixed(2),
+          computed.cardRefunds.toFixed(2),
+          computed.creditRefunds.toFixed(2),
+          computed.totalRefunds.toFixed(2),
+          computed.returnsCount,
+          computed.customerCashRepayments.toFixed(2),
+          computed.repaymentsCount,
+          computed.supplierPayouts.toFixed(2),
+          computed.totalDiscounts.toFixed(2),
+          computed.voidsTotal.toFixed(2),
+          computed.voidsCount,
+          payload.notes?.trim() || null,
+          userId
+        ]
+      );
 
-    const closedRecord = insertCloseRes.rows[0];
+      const closedRecord = insertCloseRes.rows[0];
 
-    // 5. Audit logging
-    await logAuditWithClient(client, {
-      userId,
-      action: 'DAY_END_CLOSE',
-      entity: 'DAY_END_CLOSE',
-      entityId: closedRecord.id,
-      beforeState: { businessDate: targetDate, status: 'open' },
-      afterState: {
-        businessDate: targetDate,
-        status: 'closed',
-        openingFloat: computed.openingFloat.toFixed(2),
-        ...(openingFloatOverrideReason ? { openingFloatOverrideReason } : {}),
-        expectedCash: computed.expectedCash.toFixed(2),
-        countedCash: countedCashDec.toFixed(2),
-        variance: varianceDec.toFixed(2),
-        totalSales: computed.totalSales.toFixed(2)
-      },
-      ipAddress
-    });
-
-    await client.query('COMMIT');
-
-    return res.status(200).json({
-      message: `Day-end close for date ${targetDate} completed successfully. The business date is now finalized and immutable.`,
-      dayEndClose: {
-        id: closedRecord.id,
-        businessDate: typeof closedRecord.business_date === 'string'
-          ? closedRecord.business_date
-          : closedRecord.business_date.toISOString().split('T')[0],
-        status: closedRecord.status,
-        openingFloat: new Decimal(closedRecord.opening_float).toFixed(2),
-        openingFloatOverrideReason: closedRecord.opening_float_override_reason || null,
-        expectedCash: new Decimal(closedRecord.expected_cash).toFixed(2),
-        countedCash: new Decimal(closedRecord.counted_cash).toFixed(2),
-        cashVariance: new Decimal(closedRecord.cash_variance).toFixed(2),
-        salesSummary: {
-          cash: new Decimal(closedRecord.cash_sales).toFixed(2),
-          card: new Decimal(closedRecord.card_sales).toFixed(2),
-          bankTransfer: new Decimal(closedRecord.transfer_sales).toFixed(2),
-          storeCredit: new Decimal(closedRecord.credit_sales).toFixed(2),
-          total: new Decimal(closedRecord.total_sales).toFixed(2),
-          count: Number(closedRecord.sales_count || 0)
+      // 5. Audit logging
+      await logAuditWithClient(client, {
+        userId,
+        action: 'DAY_END_CLOSE',
+        entity: 'DAY_END_CLOSE',
+        entityId: closedRecord.id,
+        beforeState: { businessDate: targetDate, status: 'open' },
+        afterState: {
+          businessDate: targetDate,
+          status: 'closed',
+          openingFloat: computed.openingFloat.toFixed(2),
+          ...(openingFloatOverrideReason ? { openingFloatOverrideReason } : {}),
+          expectedCash: computed.expectedCash.toFixed(2),
+          countedCash: countedCashDec.toFixed(2),
+          variance: varianceDec.toFixed(2),
+          totalSales: computed.totalSales.toFixed(2)
         },
-        refundsSummary: {
-          cash: new Decimal(closedRecord.cash_refunds).toFixed(2),
-          card: new Decimal(closedRecord.card_refunds).toFixed(2),
-          storeCredit: new Decimal(closedRecord.credit_refunds || 0).toFixed(2),
-          total: new Decimal(closedRecord.total_refunds).toFixed(2),
-          count: Number(closedRecord.returns_count || 0)
-        },
-        customerRepayments: {
-          cash: new Decimal(closedRecord.customer_repayments).toFixed(2),
-          count: Number(closedRecord.repayments_count || 0)
-        },
-        supplierPayouts: {
-          cash: new Decimal(closedRecord.supplier_payouts).toFixed(2)
-        },
-        discountsTotal: new Decimal(closedRecord.total_discounts).toFixed(2),
-        voidsSummary: {
-          count: Number(closedRecord.voids_count || 0),
-          total: new Decimal(closedRecord.voids_total).toFixed(2)
-        },
-        notes: closedRecord.notes,
-        closedAt: closedRecord.closed_at
-      }
+        ipAddress
+      });
+
+      await client.query('COMMIT');
+
+      return res.status(200).json({
+        message: `Day-end close for date ${targetDate} completed successfully. The business date is now finalized and immutable.`,
+        dayEndClose: {
+          id: closedRecord.id,
+          businessDate: typeof closedRecord.business_date === 'string'
+            ? closedRecord.business_date
+            : closedRecord.business_date.toISOString().split('T')[0],
+          status: closedRecord.status,
+          openingFloat: new Decimal(closedRecord.opening_float).toFixed(2),
+          openingFloatOverrideReason: closedRecord.opening_float_override_reason || null,
+          expectedCash: new Decimal(closedRecord.expected_cash).toFixed(2),
+          countedCash: new Decimal(closedRecord.counted_cash).toFixed(2),
+          cashVariance: new Decimal(closedRecord.cash_variance).toFixed(2),
+          salesSummary: {
+            cash: new Decimal(closedRecord.cash_sales).toFixed(2),
+            card: new Decimal(closedRecord.card_sales).toFixed(2),
+            bankTransfer: new Decimal(closedRecord.transfer_sales).toFixed(2),
+            storeCredit: new Decimal(closedRecord.credit_sales).toFixed(2),
+            total: new Decimal(closedRecord.total_sales).toFixed(2),
+            count: Number(closedRecord.sales_count || 0)
+          },
+          refundsSummary: {
+            cash: new Decimal(closedRecord.cash_refunds).toFixed(2),
+            card: new Decimal(closedRecord.card_refunds).toFixed(2),
+            storeCredit: new Decimal(closedRecord.credit_refunds || 0).toFixed(2),
+            total: new Decimal(closedRecord.total_refunds).toFixed(2),
+            count: Number(closedRecord.returns_count || 0)
+          },
+          customerRepayments: {
+            cash: new Decimal(closedRecord.customer_repayments).toFixed(2),
+            count: Number(closedRecord.repayments_count || 0)
+          },
+          supplierPayouts: {
+            cash: new Decimal(closedRecord.supplier_payouts).toFixed(2)
+          },
+          discountsTotal: new Decimal(closedRecord.total_discounts).toFixed(2),
+          voidsSummary: {
+            count: Number(closedRecord.voids_count || 0),
+            total: new Decimal(closedRecord.voids_total).toFixed(2)
+          },
+          notes: closedRecord.notes,
+          closedAt: closedRecord.closed_at
+        }
+      });
     });
   } catch (error: any) {
-    await client.query('ROLLBACK');
     console.error('Day-end close error:', error);
+    if (isDatabaseUnavailable(error)) return sendDatabaseUnavailable(res);
     return res.status(500).json({
       error: 'INTERNAL_ERROR',
       message: 'Failed to close day-end',
       ...(process.env.NODE_ENV === 'development' ? { details: error.message } : {})
     });
-  } finally {
-    client.release();
   }
 });

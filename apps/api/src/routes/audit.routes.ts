@@ -1,10 +1,12 @@
-import { Router, Response } from 'express';
+import { Response } from 'express';
 import { pool } from '../db/pool.js';
 import { authenticate } from '../middleware/auth.js';
 import { requireRoles } from '../middleware/rbac.js';
 import { AuthenticatedRequest } from '../types/auth.js';
+import { createRouter } from '../utils/async-router.js';
+import { sendServerError } from '../utils/http-errors.js';
 
-const router = Router();
+const router = createRouter();
 
 // Only owner can view system audit logs
 router.use(authenticate, requireRoles('owner'));
@@ -100,7 +102,7 @@ router.get('/', async (req: AuthenticatedRequest, res: Response) => {
     });
   } catch (error) {
     console.error('Fetch audit logs error:', error);
-    return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to fetch audit logs' });
+    return sendServerError(res, error, 'Failed to fetch audit logs');
   }
 });
 
