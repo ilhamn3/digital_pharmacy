@@ -263,6 +263,11 @@ def _build_template_context(
 
     gen_dt: datetime = data.generated_at
     generated_at_label = gen_dt.strftime("%Y-%m-%d %H:%M")
+    pdf_footer_ai_note = (
+        "Insights are AI-generated and validated against POS figures."
+        if rendered_insights
+        else "Numbers-only report: contains no AI insights."
+    )
 
     return {
         "data": data,
@@ -272,6 +277,7 @@ def _build_template_context(
         "rendered_insights": rendered_insights,
         "email_insights": email_insights,
         "fallback_note": fallback_note,
+        "pdf_footer_ai_note": pdf_footer_ai_note,
         "month_label": fmt_month_label(report.month),
         "prev_month_label": fmt_month_label(report.previous_month),
         "generated_at_label": generated_at_label,

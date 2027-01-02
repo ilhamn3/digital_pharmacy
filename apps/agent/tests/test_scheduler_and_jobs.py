@@ -203,11 +203,125 @@ async def test_scheduler_registers_first_of_month_0600_colombo_cron_job(tmp_path
         job = sched.scheduler.get_job(MONTHLY_JOB_ID)
         assert job is not None
         trigger_str = str(job.trigger)
-        assert "day='1'" in trigger_str
+        assert "day='1-5'" in trigger_str
         assert "hour='6'" in trigger_str
         assert "minute='0'" in trigger_str
     finally:
         sched.shutdown()
+
+
+def test_scheduler_retries_daily_days_1_to_5_and_sends_failure_notice_after_day_5(tmp_path: Path) -> None:
+    """Item 2: Retry daily on days 1-5 (idempotent) and email failure notice only after day 5 fails."""
+    colombo = get_colombo_tz()
+    repo = InMemoryReportLogRepository(
+        shop_name="Colombo Care Pharmacy",
+        recipients=["owner@pharmacy.lk"],
+    )
+    notice_provider = FakeEmailProvider()
+    notice_email_svc = EmailDeliveryService(
+        notice_provider,
+        from_address="reports@pharmacy.lk",
+        send_mode="individual",
+        sleep_fn=lambda _: None,
+    )
+
+    # Case A: Day 1 fails -> Day 2 succeeds -> Days 3-5 skip with zero extra emails and no failure notice
+    class _FlakyBuilder(ReportBuilder):
+        def __init__(self) -> None:
+            super().__init__(MockReportDataSource(today_colombo=date(2026, 12, 5)), today_colombo=date(2026, 12, 5))
+            self.calls = 0
+
+        def build(self, period_month: str) -> MonthlyReportData:
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("Transient Node API 503 on day 1")
+            return super().build(period_month)
+
+    report_email_provider = FakeEmailProvider()
+    report_email_svc = EmailDeliveryService(
+        report_email_provider,
+        from_address="reports@pharmacy.lk",
+        log_store=repo,
+        sleep_fn=lambda _: None,
+    )
+    svc = ReportService(
+        report_builder=_FlakyBuilder(),
+        insight_generator=InsightGenerator(None, llm_enabled=False),
+        pdf_generator=StubPdfGenerator(),
+        email_service=report_email_svc,
+        repository=repo,
+        reports_dir=tmp_path / "case_a",
+        today_colombo=date(2026, 12, 5),
+    )
+    sched = MonthlyReportScheduler(
+        report_service=svc,
+        repository=repo,
+        email_service=notice_email_svc,
+    )
+
+    day1 = sched._run_previous_month_sync(datetime(2026, 12, 1, 6, 0, tzinfo=colombo))
+    assert day1.status == "failed"
+    assert len(notice_provider.sent_messages) == 0  # Not day 5 yet
+
+    day2 = sched._run_previous_month_sync(datetime(2026, 12, 2, 6, 0, tzinfo=colombo))
+    assert day2.status == "sent"
+    assert len(report_email_provider.sent_messages) == 1
+    assert len(notice_provider.sent_messages) == 0
+
+    for d in (3, 4, 5):
+        res = sched._run_previous_month_sync(datetime(2026, 12, d, 6, 0, tzinfo=colombo))
+        assert res.status == "skipped_already_sent"
+    assert len(report_email_provider.sent_messages) == 1
+    assert len(notice_provider.sent_messages) == 0
+
+    # Case B: Fails on days 1..5 -> failure notice sent ONLY after day 5 fails
+    repo_b = InMemoryReportLogRepository(
+        shop_name="Colombo Care Pharmacy",
+        recipients=["owner@pharmacy.lk"],
+    )
+
+    class _AlwaysFailingBuilder(ReportBuilder):
+        def __init__(self) -> None:
+            super().__init__(MockReportDataSource(today_colombo=date(2026, 12, 5)), today_colombo=date(2026, 12, 5))
+
+        def build(self, period_month: str) -> MonthlyReportData:
+            raise RuntimeError("Upstream down with Bearer secret_token_1234567890")
+
+    svc_b = ReportService(
+        report_builder=_AlwaysFailingBuilder(),
+        insight_generator=InsightGenerator(None, llm_enabled=False),
+        pdf_generator=StubPdfGenerator(),
+        email_service=EmailDeliveryService(
+            FakeEmailProvider(),
+            from_address="reports@pharmacy.lk",
+            log_store=repo_b,
+            sleep_fn=lambda _: None,
+        ),
+        repository=repo_b,
+        reports_dir=tmp_path / "case_b",
+        today_colombo=date(2026, 12, 5),
+    )
+    sched_b = MonthlyReportScheduler(
+        report_service=svc_b,
+        repository=repo_b,
+        email_service=notice_email_svc,
+    )
+
+    for d in (1, 2, 3, 4):
+        r = sched_b._run_previous_month_sync(datetime(2026, 12, d, 6, 0, tzinfo=colombo))
+        assert r.status == "failed"
+        assert len(notice_provider.sent_messages) == 0
+
+    r5 = sched_b._run_previous_month_sync(datetime(2026, 12, 5, 6, 0, tzinfo=colombo))
+    assert r5.status == "failed"
+    assert len(notice_provider.sent_messages) == 1
+    notice = notice_provider.sent_messages[0]
+    assert notice.to == ["owner@pharmacy.lk"]
+    assert "Monthly Business Report Failed" in notice.subject
+    assert "November 2026" in notice.subject
+    assert "days 1 to 5" in notice.html_body
+    assert "secret_token_1234567890" not in notice.html_body
+    assert "[REDACTED]" in notice.html_body
 
 
 @pytest.mark.asyncio

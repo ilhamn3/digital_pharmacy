@@ -55,10 +55,15 @@ def format_pdf_path_or_hash(period_month: str, artifact_id: str, sha256_hex: str
     return f"{period_month}/{artifact_id}.pdf|sha256:{sha256_hex}"
 
 
+def named_advisory_lock_key(lock_name: str) -> int:
+    """Deterministic signed 64-bit PostgreSQL advisory lock key for an arbitrary job lock name."""
+    digest = hashlib.sha256(lock_name.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], byteorder="big", signed=True)
+
+
 def month_advisory_lock_key(period_month: str) -> int:
     """Deterministic signed 64-bit PostgreSQL advisory lock key for a YYYY-MM period."""
-    digest = hashlib.sha256(f"pharmacy_monthly_report:{period_month}".encode("utf-8")).digest()
-    return int.from_bytes(digest[:8], byteorder="big", signed=True)
+    return named_advisory_lock_key(f"pharmacy_monthly_report:{period_month}")
 
 
 def _to_period_date(period_month: str) -> str:
@@ -133,8 +138,14 @@ class ReportLogRepository(ABC):
 
     @abstractmethod
     @contextmanager
+    def acquire_named_lock(self, lock_name: str) -> Iterator[bool]:
+        """Acquire a non-blocking exclusive lock for `lock_name`, yielding True if acquired."""
+
+    @contextmanager
     def acquire_month_lock(self, period_month: str) -> Iterator[bool]:
         """Acquire a non-blocking exclusive lock for `period_month`, yielding True if acquired."""
+        with self.acquire_named_lock(f"pharmacy_monthly_report:{period_month}") as acquired:
+            yield acquired
 
 
 class InMemoryReportLogRepository(ReportLogRepository):
@@ -243,9 +254,9 @@ class InMemoryReportLogRepository(ReportLogRepository):
         return self.records.get(report_log_id)
 
     @contextmanager
-    def acquire_month_lock(self, period_month: str) -> Iterator[bool]:
+    def acquire_named_lock(self, lock_name: str) -> Iterator[bool]:
         with self._locks_guard:
-            lock = self._month_locks.setdefault(period_month, threading.Lock())
+            lock = self._month_locks.setdefault(lock_name, threading.Lock())
         acquired = lock.acquire(blocking=False)
         try:
             yield acquired
@@ -467,8 +478,8 @@ class PostgresReportLogRepository(ReportLogRepository):
         )
 
     @contextmanager
-    def acquire_month_lock(self, period_month: str) -> Iterator[bool]:
-        lock_key = month_advisory_lock_key(period_month)
+    def acquire_named_lock(self, lock_name: str) -> Iterator[bool]:
+        lock_key = named_advisory_lock_key(lock_name)
         conn = self._connect(autocommit=True)
         acquired = False
         try:
@@ -483,5 +494,5 @@ class PostgresReportLogRepository(ReportLogRepository):
                     with conn.cursor() as cur:
                         cur.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
                 except Exception as exc:
-                    logger.warning("Failed to release advisory lock for %s: %s", period_month, exc)
+                    logger.warning("Failed to release advisory lock for %s: %s", lock_name, exc)
             conn.close()

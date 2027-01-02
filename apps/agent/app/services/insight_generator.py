@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import logging
 
-from app.agent.llm_client import LLMClient, LLMClientError, LLMOutputFormatError
+from app.agent.llm_client import (
+    LLMClient,
+    LLMClientError,
+    LLMOutputFormatError,
+    MAX_LLM_ATTEMPTS_PER_REPORT,
+)
 from app.agent.prompts import SYSTEM_PROMPT, build_user_prompt
 from app.schemas.insights import InsightGenerationResult, TokenUsage
 from app.schemas.report import MonthlyReportData
@@ -46,20 +51,31 @@ class InsightGenerator:
                 prompt_sent=None,
             )
 
-        total_attempts = 1 + self._max_validation_retries
+        max_total_attempts = min(MAX_LLM_ATTEMPTS_PER_REPORT, 1 + self._max_validation_retries)
         all_reasons: list[str] = []
         retry_feedback: list[str] | None = None
         last_model: str | None = None
         last_prompt: str | None = None
+        attempts_used_total = 0
 
-        for attempt in range(1, total_attempts + 1):
+        while attempts_used_total < max_total_attempts:
+            attempt = attempts_used_total + 1
+            remaining_budget = max_total_attempts - attempts_used_total
             user_prompt = build_user_prompt(data, retry_feedback=retry_feedback)
             last_prompt = user_prompt
 
             try:
-                response = self._llm_client.generate_insights(SYSTEM_PROMPT, user_prompt)
+                try:
+                    response = self._llm_client.generate_insights(
+                        SYSTEM_PROMPT,
+                        user_prompt,
+                        max_attempts=remaining_budget,  # type: ignore[call-arg]
+                    )
+                except TypeError:
+                    response = self._llm_client.generate_insights(SYSTEM_PROMPT, user_prompt)
             except LLMOutputFormatError as exc:
-                # Truncated or malformed JSON output is retryable within the validation retry budget
+                attempts_used_total += 1
+                # Truncated or malformed JSON output is retryable within the 3-attempt cap
                 reason = f"Output format error on attempt {attempt}: {exc}"
                 all_reasons.append(reason)
                 retry_feedback = [
@@ -69,19 +85,20 @@ class InsightGenerator:
                 logger.warning(
                     "LLM output format error for month=%s (attempt %d/%d): %s",
                     data.report.month,
-                    attempt,
-                    total_attempts,
+                    attempts_used_total,
+                    max_total_attempts,
                     exc,
                 )
                 continue
             except LLMClientError as exc:
+                attempts_used_total += 1
                 reason = f"LLM error on attempt {attempt}: {type(exc).__name__}: {exc}"
                 all_reasons.append(reason)
                 logger.warning(
                     "LLM insight call failed for month=%s (attempt %d/%d, error=%s); using fallback.",
                     data.report.month,
-                    attempt,
-                    total_attempts,
+                    attempts_used_total,
+                    max_total_attempts,
                     type(exc).__name__,
                 )
                 return InsightGenerationResult(
@@ -91,22 +108,23 @@ class InsightGenerator:
                     fallback_note=FALLBACK_NOTE,
                     llm_model=last_model,
                     token_usage=usage,
-                    attempts=attempt,
+                    attempts=attempts_used_total,
                     rejection_reasons=all_reasons,
                     prompt_sent=last_prompt,
                 )
 
+            attempts_used_total += max(1, response.attempts_used)
             last_model = response.model
             usage.add(response.input_tokens, response.output_tokens)
 
             validation = validate_insights(response.draft, data)
             if validation.passed:
                 logger.info(
-                    "Insights validated for month=%s (model=%s, attempt=%d/%d, count=%d, tokens=%d)",
+                    "Insights validated for month=%s (model=%s, attempts=%d/%d, count=%d, tokens=%d)",
                     data.report.month,
                     last_model,
-                    attempt,
-                    total_attempts,
+                    attempts_used_total,
+                    max_total_attempts,
                     len(response.draft.insights),
                     usage.total_tokens,
                 )
@@ -117,7 +135,7 @@ class InsightGenerator:
                     fallback_note=None,
                     llm_model=last_model,
                     token_usage=usage,
-                    attempts=attempt,
+                    attempts=attempts_used_total,
                     rejection_reasons=all_reasons,
                     prompt_sent=last_prompt,
                 )
@@ -125,16 +143,16 @@ class InsightGenerator:
             retry_feedback = validation.errors
             all_reasons.extend(validation.errors)
             logger.warning(
-                "Insights rejected by validator for month=%s (attempt %d/%d, errors=%d)",
+                "Insights rejected by validator for month=%s (attempts=%d/%d, errors=%d)",
                 data.report.month,
-                attempt,
-                total_attempts,
+                attempts_used_total,
+                max_total_attempts,
                 len(validation.errors),
             )
 
         logger.warning(
             "Insights failed validation after %d attempts for month=%s; falling back to numbers-only report.",
-            total_attempts,
+            attempts_used_total,
             data.report.month,
         )
         return InsightGenerationResult(
@@ -144,7 +162,7 @@ class InsightGenerator:
             fallback_note=FALLBACK_NOTE,
             llm_model=last_model,
             token_usage=usage,
-            attempts=total_attempts,
+            attempts=attempts_used_total,
             rejection_reasons=all_reasons,
             prompt_sent=last_prompt,
         )

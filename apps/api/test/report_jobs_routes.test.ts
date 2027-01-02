@@ -4,7 +4,12 @@ import { randomUUID } from 'crypto';
 import pg from 'pg';
 import { app } from '../src/index.js';
 import { pool } from '../src/db/pool.js';
-import { sendNowLimiter, sendTestLimiter } from '../src/routes/report-jobs.routes.js';
+import {
+  expirySendNowLimiter,
+  expirySendTestLimiter,
+  sendNowLimiter,
+  sendTestLimiter
+} from '../src/routes/report-jobs.routes.js';
 import { withReportRecipients } from './fixtures/report-recipients.js';
 
 const TEST_SERVICE_TOKEN = 'test_agent_service_token_for_report_jobs_ch8_12345';
@@ -122,6 +127,36 @@ describe('Phase 3 Ch.8: /api/v1/report-jobs owner-only proxy routes', () => {
           );
           return;
         }
+        if (req.url === '/jobs/expiry-alerts') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              status: 'sent',
+              week_key: '2027-W01',
+              as_of: '2027-01-01',
+              total_items: 2,
+              is_test: false,
+              forced: Boolean(parsedBody?.force),
+              recipient_count: 2
+            })
+          );
+          return;
+        }
+        if (req.url === '/jobs/expiry-alerts/test') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              status: 'sent',
+              week_key: '2027-W01',
+              as_of: '2027-01-01',
+              total_items: 2,
+              is_test: true,
+              forced: true,
+              recipient_count: 1
+            })
+          );
+          return;
+        }
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'NOT_FOUND' }));
       });
@@ -182,6 +217,8 @@ describe('Phase 3 Ch.8: /api/v1/report-jobs owner-only proxy routes', () => {
     // allowance of the next. Every test starts from zero; the limit itself is untouched.
     await sendNowLimiter.resetKey(`report_send_now_${ownerId}`);
     await sendTestLimiter.resetKey(`report_send_test_${ownerId}`);
+    await expirySendNowLimiter.resetKey(`expiry_alert_send_now_${ownerId}`);
+    await expirySendTestLimiter.resetKey(`expiry_alert_send_test_${ownerId}`);
     savedAgentUrl = process.env.AGENT_INTERNAL_URL;
     savedServiceToken = process.env.AGENT_SERVICE_TOKEN;
     process.env.AGENT_INTERNAL_URL = agentBaseUrl;
@@ -205,7 +242,9 @@ describe('Phase 3 Ch.8: /api/v1/report-jobs owner-only proxy routes', () => {
       ['GET', '/api/v1/report-jobs/report-logs'],
       ['GET', `/api/v1/report-jobs/report-logs/${fakeId}/pdf`],
       ['POST', '/api/v1/report-jobs/send-now', { month: '2026-11', force: false }],
-      ['POST', '/api/v1/report-jobs/send-test', { month: '2026-11' }]
+      ['POST', '/api/v1/report-jobs/send-test', { month: '2026-11' }],
+      ['POST', '/api/v1/report-jobs/expiry-alerts/send-now', { force: false }],
+      ['POST', '/api/v1/report-jobs/expiry-alerts/send-test']
     ];
 
     for (const role of ['cashier', 'pharmacist'] as const) {
@@ -354,6 +393,58 @@ describe('Phase 3 Ch.8: /api/v1/report-jobs owner-only proxy routes', () => {
     });
     expect(r4.status).toBe(429);
     expect(r4.body.error).toBe('RATE_LIMIT_EXCEEDED');
+
+    // Audit entries recorded with owner's userId, month, and force flag
+    const sendTestAudit = await pool.query(
+      `SELECT user_id, action, entity_id, after_state
+       FROM audit_logs
+       WHERE action = 'REPORT_SEND_TEST_TRIGGERED'
+       ORDER BY created_at DESC
+       LIMIT 1`
+    );
+    expect(sendTestAudit.rows).toHaveLength(1);
+    expect(sendTestAudit.rows[0].user_id).toBe(ownerId);
+    expect(sendTestAudit.rows[0].after_state.month).toBe('2026-11');
+    expect(sendTestAudit.rows[0].after_state.reportType).toBe('monthly');
+
+    const sendNowAudit = await pool.query(
+      `SELECT user_id, action, entity_id, after_state
+       FROM audit_logs
+       WHERE action = 'REPORT_SEND_NOW_TRIGGERED'
+       ORDER BY created_at DESC
+       LIMIT 1`
+    );
+    expect(sendNowAudit.rows).toHaveLength(1);
+    expect(sendNowAudit.rows[0].user_id).toBe(ownerId);
+    expect(sendNowAudit.rows[0].after_state.month).toBe('2026-11');
+    expect(sendNowAudit.rows[0].after_state.force).toBe(true);
+  });
+
+  it('proxies weekly expiry-alerts send-now and send-test and writes owner audit entries', async () => {
+    const nowRes = await apiReq('POST', '/api/v1/report-jobs/expiry-alerts/send-now', 'owner', {
+      body: { force: true }
+    });
+    expect(nowRes.status).toBe(200);
+    expect(nowRes.body.week_key).toBe('2027-W01');
+    expect(agentCalls[0].url).toBe('/jobs/expiry-alerts');
+    expect(agentCalls[0].body.force).toBe(true);
+
+    const testRes = await apiReq('POST', '/api/v1/report-jobs/expiry-alerts/send-test', 'owner');
+    expect(testRes.status).toBe(200);
+    expect(testRes.body.is_test).toBe(true);
+    expect(agentCalls[1].url).toBe('/jobs/expiry-alerts/test');
+    expect(agentCalls[1].body.email).toContain('@');
+
+    const auditRes = await pool.query(
+      `SELECT user_id, action, after_state
+       FROM audit_logs
+       WHERE action IN ('REPORT_SEND_NOW_TRIGGERED', 'REPORT_SEND_TEST_TRIGGERED')
+         AND after_state->>'reportType' = 'expiry_alerts'
+       ORDER BY created_at DESC
+       LIMIT 2`
+    );
+    expect(auditRes.rows).toHaveLength(2);
+    expect(auditRes.rows.every((r) => r.user_id === ownerId)).toBe(true);
   });
 
   it('outside the test environment the limit is always 3 per 10 minutes, for send-now and send-test separately', async () => {

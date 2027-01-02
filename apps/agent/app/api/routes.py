@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.config import get_settings
 from app.schemas.health import HealthResponse, ReadyResponse
 from app.services.email_service import validate_email_address, EmailValidationError
+from app.services.expiry_alerts_service import ExpiryAlertRunResult, ExpiryAlertsService
 from app.services.report_data import (
     MIN_SERVICE_TOKEN_LEN,
     PERIOD_MONTH_RE,
@@ -89,6 +90,61 @@ class JobRunResponse(BaseModel):
     recipient_count: int = 0
     pdf_sha256: str | None = None
     error: str | None = None
+
+
+class ExpiryAlertsJobRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    force: bool = False
+
+
+class ExpiryAlertsTestJobRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    email: str = Field(min_length=3, max_length=254)
+
+
+class ExpiryAlertsJobResponse(BaseModel):
+    status: str
+    week_key: str
+    as_of: str | None = None
+    total_items: int = 0
+    is_test: bool = False
+    forced: bool = False
+    recipient_count: int = 0
+    error: str | None = None
+
+
+def _get_expiry_alerts_service(request: Request) -> ExpiryAlertsService:
+    service = getattr(request.app.state, "expiry_alerts_service", None)
+    if service is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "error": "SERVICE_NOT_CONFIGURED",
+                "message": "Expiry alerts service dependencies are not configured.",
+            },
+        )
+    return service
+
+
+def _expiry_result_to_response(result: ExpiryAlertRunResult) -> JSONResponse:
+    body = ExpiryAlertsJobResponse(
+        status=result.status,
+        week_key=result.week_key,
+        as_of=result.as_of,
+        total_items=result.total_items,
+        is_test=result.is_test,
+        forced=result.forced,
+        recipient_count=result.recipient_count,
+        error=result.error,
+    ).model_dump()
+
+    if result.status == "skipped_locked":
+        return JSONResponse(status_code=status.HTTP_409_CONFLICT, content=body)
+    if result.status == "failed":
+        return JSONResponse(status_code=status.HTTP_502_BAD_GATEWAY, content=body)
+    return JSONResponse(status_code=status.HTTP_200_OK, content=body)
 
 
 def _get_report_service(request: Request) -> ReportService:
@@ -233,6 +289,43 @@ async def trigger_test_job(payload: TestJobRequest, request: Request) -> JSONRes
         test_recipient=validated_email,
     )
     return _result_to_response(result)
+
+
+@router.post(
+    "/jobs/expiry-alerts",
+    response_model=ExpiryAlertsJobResponse,
+    dependencies=[Depends(require_service_token)],
+    tags=["Jobs"],
+)
+async def trigger_expiry_alerts_job(payload: ExpiryAlertsJobRequest, request: Request) -> JSONResponse:
+    """Trigger the weekly expiry & supplier-return alert email (service token only)."""
+    service = _get_expiry_alerts_service(request)
+    result = await asyncio.to_thread(service.run_weekly, force=payload.force)
+    return _expiry_result_to_response(result)
+
+
+@router.post(
+    "/jobs/expiry-alerts/test",
+    response_model=ExpiryAlertsJobResponse,
+    dependencies=[Depends(require_service_token)],
+    tags=["Jobs"],
+)
+async def trigger_expiry_alerts_test_job(
+    payload: ExpiryAlertsTestJobRequest,
+    request: Request,
+) -> JSONResponse:
+    """Send a test expiry-alert email to a single address without affecting weekly idempotency."""
+    try:
+        validated_email = validate_email_address(payload.email)
+    except EmailValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error": "VALIDATION_ERROR", "message": str(exc)},
+        ) from exc
+
+    service = _get_expiry_alerts_service(request)
+    result = await asyncio.to_thread(service.run_weekly, force=True, test_recipient=validated_email)
+    return _expiry_result_to_response(result)
 
 
 @router.get(
